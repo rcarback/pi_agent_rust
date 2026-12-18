@@ -1287,6 +1287,13 @@ pub struct CompatConfig {
     pub supports_store: Option<bool>,
     pub supports_developer_role: Option<bool>,
     pub supports_reasoning_effort: Option<bool>,
+    /// Control whether unsigned `ThinkingContent` from prior turns is replayed
+    /// as `reasoning_content` on `openai-completions` assistant messages:
+    /// - `Some(true)`: force replay on (for example custom `vLLM` / `Qwen` routes).
+    /// - `Some(false)`: force replay off, overriding built-in provider presets.
+    /// - `None`: defer to the built-in preset (`morse` always; `deepseek`
+    ///   reasoning models when tools are present on the request).
+    pub replay_reasoning_content: Option<bool>,
     pub supports_usage_in_streaming: Option<bool>,
     pub supports_tools: Option<bool>,
     pub supports_streaming: Option<bool>,
@@ -4829,6 +4836,9 @@ pub(crate) fn merge_compat(
                 supports_reasoning_effort: model
                     .supports_reasoning_effort
                     .or(provider.supports_reasoning_effort),
+                replay_reasoning_content: model
+                    .replay_reasoning_content
+                    .or(provider.replay_reasoning_content),
                 supports_usage_in_streaming: model
                     .supports_usage_in_streaming
                     .or(provider.supports_usage_in_streaming),

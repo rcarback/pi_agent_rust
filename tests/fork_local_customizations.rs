@@ -3,10 +3,15 @@ use std::sync::Arc;
 
 use asupersync::sync::Mutex;
 use pi::agent::{
-    Agent, AgentConfig, AgentSession, MAX_TOOL_ITERATIONS_DEFAULT, MAX_TOOL_ITERATIONS_UNLIMITED,
-    MaxToolIterationsPolicy, REPEATED_TOOL_CALL_BREAK_THRESHOLD, REPEATED_TOOL_CALL_WARN_THRESHOLD,
+    Agent, AgentConfig, AgentEvent, AgentSession, MAX_TOOL_ITERATIONS_DEFAULT,
+    MAX_TOOL_ITERATIONS_UNLIMITED, MaxToolIterationsPolicy, REPEATED_TOOL_CALL_BREAK_THRESHOLD,
+    REPEATED_TOOL_CALL_CALL_SIMILARITY_HIGH, REPEATED_TOOL_CALL_CALL_SIMILARITY_PAIRED,
+    REPEATED_TOOL_CALL_FUZZY_BREAK_THRESHOLD, REPEATED_TOOL_CALL_FUZZY_WARN_THRESHOLD,
+    REPEATED_TOOL_CALL_RESULT_SIMILARITY_PAIRED, REPEATED_TOOL_CALL_WARN_THRESHOLD,
     RepeatedToolCallAction, RepeatedToolCallDetector, clamp_max_tool_iterations,
-    resolve_max_tool_iterations, should_warn_at_iteration_threshold,
+    fuzzy_repeated_tool_call_steering_text, repeated_tool_call_break_text,
+    repeated_tool_call_steering_text, resolve_max_tool_iterations,
+    should_warn_at_iteration_threshold,
 };
 use pi::auth::AuthStorage;
 use pi::autocomplete::{
@@ -14,7 +19,7 @@ use pi::autocomplete::{
 };
 use pi::compaction::ResolvedCompactionSettings;
 use pi::config::Config;
-use pi::models::ModelRegistry;
+use pi::models::{CompatConfig, ModelRegistry};
 use pi::package_manager::PackageManager;
 use pi::providers;
 use pi::resources::{LoadSkillsOptions, ResourceCliOptions, ResourceLoader, load_skills};
@@ -110,7 +115,7 @@ fn bare_skill_expansion_and_autocomplete() {
         extension_paths: Vec::new(),
         theme_paths: Vec::new(),
     };
-    let loader = runtime
+    let resource_loader = runtime
         .block_on(ResourceLoader::load(
             &manager,
             temp.path(),
@@ -119,7 +124,7 @@ fn bare_skill_expansion_and_autocomplete() {
         ))
         .expect("load resources");
 
-    let expanded_bare = loader.expand_input("/writing-plans build feature");
+    let expanded_bare = resource_loader.expand_input("/writing-plans build feature");
     assert!(
         expanded_bare.contains("<skill name=\"writing-plans\""),
         "expected bare skill expansion, got: {expanded_bare}"
@@ -127,7 +132,7 @@ fn bare_skill_expansion_and_autocomplete() {
     assert!(expanded_bare.contains("Plan carefully."));
     assert!(expanded_bare.contains("build feature"));
 
-    let expanded_prefixed = loader.expand_input("/skill:writing-plans build feature");
+    let expanded_prefixed = resource_loader.expand_input("/skill:writing-plans build feature");
     assert_eq!(expanded_bare, expanded_prefixed);
 
     let catalog = AutocompleteCatalog {
@@ -376,7 +381,7 @@ fn agent_session_updates_max_tool_iterations_on_model_switch() {
     let mut agent_session =
         AgentSession::new(agent, session, false, ResolvedCompactionSettings::default())
             .with_auth_storage(auth.clone())
-            .with_model_registry(registry.clone())
+            .with_model_registry(registry)
             .with_max_tool_iterations_policy(policy);
 
     assert_eq!(
@@ -495,6 +500,542 @@ fn repeated_tool_call_detector_warns_then_breaks_and_resets_on_change() {
         detector.observe(&[make_call("c6", args_a)], &[make_result("c6", "changed")]),
         RepeatedToolCallAction::Continue
     );
+}
+
+fn make_bash_call(command: String) -> pi::model::ToolCall {
+    pi::model::ToolCall {
+        id: "call-bash".to_string(),
+        name: "bash".to_string(),
+        arguments: serde_json::json!({ "command": command }),
+        thought_signature: None,
+    }
+}
+
+fn make_read_call(path: &str, offset: usize, limit: usize) -> pi::model::ToolCall {
+    pi::model::ToolCall {
+        id: "call-read".to_string(),
+        name: "read".to_string(),
+        arguments: serde_json::json!({
+            "path": path,
+            "offset": offset,
+            "limit": limit,
+        }),
+        thought_signature: None,
+    }
+}
+
+fn make_tool_result(tool_name: &str, text: String) -> Arc<pi::model::ToolResultMessage> {
+    Arc::new(pi::model::ToolResultMessage {
+        tool_call_id: format!("call-{tool_name}"),
+        tool_name: tool_name.to_string(),
+        content: vec![pi::model::ContentBlock::Text(pi::model::TextContent::new(
+            text,
+        ))],
+        details: None,
+        is_error: false,
+        timestamp: 0,
+    })
+}
+
+#[test]
+fn repeated_tool_call_detector_catches_mutated_echo_suffix_loops() {
+    let mut detector = RepeatedToolCallDetector::default();
+    let base = "cd /repo && git show b60e33f:src/challengeV2/libraries/EdgeChallengeManagerLib.sol | grep -n nextEdgeLevel ; echo ";
+    let tags = [
+        "FINAL-CHECK",
+        "END-OF-CHECKS",
+        "COMPLETE",
+        "TRULY-END",
+        "STOP-HERE",
+        "NO-MORE",
+    ];
+    let mut actions = Vec::new();
+    for tag in tags {
+        let call = make_bash_call(format!("{base}{tag}"));
+        let res = make_tool_result("bash", format!("188: nextEdgeLevel\n{tag}"));
+        actions.push(detector.observe(&[call], &[res]));
+    }
+    assert_eq!(actions[0], RepeatedToolCallAction::Continue);
+    assert_eq!(actions[1], RepeatedToolCallAction::Continue);
+    assert_eq!(actions[2], RepeatedToolCallAction::Continue);
+    assert_eq!(
+        actions[3],
+        RepeatedToolCallAction::Warn {
+            repeats: REPEATED_TOOL_CALL_FUZZY_WARN_THRESHOLD
+        }
+    );
+    assert_eq!(actions[4], RepeatedToolCallAction::Continue);
+    assert_eq!(
+        actions[5],
+        RepeatedToolCallAction::Break {
+            repeats: REPEATED_TOOL_CALL_FUZZY_BREAK_THRESHOLD
+        }
+    );
+    assert!((REPEATED_TOOL_CALL_CALL_SIMILARITY_HIGH - 0.80).abs() < f64::EPSILON);
+    assert!((REPEATED_TOOL_CALL_CALL_SIMILARITY_PAIRED - 0.72).abs() < f64::EPSILON);
+    assert!((REPEATED_TOOL_CALL_RESULT_SIMILARITY_PAIRED - 0.65).abs() < f64::EPSILON);
+}
+
+#[test]
+fn repeated_tool_call_detector_allows_distinct_read_ranges_and_handles_utf8() {
+    let mut detector = RepeatedToolCallDetector::default();
+    for i in 0..8 {
+        let call = make_read_call(
+            "src/challengeV2/EdgeChallengeManagerLib.sol",
+            i * 100 + 1,
+            100,
+        );
+        let res = make_tool_result(
+            "read",
+            format!("line {i} unique body content αβγ🚀 {}", i * 997),
+        );
+        assert_eq!(
+            detector.observe(&[call], &[res]),
+            RepeatedToolCallAction::Continue
+        );
+    }
+    // Empty output with multi-byte UTF-8 command does not panic.
+    let call = make_bash_call("echo 日本語テスト".to_string());
+    let res = make_tool_result("bash", String::new());
+    assert_eq!(
+        detector.observe(&[call], &[res]),
+        RepeatedToolCallAction::Continue
+    );
+}
+
+#[test]
+fn repeated_tool_call_detector_tracks_mixed_exact_and_fuzzy_repeats() {
+    let mut detector = RepeatedToolCallDetector::default();
+    let base = "git show b60e33f:src/challengeV2/libraries/EdgeChallengeManagerLib.sol | grep -n nextEdgeLevel";
+    let cmds = [
+        format!("{base} ; echo A"),
+        format!("{base} ; echo A"),
+        format!("{base} ; echo B"),
+        format!("{base} ; echo C"),
+        format!("{base} ; echo D"),
+        format!("{base} ; echo E"),
+    ];
+    let mut actions = Vec::new();
+    let mut saw_warn = false;
+    let mut saw_break = false;
+    for cmd in cmds {
+        let call = make_bash_call(cmd);
+        let res = make_tool_result("bash", "188: nextEdgeLevel".to_string());
+        let action = detector.observe(&[call], &[res]);
+        match action {
+            RepeatedToolCallAction::Warn { .. } => saw_warn = true,
+            RepeatedToolCallAction::Break { .. } => saw_break = true,
+            RepeatedToolCallAction::Continue => {}
+        }
+        actions.push(action);
+    }
+    assert!(saw_warn && saw_break);
+    assert_eq!(actions[3], RepeatedToolCallAction::Warn { repeats: 4 });
+    assert_eq!(actions[5], RepeatedToolCallAction::Break { repeats: 6 });
+
+    // Both reset() and empty calls reset the fuzzy streak as well.
+    detector.reset();
+    for tag in ["F", "G", "H"] {
+        let call = make_bash_call(format!("{base} ; echo {tag}"));
+        let res = make_tool_result("bash", "188: nextEdgeLevel".to_string());
+        assert_eq!(
+            detector.observe(&[call], &[res]),
+            RepeatedToolCallAction::Continue
+        );
+    }
+    assert_eq!(detector.observe(&[], &[]), RepeatedToolCallAction::Continue);
+    for tag in ["I", "J", "K"] {
+        let call = make_bash_call(format!("{base} ; echo {tag}"));
+        let res = make_tool_result("bash", "188: nextEdgeLevel".to_string());
+        assert_eq!(
+            detector.observe(&[call], &[res]),
+            RepeatedToolCallAction::Continue
+        );
+    }
+}
+
+#[test]
+fn repeated_tool_call_detector_allows_advancing_read_offsets_with_empty_or_overlapping_output() {
+    // (a) 8 consecutive `read` calls with advancing `offset` returning empty/whitespace outputs.
+    let mut empty_detector = RepeatedToolCallDetector::default();
+    let blank_outputs = ["", "   ", "\n\n", "\t  \n", "", " \t ", "\r\n", "    "];
+    for (i, output) in blank_outputs.iter().enumerate() {
+        let call = make_read_call(
+            "src/challengeV2/EdgeChallengeManagerLib.sol",
+            i * 100 + 1,
+            100,
+        );
+        let res = make_tool_result("read", (*output).to_string());
+        assert_eq!(
+            empty_detector.observe(&[call], &[res]),
+            RepeatedToolCallAction::Continue,
+            "empty/whitespace read at window {i} must not trigger fuzzy loop guard"
+        );
+        assert!(!empty_detector.last_match_was_fuzzy());
+    }
+
+    // (b) 8 consecutive overlapping 100-line `read` windows stepped by 15 lines.
+    let lines: Vec<String> = (1..=300)
+        .map(|line_no| {
+            format!(
+                "{line_no:4}: let state_hash_{line_no} = verify_edge_transition(node_{line_no});"
+            )
+        })
+        .collect();
+    let mut overlap_detector = RepeatedToolCallDetector::default();
+    for i in 0..8 {
+        let start = i * 15;
+        let window = lines[start..start + 100].join("\n");
+        let call = make_read_call(
+            "src/challengeV2/EdgeChallengeManagerLib.sol",
+            start + 1,
+            100,
+        );
+        let res = make_tool_result("read", window);
+        assert_eq!(
+            overlap_detector.observe(&[call], &[res]),
+            RepeatedToolCallAction::Continue,
+            "overlapping 100-line read window {i} stepped by 15 lines must continue"
+        );
+        assert!(!overlap_detector.last_match_was_fuzzy());
+    }
+}
+
+#[test]
+fn repeated_tool_call_detector_tracks_last_match_was_fuzzy_and_splits_copy() {
+    use async_trait::async_trait;
+    use futures::stream;
+    use pi::model::{
+        AssistantMessage, ContentBlock, Message, StopReason, StreamEvent, ToolCall, Usage,
+        UserContent,
+    };
+    use pi::provider::{Context, Provider, StreamOptions};
+    use std::pin::Pin;
+    use std::sync::Mutex as StdMutex;
+
+    // 1. Exact SHA-256 streak keeps `last_match_was_fuzzy() == false` on Warn and Break.
+    let mut exact_detector = RepeatedToolCallDetector::default();
+    let exact_call = make_bash_call("echo deterministic".to_string());
+    let exact_res = make_tool_result("bash", "deterministic".to_string());
+
+    assert_eq!(
+        exact_detector.observe(
+            std::slice::from_ref(&exact_call),
+            std::slice::from_ref(&exact_res)
+        ),
+        RepeatedToolCallAction::Continue
+    );
+    assert!(!exact_detector.last_match_was_fuzzy());
+
+    assert_eq!(
+        exact_detector.observe(
+            std::slice::from_ref(&exact_call),
+            std::slice::from_ref(&exact_res)
+        ),
+        RepeatedToolCallAction::Continue
+    );
+    assert!(!exact_detector.last_match_was_fuzzy());
+
+    assert_eq!(
+        exact_detector.observe(
+            std::slice::from_ref(&exact_call),
+            std::slice::from_ref(&exact_res)
+        ),
+        RepeatedToolCallAction::Warn {
+            repeats: REPEATED_TOOL_CALL_WARN_THRESHOLD
+        }
+    );
+    assert!(!exact_detector.last_match_was_fuzzy());
+
+    assert_eq!(
+        exact_detector.observe(&[exact_call], &[exact_res]),
+        RepeatedToolCallAction::Break {
+            repeats: REPEATED_TOOL_CALL_BREAK_THRESHOLD
+        }
+    );
+    assert!(!exact_detector.last_match_was_fuzzy());
+
+    // 2. Near-duplicate streak sets `last_match_was_fuzzy() == true` on Warn and Break.
+    let mut fuzzy_detector = RepeatedToolCallDetector::default();
+    let base = "cd /repo && git show b60e33f:src/challengeV2/libraries/EdgeChallengeManagerLib.sol | grep -n nextEdgeLevel ; echo ";
+    for (idx, tag) in ["R1", "R2", "R3", "R4", "R5", "R6"].into_iter().enumerate() {
+        let call = make_bash_call(format!("{base}{tag}"));
+        let res = make_tool_result("bash", format!("188: nextEdgeLevel\n{tag}"));
+        let action = fuzzy_detector.observe(&[call], &[res]);
+        match idx {
+            3 => {
+                assert_eq!(
+                    action,
+                    RepeatedToolCallAction::Warn {
+                        repeats: REPEATED_TOOL_CALL_FUZZY_WARN_THRESHOLD
+                    }
+                );
+                assert!(fuzzy_detector.last_match_was_fuzzy());
+            }
+            5 => {
+                assert_eq!(
+                    action,
+                    RepeatedToolCallAction::Break {
+                        repeats: REPEATED_TOOL_CALL_FUZZY_BREAK_THRESHOLD
+                    }
+                );
+                assert!(fuzzy_detector.last_match_was_fuzzy());
+            }
+            _ => {
+                assert_eq!(action, RepeatedToolCallAction::Continue);
+                assert!(!fuzzy_detector.last_match_was_fuzzy());
+            }
+        }
+    }
+    fuzzy_detector.reset();
+    assert!(!fuzzy_detector.last_match_was_fuzzy());
+
+    // 3. Copy helpers distinguish exact vs near-duplicate streaks.
+    let exact_warn = repeated_tool_call_steering_text(3);
+    assert!(exact_warn.contains("exact same tool call(s) with identical output 3 times"));
+    let fuzzy_warn = fuzzy_repeated_tool_call_steering_text(4);
+    assert!(fuzzy_warn.contains("near-duplicate tool call(s) 4 times"));
+    assert!(!fuzzy_warn.contains("exact same"));
+    assert!(!fuzzy_warn.contains("identical output"));
+
+    assert_eq!(
+        repeated_tool_call_break_text(4, false),
+        "Repeated tool-call loop stopped after 4 identical consecutive rounds"
+    );
+    assert_eq!(
+        repeated_tool_call_break_text(6, true),
+        "Repeated tool-call loop stopped after 6 near-duplicate consecutive rounds"
+    );
+
+    // 4. Live Agent loop injects near-duplicate warn steering and near-duplicate break error.
+    struct ScriptedLoopProvider {
+        calls: Vec<ToolCall>,
+        cursor: StdMutex<usize>,
+        seen_user_prompts: StdMutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl Provider for ScriptedLoopProvider {
+        fn name(&self) -> &'static str {
+            "scripted"
+        }
+        fn api(&self) -> &'static str {
+            "openai-completions"
+        }
+        fn model_id(&self) -> &'static str {
+            "scripted-model"
+        }
+        async fn stream(
+            &self,
+            context: &Context<'_>,
+            _options: &StreamOptions,
+        ) -> pi::error::Result<
+            Pin<Box<dyn futures::Stream<Item = pi::error::Result<StreamEvent>> + Send>>,
+        > {
+            for msg in context.messages.iter() {
+                if let Message::User(user) = msg
+                    && let UserContent::Text(text) = &user.content
+                {
+                    self.seen_user_prompts.lock().unwrap().push(text.clone());
+                }
+            }
+            let mut idx = self.cursor.lock().unwrap();
+            let call = self.calls[*idx].clone();
+            *idx += 1;
+            let message = AssistantMessage {
+                content: vec![ContentBlock::ToolCall(call)],
+                api: "openai-completions".to_string(),
+                provider: "scripted".to_string(),
+                model: "scripted-model".to_string(),
+                stop_reason: StopReason::ToolUse,
+                usage: Usage::default(),
+                ..AssistantMessage::default()
+            };
+            Ok(Box::pin(stream::iter(vec![Ok(StreamEvent::Done {
+                reason: StopReason::ToolUse,
+                message,
+            })])))
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let target_name = "realistic_loop_guard_target_sample.txt";
+    std::fs::write(temp.path().join(target_name), "hello loop guard\n").expect("write sample");
+
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .expect("build runtime");
+
+    let fuzzy_calls: Vec<ToolCall> = ["a1", "b2", "c3", "d4", "e5", "f6"]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, note)| ToolCall {
+            id: format!("fuzzy-{idx}"),
+            name: "read".to_string(),
+            arguments: serde_json::json!({
+                "path": target_name,
+                "note": note,
+            }),
+            thought_signature: None,
+        })
+        .collect();
+    let fuzzy_provider = Arc::new(ScriptedLoopProvider {
+        calls: fuzzy_calls,
+        cursor: StdMutex::new(0),
+        seen_user_prompts: StdMutex::new(Vec::new()),
+    });
+    let mut fuzzy_agent = Agent::new(
+        Arc::clone(&fuzzy_provider) as Arc<dyn Provider>,
+        ToolRegistry::new(&["read"], temp.path(), None),
+        AgentConfig::default(),
+    );
+    let stop_msg = runtime
+        .block_on(fuzzy_agent.run("inspect sample", |_: AgentEvent| {}))
+        .expect("fuzzy loop stops cleanly");
+    assert_eq!(
+        stop_msg.error_message.as_deref(),
+        Some("Repeated tool-call loop stopped after 6 near-duplicate consecutive rounds")
+    );
+    assert!(
+        fuzzy_provider
+            .seen_user_prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|text| text.contains("near-duplicate tool call(s) 4 times in a row")),
+        "expected fuzzy steering prompt in provider context"
+    );
+}
+
+#[test]
+fn repeated_tool_call_detector_bounds_large_image_and_text_results() {
+    use pi::model::{ContentBlock, ImageContent, TextContent, ToolCall, ToolResultMessage};
+
+    let non_periodic_ascii = |seed: u64, len: usize| -> String {
+        let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
+        let mut out = String::with_capacity(len);
+        for _ in 0..len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let ch = b'a' + u8::try_from(state % 26).expect("modulo 26 fits u8");
+            out.push(char::from(ch));
+        }
+        out
+    };
+
+    let make_image_call = |tag: &str| ToolCall {
+        id: format!("img-{tag}"),
+        name: "inspect_image".to_string(),
+        arguments: serde_json::json!({
+            "path": "/workspace/shot.png",
+            "note": tag,
+        }),
+        thought_signature: None,
+    };
+    let make_image_result = |data: String| {
+        Arc::new(ToolResultMessage {
+            tool_call_id: "img".to_string(),
+            tool_name: "inspect_image".to_string(),
+            content: vec![ContentBlock::Image(ImageContent {
+                data,
+                mime_type: "image/png".to_string(),
+            })],
+            details: None,
+            is_error: false,
+            timestamp: 0,
+        })
+    };
+
+    // 1. Exact 256 KiB synthetic image rounds warn at 3 and break at 4 cleanly.
+    let mut exact_detector = RepeatedToolCallDetector::default();
+    let exact_payload = non_periodic_ascii(1, 256 * 1024);
+    for round in 1..=4 {
+        let action = exact_detector.observe(
+            &[make_image_call("same")],
+            &[make_image_result(exact_payload.clone())],
+        );
+        match round {
+            3 => {
+                assert_eq!(action, RepeatedToolCallAction::Warn { repeats: 3 });
+                assert!(!exact_detector.last_match_was_fuzzy());
+            }
+            4 => {
+                assert_eq!(action, RepeatedToolCallAction::Break { repeats: 4 });
+                assert!(!exact_detector.last_match_was_fuzzy());
+            }
+            _ => assert_eq!(action, RepeatedToolCallAction::Continue),
+        }
+    }
+
+    // 2. Near-duplicate calls (`0.72 <= call_sim < 0.80`) with 256 KiB images sharing
+    //    `mime_type`, `data.len()`, and the first 256 bytes (while carrying high-entropy
+    //    disjoint tails after byte 256) match via the bounded 256-byte image prefix.
+    let tags = ["ab12", "cd34", "ef56", "gh78", "ij90", "klpq"];
+    let shared_prefix = non_periodic_ascii(7, 256);
+    let mut image_fuzzy_detector = RepeatedToolCallDetector::default();
+    for (idx, tag) in tags.into_iter().enumerate() {
+        let mut payload = String::with_capacity(256 * 1024);
+        payload.push_str(&shared_prefix);
+        payload.push_str(&non_periodic_ascii(100 + idx as u64, 256 * 1024 - 256));
+        let action =
+            image_fuzzy_detector.observe(&[make_image_call(tag)], &[make_image_result(payload)]);
+        match idx {
+            3 => {
+                assert_eq!(action, RepeatedToolCallAction::Warn { repeats: 4 });
+                assert!(image_fuzzy_detector.last_match_was_fuzzy());
+            }
+            5 => {
+                assert_eq!(action, RepeatedToolCallAction::Break { repeats: 6 });
+                assert!(image_fuzzy_detector.last_match_was_fuzzy());
+            }
+            _ => assert_eq!(action, RepeatedToolCallAction::Continue),
+        }
+    }
+
+    // Negative control: when the first 256 bytes of the 256 KiB image change each round
+    // under the same `0.72 <= call_sim < 0.80` calls, the paired arm stays below 0.65.
+    let mut distinct_image_detector = RepeatedToolCallDetector::default();
+    let shared_tail = non_periodic_ascii(999, 256 * 1024 - 256);
+    for (idx, tag) in tags.into_iter().enumerate() {
+        let mut payload = String::with_capacity(256 * 1024);
+        payload.push_str(&non_periodic_ascii(500 + idx as u64, 256));
+        payload.push_str(&shared_tail);
+        assert_eq!(
+            distinct_image_detector.observe(&[make_image_call(tag)], &[make_image_result(payload)]),
+            RepeatedToolCallAction::Continue
+        );
+    }
+
+    // 3. Oversized 192 KiB text outputs cap result shingling at 64 KiB (65,536 bytes):
+    //    shared first 64 KiB + high-entropy disjoint 128 KiB tails still trigger the fuzzy breaker.
+    let shared_text_prefix = non_periodic_ascii(42, 65_536);
+    let mut text_fuzzy_detector = RepeatedToolCallDetector::default();
+    for (idx, tag) in tags.into_iter().enumerate() {
+        let mut big_text = String::with_capacity(192 * 1024);
+        big_text.push_str(&shared_text_prefix);
+        big_text.push_str(&non_periodic_ascii(1_000 + idx as u64, 128 * 1024));
+        let res = Arc::new(ToolResultMessage {
+            tool_call_id: "img".to_string(),
+            tool_name: "inspect_image".to_string(),
+            content: vec![ContentBlock::Text(TextContent::new(big_text))],
+            details: None,
+            is_error: false,
+            timestamp: 0,
+        });
+        let action = text_fuzzy_detector.observe(&[make_image_call(tag)], &[res]);
+        match idx {
+            3 => {
+                assert_eq!(action, RepeatedToolCallAction::Warn { repeats: 4 });
+                assert!(text_fuzzy_detector.last_match_was_fuzzy());
+            }
+            5 => {
+                assert_eq!(action, RepeatedToolCallAction::Break { repeats: 6 });
+                assert!(text_fuzzy_detector.last_match_was_fuzzy());
+            }
+            _ => assert_eq!(action, RepeatedToolCallAction::Continue),
+        }
+    }
 }
 
 #[test]
@@ -672,5 +1213,216 @@ fn llm_compaction_disables_thinking_and_bounds_bulky_tool_payloads() {
         prompt.len() < 10_000,
         "expected compaction prompt to stay bounded, got {} bytes",
         prompt.len()
+    );
+}
+
+fn load_registry_from_models_json(json: &str) -> ModelRegistry {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let models_path = temp.path().join("models.json");
+    std::fs::write(&models_path, json).expect("write models.json");
+
+    let auth = AuthStorage::load(temp.path().join("auth.json")).expect("load auth");
+    let registry = ModelRegistry::load(&auth, Some(models_path));
+    assert!(
+        registry.error().is_none(),
+        "unexpected registry error: {:?}",
+        registry.error()
+    );
+    registry
+}
+
+fn context_with_prior_thinking_and_tool_result(
+    provider: &str,
+    model: &str,
+) -> pi::provider::Context<'static> {
+    use pi::model::{
+        AssistantMessage, ContentBlock, Message, StopReason, TextContent, ThinkingContent,
+        ToolCall, ToolResultMessage, Usage, UserContent, UserMessage,
+    };
+    use std::borrow::Cow;
+
+    pi::provider::Context {
+        system_prompt: None,
+        messages: Cow::Owned(vec![
+            Message::User(UserMessage {
+                content: UserContent::Text("Check directory".to_string()),
+                timestamp: 0,
+            }),
+            Message::Assistant(Arc::new(AssistantMessage {
+                content: vec![
+                    ContentBlock::Thinking(ThinkingContent {
+                        thinking: "step 1 thought".to_string(),
+                        thinking_signature: None,
+                    }),
+                    ContentBlock::ToolCall(ToolCall {
+                        id: "call_1".to_string(),
+                        name: "bash".to_string(),
+                        arguments: serde_json::json!({"command": "pwd"}),
+                        thought_signature: None,
+                    }),
+                ],
+                api: "openai-completions".to_string(),
+                provider: provider.to_string(),
+                model: model.to_string(),
+                usage: Usage::default(),
+                stop_reason: StopReason::ToolUse,
+                timestamp: 1,
+                ..AssistantMessage::default()
+            })),
+            Message::ToolResult(Arc::new(ToolResultMessage {
+                tool_call_id: "call_1".to_string(),
+                tool_name: "bash".to_string(),
+                content: vec![ContentBlock::Text(TextContent::new("/workspace"))],
+                details: None,
+                is_error: false,
+                timestamp: 2,
+            })),
+        ]),
+        tools: Cow::Owned(Vec::new()),
+    }
+}
+
+#[test]
+fn compat_replay_reasoning_content_deserializes_and_overrides() {
+    let json = r#"{
+      "providers": {
+        "qwen4-local": {
+          "baseUrl": "http://127.0.0.1:8000/v1",
+          "api": "openai-completions",
+          "compat": { "replayReasoningContent": true },
+          "models": [
+            { "id": "qwen4-35b-a3b", "name": "Qwen4", "reasoning": true },
+            { "id": "qwen4-other-compat", "name": "OtherCompat", "reasoning": true,
+              "compat": { "supportsTools": true } },
+            { "id": "qwen4-opt-out", "name": "OptOut", "reasoning": true,
+              "compat": { "replayReasoningContent": false } }
+          ]
+        }
+      }
+    }"#;
+    let registry = load_registry_from_models_json(json);
+    let inherited = registry
+        .find("qwen4-local", "qwen4-35b-a3b")
+        .expect("model");
+    assert_eq!(
+        inherited
+            .compat
+            .as_ref()
+            .and_then(|c| c.replay_reasoning_content),
+        Some(true)
+    );
+    let merged_inherited = registry
+        .find("qwen4-local", "qwen4-other-compat")
+        .expect("other-compat");
+    assert_eq!(
+        merged_inherited
+            .compat
+            .as_ref()
+            .and_then(|c| c.replay_reasoning_content),
+        Some(true)
+    );
+    let opt_out = registry
+        .find("qwen4-local", "qwen4-opt-out")
+        .expect("opt-out");
+    assert_eq!(
+        opt_out
+            .compat
+            .as_ref()
+            .and_then(|c| c.replay_reasoning_content),
+        Some(false)
+    );
+}
+
+#[test]
+fn openai_provider_replays_reasoning_content_when_compat_enabled() {
+    use pi::provider::StreamOptions;
+    use pi::providers::openai::OpenAIProvider;
+
+    let context = context_with_prior_thinking_and_tool_result("qwen4-local", "qwen4-35b-a3b");
+    let default_custom = OpenAIProvider::new("qwen4-35b-a3b").with_provider_name("qwen4-local");
+    let req_default_custom = default_custom.build_request(&context, &StreamOptions::default());
+    let serialized_default_custom = serde_json::to_value(&req_default_custom).expect("serialize");
+    assert!(
+        serialized_default_custom["messages"][1]
+            .get("reasoning_content")
+            .is_none()
+    );
+
+    let enabled = OpenAIProvider::new("qwen4-35b-a3b")
+        .with_provider_name("qwen4-local")
+        .with_compat(Some(CompatConfig {
+            supports_reasoning_effort: Some(true),
+            replay_reasoning_content: Some(true),
+            ..CompatConfig::default()
+        }));
+    let req_on = enabled.build_request(&context, &StreamOptions::default());
+    let serialized_on = serde_json::to_value(&req_on).expect("serialize");
+    assert_eq!(
+        serialized_on["messages"][1]["reasoning_content"],
+        "step 1 thought"
+    );
+
+    let morse_context = context_with_prior_thinking_and_tool_result("morse", "qwen4-35b-a3b");
+    let default_morse = OpenAIProvider::new("qwen4-35b-a3b").with_provider_name("morse");
+    let req_default_morse = default_morse.build_request(&morse_context, &StreamOptions::default());
+    let serialized_default_morse = serde_json::to_value(&req_default_morse).expect("serialize");
+    assert_eq!(
+        serialized_default_morse["messages"][1]["reasoning_content"],
+        "step 1 thought"
+    );
+
+    let disabled = OpenAIProvider::new("qwen4-35b-a3b")
+        .with_provider_name("morse")
+        .with_compat(Some(CompatConfig {
+            replay_reasoning_content: Some(false),
+            ..CompatConfig::default()
+        }));
+    let req_off = disabled.build_request(&morse_context, &StreamOptions::default());
+    let serialized_off = serde_json::to_value(&req_off).expect("serialize");
+    assert!(
+        serialized_off["messages"][1]
+            .get("reasoning_content")
+            .is_none()
+    );
+
+    let mut deepseek_context =
+        context_with_prior_thinking_and_tool_result("deepseek", "deepseek-reasoner");
+    deepseek_context.tools = std::borrow::Cow::Owned(vec![pi::provider::ToolDef {
+        name: "bash".to_string(),
+        description: "Execute a shell command".to_string(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": { "command": { "type": "string" } },
+            "required": ["command"]
+        }),
+    }]);
+
+    let default_deepseek = OpenAIProvider::new("deepseek-reasoner")
+        .with_provider_name("deepseek")
+        .with_reasoning(true);
+    let req_default_deepseek =
+        default_deepseek.build_request(&deepseek_context, &StreamOptions::default());
+    let serialized_default_deepseek =
+        serde_json::to_value(&req_default_deepseek).expect("serialize");
+    assert_eq!(
+        serialized_default_deepseek["messages"][1]["reasoning_content"],
+        "step 1 thought"
+    );
+
+    let disabled_deepseek = OpenAIProvider::new("deepseek-reasoner")
+        .with_provider_name("deepseek")
+        .with_reasoning(true)
+        .with_compat(Some(CompatConfig {
+            replay_reasoning_content: Some(false),
+            ..CompatConfig::default()
+        }));
+    let req_disabled_deepseek =
+        disabled_deepseek.build_request(&deepseek_context, &StreamOptions::default());
+    let serialized_disabled_deepseek =
+        serde_json::to_value(&req_disabled_deepseek).expect("serialize");
+    assert!(
+        serialized_disabled_deepseek["messages"][1]
+            .get("reasoning_content")
+            .is_none()
     );
 }

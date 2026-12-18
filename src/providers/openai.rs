@@ -561,12 +561,19 @@ impl OpenAIProvider {
         } else {
             Some(context.tools.iter().map(convert_tool_to_openai).collect())
         };
+        // Explicit compat.replayReasoningContent overrides the provider preset.
         // Morse carries reasoning_content through tool-result continuations,
         // even when the next request disables thinking or offers no more tools.
         // DeepSeek requires the field on requests that admit tools. The replay
         // helper accepts only unsigned history from this provider, API and model.
-        let replay_reasoning = canonical_provider_id(&self.provider) == Some("morse")
-            || (tools.is_some() && self.reasoning_style() == Some(ReasoningStyle::DeepSeek));
+        let replay_reasoning = self
+            .compat
+            .as_ref()
+            .and_then(|c| c.replay_reasoning_content)
+            .unwrap_or_else(|| {
+                canonical_provider_id(&self.provider) == Some("morse")
+                    || (tools.is_some() && self.reasoning_style() == Some(ReasoningStyle::DeepSeek))
+            });
         let messages = self.build_messages_with_role(context, system_role, replay_reasoning);
 
         // Determine which max-tokens field to populate based on compat config.
@@ -2455,7 +2462,8 @@ struct OpenAIMessage<'a> {
     tool_calls: Option<Vec<OpenAIToolCallRef<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_call_id: Option<&'a str>,
-    /// Native DeepSeek/Morse reasoning replay; omitted for other providers and roles.
+    /// Prior-turn reasoning replay (`DeepSeek`/`Morse` presets or explicit
+    /// `compat.replay_reasoning_content`); omitted when disabled and for non-assistant roles.
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_content: Option<Cow<'a, str>>,
     /// Opaque OpenRouter continuation, fenced by transport, provider, and model.
