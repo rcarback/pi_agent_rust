@@ -1888,6 +1888,10 @@ impl PiApp {
         }
         agent_guard
             .handle
+            .session_mut()
+            .apply_max_tool_iterations_for_entry(next);
+        agent_guard
+            .handle
             .session()
             .refresh_extension_completion_host_state();
 
@@ -2092,6 +2096,10 @@ impl PiApp {
             // while withdrawing its window metadata, without set_provider.
             agent_guard.set_context_window_tokens(None);
         }
+        agent_guard
+            .handle
+            .session_mut()
+            .apply_max_tool_iterations_for_entry(&target_entry);
         agent_guard
             .handle
             .session()

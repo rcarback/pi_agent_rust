@@ -2455,6 +2455,38 @@ fn assistant_content_flags(assistant: &AssistantMessage) -> (bool, bool, bool) {
     (has_thinking, has_text, has_tools)
 }
 
+const COMPACTION_THINKING_MAX_CHARS: usize = 1_000;
+const COMPACTION_TOOL_ARG_MAX_CHARS: usize = 1_200;
+const COMPACTION_TOOL_RESULT_MAX_CHARS: usize = 2_000;
+
+/// Append `text` verbatim if it fits within `max_chars` Unicode scalar values;
+/// otherwise keep the leading 60% and trailing 40% with an omission marker so
+/// compaction summarization does not cold-prefill megabytes of raw tool dumps.
+fn append_compaction_bounded(out: &mut String, text: &str, max_chars: usize) {
+    let char_count = text.chars().count();
+    if char_count <= max_chars {
+        out.push_str(text);
+        return;
+    }
+    let head_chars = (max_chars * 3) / 5;
+    let tail_chars = max_chars.saturating_sub(head_chars);
+    let head_end = text
+        .char_indices()
+        .nth(head_chars)
+        .map_or(text.len(), |(idx, _)| idx);
+    let tail_start = if tail_chars == 0 {
+        text.len()
+    } else {
+        text.char_indices()
+            .nth(char_count.saturating_sub(tail_chars))
+            .map_or(0, |(idx, _)| idx)
+    };
+    let omitted = char_count.saturating_sub(head_chars + tail_chars);
+    out.push_str(&text[..head_end]);
+    let _ = write!(out, "\n[... {omitted} chars omitted for compaction ...]\n");
+    out.push_str(&text[tail_start..]);
+}
+
 fn append_assistant_thinking(out: &mut String, assistant: &AssistantMessage) {
     push_message_separator(out);
     out.push_str("[Assistant thinking]: ");
@@ -2464,7 +2496,7 @@ fn append_assistant_thinking(out: &mut String, assistant: &AssistantMessage) {
             if !first {
                 out.push('\n');
             }
-            out.push_str(&thinking.thinking);
+            append_compaction_bounded(out, &thinking.thinking, COMPACTION_THINKING_MAX_CHARS);
             first = false;
         }
     }
@@ -2495,18 +2527,20 @@ fn append_tool_call_arguments(out: &mut String, arguments: &Value) {
             out.push_str(k);
             out.push('=');
             match serde_json::to_string(v) {
-                Ok(s) => out.push_str(&s),
+                Ok(s) => append_compaction_bounded(out, &s, COMPACTION_TOOL_ARG_MAX_CHARS),
                 Err(_) => {
-                    let _ = write!(out, "{v}");
+                    let rendered = v.to_string();
+                    append_compaction_bounded(out, &rendered, COMPACTION_TOOL_ARG_MAX_CHARS);
                 }
             }
             first_kv = false;
         }
     } else {
         match serde_json::to_string(arguments) {
-            Ok(s) => out.push_str(&s),
+            Ok(s) => append_compaction_bounded(out, &s, COMPACTION_TOOL_ARG_MAX_CHARS),
             Err(_) => {
-                let _ = write!(out, "{arguments}");
+                let rendered = arguments.to_string();
+                append_compaction_bounded(out, &rendered, COMPACTION_TOOL_ARG_MAX_CHARS);
             }
         }
     }
@@ -2558,7 +2592,7 @@ fn append_tool_result_message(out: &mut String, content: &[ContentBlock]) {
     out.push_str("[Tool result]: ");
     for block in content {
         if let ContentBlock::Text(text) = block {
-            out.push_str(&text.text);
+            append_compaction_bounded(out, &text.text, COMPACTION_TOOL_RESULT_MAX_CHARS);
         }
     }
 }
@@ -2638,7 +2672,9 @@ async fn complete_simple(
             .filter(|limit| *limit > 0)
             .map_or(max_tokens, |limit| limit.min(max_tokens)),
     );
-    options.thinking_level.get_or_insert(ThinkingLevel::High);
+    // Summarization does not need extended reasoning; forcing Off avoids
+    // burning thousands of thinking tokens on local models during /compact.
+    options.thinking_level = Some(ThinkingLevel::Off);
     // Compaction has already screened its inputs and can be called from an
     // extension event. Re-entering that runtime through the ordinary request
     // hook can deadlock and would let it rewrite the screened summary input.
@@ -3584,6 +3620,7 @@ pub(crate) async fn compact_handoff(
             .filter(|limit| *limit > 0)
             .map_or(ceiling, |limit| limit.min(ceiling)),
     );
+    options.thinking_level = Some(ThinkingLevel::Off);
     options.session_id = Some(uuid::Uuid::new_v4().to_string());
     options.prompt_cache_key = None;
     options.before_provider_request = None;

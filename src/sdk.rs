@@ -490,6 +490,10 @@ pub struct SessionOptions {
     /// AGENTS.md / CLAUDE.md and no foreign workspace rules are loaded.
     pub no_context_files: bool,
     pub max_tool_iterations: usize,
+    /// Optional per-model / per-provider tool-iteration policy. When `Some`,
+    /// overrides `max_tool_iterations` at startup and re-evaluates on every
+    /// mid-session model switch.
+    pub max_tool_iterations_policy: Option<crate::agent::MaxToolIterationsPolicy>,
     /// Wall-clock run limit, checked at agent turn boundaries. An admitted
     /// provider/tool call finishes before the agent emits its time-cap marker
     /// and saves the turn. `None` keeps the run unbounded; zero stops before
@@ -736,6 +740,7 @@ impl Default for SessionOptions {
             skills_prompt: None,
             no_context_files: false,
             max_tool_iterations: crate::agent::resolved_max_tool_iterations_default(),
+            max_tool_iterations_policy: None,
             max_time: None,
             warn_cost: None,
             max_cost: None,
@@ -5694,9 +5699,16 @@ pub(crate) async fn create_agent_session_deferred_mcp(
     let stream_options =
         build_stream_options_with_optional_key(&config, api_key, &selection, &session);
 
+    let initial_max_tool_iterations = options
+        .max_tool_iterations_policy
+        .as_ref()
+        .map_or(options.max_tool_iterations, |policy| {
+            policy.resolve_entry(&selection.model_entry)
+        });
+
     let agent_config = AgentConfig {
         system_prompt: Some(system_prompt),
-        max_tool_iterations: options.max_tool_iterations,
+        max_tool_iterations: initial_max_tool_iterations,
         stream_options,
         block_images: config.image_block_images(),
         model_accepts_images: selection
@@ -5785,6 +5797,9 @@ pub(crate) async fn create_agent_session_deferred_mcp(
     // the default FTUI included, delivered queued messages one at a time
     // whatever was configured. Extensions enabled below copy these modes.
     agent_session.set_queue_modes(config.steering_queue_mode(), config.follow_up_queue_mode());
+    if let Some(policy) = options.max_tool_iterations_policy.clone() {
+        agent_session.set_max_tool_iterations_policy(policy);
+    }
     agent_session.set_api_key_override(options.api_key.clone());
     // Native tools invoked by extension startup use the same scoped auth as
     // later turns. Final model selection may refresh it again below.

@@ -651,13 +651,12 @@ pub struct Cli {
     pub hide_cwd_in_prompt: bool,
 
     /// Maximum tool-call iterations per agent turn before stopping.
-    /// Default: 50. Clamped to [1, 1000]; values outside the range fall back
-    /// to 50 with a warning. Pairs with the iteration-aware-handoff protocol —
-    /// at 80% of the cap, a one-shot steering message is injected so the agent
-    /// can begin a graceful handoff rather than being silently killed at the
-    /// ceiling. Override per-invocation via this flag, or globally via the
-    /// `PI_MAX_TOOL_ITERATIONS` env var (read at agent start; invalid values
-    /// fall back to the default with a warning, never abort startup).
+    /// Default: 50. Set to 0 (or `PI_MAX_TOOL_ITERATIONS=0` / `unlimited` /
+    /// `off` / `none`, or `maxToolIterations: 0` in settings.json) for
+    /// unlimited iterations with no 80% handoff steering prompt. Positive
+    /// values are honored without an upper ceiling. Override per-invocation
+    /// via this flag, or globally via `PI_MAX_TOOL_ITERATIONS` or
+    /// `settings.json`.
     //
     // NOTE: `env =` is intentionally NOT set here. Clap's env wiring is strict
     // (an unparseable value aborts startup with a clap error), which would

@@ -2811,14 +2811,13 @@ async fn run(
         .iter()
         .map(String::as_str)
         .collect::<Vec<_>>();
-    // CLI flag wins; fall back to PI_MAX_TOOL_ITERATIONS env, then default.
-    // `clamp_max_tool_iterations` keeps invalid values out of the loop and
-    // emits a warning instead of failing the run.
-    let max_tool_iterations = if cli.max_tool_iterations.is_some() {
-        pi::agent::clamp_max_tool_iterations(cli.max_tool_iterations)
-    } else {
-        pi::agent::resolved_max_tool_iterations_default()
-    };
+    // Precedence: CLI flag > PI_MAX_TOOL_ITERATIONS env > settings.json
+    // per-model / per-provider > models.json per-model / per-provider >
+    // settings.json global > default. 0 (or "unlimited"/"off"/"none" via env)
+    // disables both the cap and the 80% handoff steering prompt.
+    let max_tool_iterations_policy =
+        pi::agent::MaxToolIterationsPolicy::from_cli_and_config(cli.max_tool_iterations, &config);
+    let max_tool_iterations = max_tool_iterations_policy.resolve_entry(&selection.model_entry);
     // Approval mode (bd-cv653.3.19): CLI flags override config.
     let approval_mode = if cli.yolo {
         pi::approval::ApprovalMode::Yolo
@@ -2897,6 +2896,7 @@ async fn run(
                 .contains(&"read")
                 .then(|| resources.format_skills_for_prompt()),
             max_tool_iterations,
+            max_tool_iterations_policy: Some(max_tool_iterations_policy.clone()),
             max_time: cli.max_time.map(std::time::Duration::from_secs),
             warn_cost: cli.warn_cost,
             max_cost: cli.max_cost,
@@ -2995,11 +2995,11 @@ async fn run(
                 web_remote: cli.web_companion.take(),
                 web_remote_mode: cli.web_remote_mode,
                 markdown_spacing: config.markdown_spacing(),
-                // Resolved exactly as the classic stack resolves it; the
-                // `--no-mouse-capture` flag has already been folded into
-                // `config.disable_mouse_capture` above.
+                // Default mouse capture OFF so native terminal select and copy/paste
+                // work out of the box. Opt back in via `disableMouseCapture: false`
+                // or `PI_NO_MOUSE_CAPTURE=0`.
                 disable_mouse_capture: config.disable_mouse_capture.unwrap_or_else(|| {
-                    std::env::var("PI_NO_MOUSE_CAPTURE").is_ok_and(|val| val == "1")
+                    !std::env::var("PI_NO_MOUSE_CAPTURE").is_ok_and(|val| val == "0")
                 }),
                 // `/share` on this stack (bd-ydz1t.1) runs the same gh flow
                 // the classic stack does, so it reads the same setting.
@@ -3156,6 +3156,7 @@ async fn run(
         AgentSession::new(agent, session_arc, !cli.no_session, compaction_settings)
             .with_runtime_handle(runtime_handle.clone());
     agent_session.set_child_fallback_policy(cli.subagent_fallback_policy.clone());
+    agent_session.set_max_tool_iterations_policy(max_tool_iterations_policy);
     agent_session.set_api_key_override(cli.api_key.clone());
     agent_session.set_memory_settings(config.memory.as_ref());
     agent_session.initialize_cost_journal().await?;
@@ -3522,6 +3523,7 @@ async fn run(
         }
         agent_session
             .set_compaction_context_window(context_window_tokens_for_entry(&selection.model_entry));
+        agent_session.apply_max_tool_iterations_for_entry(&selection.model_entry);
         agent_session.refresh_extension_completion_host_state();
         if let Some(region) = &agent_session.extensions {
             region.manager().set_current_model(

@@ -2841,7 +2841,7 @@ const COMPLETION_HINT: &str = "↑↓ move · Tab/Enter accept · Esc dismiss";
 const FIXED_CHROME_ROWS: u16 = 3;
 
 /// The input editor grows with its content up to this many rows.
-const MAX_INPUT_ROWS: u16 = 5;
+const MAX_INPUT_ROWS: u16 = 12;
 
 /// Conversation rows an open completion popup always leaves visible.
 const MIN_BODY_ROWS_UNDER_COMPLETION: u16 = 3;
@@ -3444,12 +3444,14 @@ impl PiFtuiModel {
         // gh #276: `str::lines()` hides the new empty row immediately after
         // Enter, and hard-line counts miss soft wraps. Ask the actual widget
         // so its layout, viewport, and cursor use the same visual rows.
+        // Clamp against terminal height so short terminals keep body rows visible.
+        let max_rows = MAX_INPUT_ROWS.min(self.term.1.saturating_sub(FIXED_CHROME_ROWS + 3).max(1));
         u16::try_from(
             self.displayed_editor()
-                .visual_line_count_up_to(width, usize::from(MAX_INPUT_ROWS)),
+                .visual_line_count_up_to(width, usize::from(max_rows)),
         )
-        .unwrap_or(MAX_INPUT_ROWS)
-        .min(MAX_INPUT_ROWS)
+        .unwrap_or(max_rows)
+        .min(max_rows)
     }
 
     /// Visible conversation rows given the tracked terminal size.
@@ -11937,8 +11939,9 @@ async fn run_initial_prompt(
         .set_magic_keyword_scan_override(None);
 }
 
-/// `/name args` as a prompt-template turn: the expanded text when `name` is
-/// a loaded prompt template and no extension command claims it.
+/// `/name args` as a prompt-template or bare-skill turn: the expanded text when
+/// `name` is a loaded prompt template or user-invocable skill and no extension
+/// command claims it.
 fn template_prompt(
     resources: Option<&crate::resources::ResourceLoader>,
     extension_claims: bool,
@@ -11946,12 +11949,19 @@ fn template_prompt(
     args: &str,
 ) -> Option<String> {
     let resources = resources?;
-    if extension_claims
-        || !resources
-            .prompts()
+    if extension_claims {
+        return None;
+    }
+    let is_template = resources
+        .prompts()
+        .iter()
+        .any(|template| template.name == name);
+    let is_skill = resources.enable_skill_commands()
+        && resources
+            .skills()
             .iter()
-            .any(|template| template.name == name)
-    {
+            .any(|skill| skill.name == name && skill.user_invocable);
+    if !is_template && !is_skill {
         return None;
     }
     let input = if args.is_empty() {
@@ -15443,6 +15453,27 @@ pub fn run(
                         Ok(UiCommand::SetModel { provider, model, thinking }) => {
                             if run_set_model_command(&mut handle, &provider, &model, thinking, &agent_tx).await {
                                 plans.forget_model_restore();
+                                let (saved_provider, saved_model) = handle
+                                    .session()
+                                    .current_model_entry()
+                                    .map_or_else(
+                                        || (provider.clone(), model.clone()),
+                                        |entry| (entry.model.provider, entry.model.id),
+                                    );
+                                match settings_controller
+                                    .save_default_model(&saved_provider, &saved_model)
+                                {
+                                    Ok(()) => {
+                                        if let Some(source) = &mut resource_source {
+                                            source.config = settings_controller.config().clone();
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let _ = agent_tx.send(PiMsg::AgentError(format!(
+                                            "Model {saved_provider}/{saved_model} applies to this session, but could not be saved: {err}",
+                                        )));
+                                    }
+                                }
                             }
                         }
                         Ok(UiCommand::Prewalk { action }) => {
@@ -15937,6 +15968,25 @@ pub fn run(
                                 .await
                             {
                                 plans.forget_model_restore();
+                                if let Some(entry) = handle.session().current_model_entry() {
+                                    let saved_provider = entry.model.provider;
+                                    let saved_model = entry.model.id;
+                                    match settings_controller
+                                        .save_default_model(&saved_provider, &saved_model)
+                                    {
+                                        Ok(()) => {
+                                            if let Some(source) = &mut resource_source {
+                                                source.config =
+                                                    settings_controller.config().clone();
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let _ = agent_tx.send(PiMsg::AgentError(format!(
+                                                "Model {saved_provider}/{saved_model} applies to this session, but could not be saved: {err}",
+                                            )));
+                                        }
+                                    }
+                                }
                             }
                         }
                         Ok(UiCommand::CycleSiblingBranch { forward }) => {
@@ -19696,38 +19746,57 @@ mod tests {
         let (_tx, model) = new_model();
         let mut sim = ProgramSimulator::new(model);
         sim.init();
-        let _ = frame_with_cursor(sim.model(), 40, 12);
-        sim.inject_event(Event::Paste(ftui::PasteEvent::new(
-            "first\r\nsecond\r\nthird\r\nfourth\r\nfifth\r\n",
-            true,
-        )));
-        assert_eq!(
-            sim.model().input.text(),
-            "first\nsecond\nthird\nfourth\nfifth\n"
-        );
+        let _ = frame_with_cursor(sim.model(), 40, 20);
+        let thirteen_lines = (1..=12)
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\r\n")
+            + "\r\n";
+        let expected_normalized = (1..=12)
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        sim.inject_event(Event::Paste(ftui::PasteEvent::new(thirteen_lines, true)));
+        assert_eq!(sim.model().input.text(), expected_normalized);
         assert_eq!(sim.model().input_rows(), MAX_INPUT_ROWS);
-        let (frame, cursor) = frame_with_cursor(sim.model(), 40, 12);
+        let (frame, cursor) = frame_with_cursor(sim.model(), 40, 20);
         let rows: Vec<_> = frame.lines().map(str::trim_end).collect();
-        assert_eq!(&rows[6..11], &["second", "third", "fourth", "fifth", ""]);
-        assert_eq!(cursor, Some((0, 10)));
+        assert_eq!(
+            &rows[7..19],
+            &[
+                "line2", "line3", "line4", "line5", "line6", "line7", "line8", "line9", "line10",
+                "line11", "line12", ""
+            ]
+        );
+        assert_eq!(cursor, Some((0, 18)));
 
-        // Six logical lines become five: the viewport's height stays capped,
+        // Thirteen logical lines become twelve: the viewport's height stays capped,
         // but it must reveal the first line instead of keeping a blank tail.
         sim.inject_event(key(KeyCode::Backspace, Modifiers::empty()));
         assert_eq!(sim.model().input_rows(), MAX_INPUT_ROWS);
-        let (frame, cursor) = frame_with_cursor(sim.model(), 40, 12);
+        let (frame, cursor) = frame_with_cursor(sim.model(), 40, 20);
         let rows: Vec<_> = frame.lines().map(str::trim_end).collect();
         assert_eq!(
-            &rows[6..11],
-            &["first", "second", "third", "fourth", "fifth"]
+            &rows[7..19],
+            &[
+                "line1", "line2", "line3", "line4", "line5", "line6", "line7", "line8", "line9",
+                "line10", "line11", "line12"
+            ]
         );
-        assert_eq!(cursor, Some((5, 10)));
+        assert_eq!(cursor, Some((6, 18)));
 
         sim.model_mut().input.undo();
-        let (frame, cursor) = frame_with_cursor(sim.model(), 40, 12);
+        let (frame, cursor) = frame_with_cursor(sim.model(), 40, 20);
         let rows: Vec<_> = frame.lines().map(str::trim_end).collect();
-        assert_eq!(&rows[6..11], &["second", "third", "fourth", "fifth", ""]);
-        assert_eq!(cursor, Some((0, 10)));
+        assert_eq!(
+            &rows[7..19],
+            &[
+                "line2", "line3", "line4", "line5", "line6", "line7", "line8", "line9", "line10",
+                "line11", "line12", ""
+            ]
+        );
+        assert_eq!(cursor, Some((0, 18)));
     }
 
     #[test]
@@ -19846,7 +19915,7 @@ mod tests {
             ("e\u{301}e\u{301}e\u{301}\n", 2, 3),
             ("👩\u{200d}🚀👩\u{200d}🚀x\n", 4, 3),
             ("ab\tcd\n", 3, 3),
-            ("a\nb\nc\nd\ne\nf", 10, MAX_INPUT_ROWS),
+            ("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm", 10, MAX_INPUT_ROWS),
         ] {
             model.input.set_text(text);
             assert_eq!(model.input_rows_at_width(width), expected, "{text:?}");
