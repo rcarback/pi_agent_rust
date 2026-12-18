@@ -10,8 +10,8 @@ use crate::connectors::http::HttpConnector;
 use crate::error::{Error, Result};
 use crate::extension_events::{ToolCallEventResult, ToolResultEventResult};
 use crate::extensions_js::{
-    ExtensionRepairEvent, ExtensionToolDef, HostcallKind, HostcallRequest, PiJsRuntime,
-    PiJsRuntimeConfig, js_to_json, json_to_js,
+    ExtensionRepairEvent, ExtensionToolDef, HostcallKind, HostcallRequest, ModuleResolutionSnapshot,
+    PiJsRuntime, PiJsRuntimeConfig, js_to_json, json_to_js,
 };
 use crate::hostcall_amac::AmacBatchExecutor;
 #[cfg(test)]
@@ -20,7 +20,8 @@ use crate::hostcall_rewrite::{
     HostcallRewriteEngine, HostcallRewritePlan, HostcallRewritePlanKind,
 };
 use crate::hostcall_superinstructions::{
-    HostcallSuperinstructionCompiler, HostcallSuperinstructionPlan, execute_with_superinstruction,
+    HostcallSuperinstructionCompiler, HostcallSuperinstructionPlan, opcode_window_signature_str,
+    select_best_plan_for_str_slice,
 };
 use crate::hostcall_trace_jit::{GuardContext, TraceJitCompiler};
 use crate::permissions::{PermissionStore, PersistedDecision};
@@ -438,7 +439,8 @@ pub struct SecretBrokerPolicy {
     pub secret_prefixes: Vec<String>,
     /// Exact env var names that are always treated as secrets (case-insensitive).
     pub secret_exact: Vec<String>,
-    /// Env vars on this list are never redacted, even if they match a pattern.
+    /// Env vars on this list bypass configurable secret patterns. Pi's private
+    /// terminal resume credential cannot be disclosed through this allowlist.
     pub disclosure_allowlist: Vec<String>,
     /// The replacement string used in place of secret values.
     pub redaction_placeholder: String,
@@ -1036,16 +1038,17 @@ pub struct SessionActionOrigin {
     generation: u64,
 }
 
-/// Usage of the active request's model context before extension transforms.
+/// A fresh context-usage snapshot for one extension dispatch.
 ///
-/// Supplied by the agent for one dispatch, never retained in the session-context
-/// cache. Tokens are a model-aware estimate, not cumulative billing usage.
+/// Session-backed measurements retain the latest successful provider usage and
+/// estimate its persistent tail. Unknown tokens preserve the reader's window
+/// without mislabeling a different whole-history estimate as measured usage.
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExtensionContextUsage {
-    tokens: u64,
+    tokens: Option<u64>,
     context_window: u32,
-    percent: f64,
+    percent: Option<f64>,
 }
 
 impl ExtensionContextUsage {
@@ -1059,16 +1062,33 @@ impl ExtensionContextUsage {
         #[allow(clippy::cast_precision_loss)]
         let percent = tokens as f64 / f64::from(context_window) * 100.0;
         Some(Self {
-            tokens,
+            tokens: Some(tokens),
             context_window,
-            percent,
+            percent: Some(percent),
         })
+    }
+
+    fn with_tokens(mut self, tokens: Option<u64>) -> Self {
+        self.tokens = tokens;
+        #[allow(clippy::cast_precision_loss)] // A display percentage, not a billing quantity.
+        {
+            self.percent =
+                tokens.map(|tokens| tokens as f64 / f64::from(self.context_window) * 100.0);
+        }
+        self
     }
 }
 
 /// Minimal session access for extensions (hostcalls).
 #[async_trait]
 pub trait ExtensionSession: Send + Sync {
+    /// Make lazy session history available before extension reads. Implementors
+    /// that already retain complete history need no preparation. Failures must
+    /// propagate to the caller instead of masquerading as an empty transcript.
+    async fn prepare_history(&self) -> Result<()> {
+        Ok(())
+    }
+
     async fn get_state(&self) -> Value;
     async fn get_messages(&self) -> Vec<SessionMessage>;
     async fn get_entries(&self) -> Vec<Value>;
@@ -1236,6 +1256,7 @@ use exec_mediation::{
     classify_process_termination, classify_recursive_delete, classify_reverse_shell,
     classify_system_shutdown, normalize_command_for_classification,
 };
+pub use protocol::run_hostcall_egraph_paired_benchmark;
 pub(crate) use protocol::validate_host_call;
 
 /// Classify a command string into dangerous command classes.
@@ -2771,6 +2792,30 @@ impl Default for ExtensionQuotaConfig {
 }
 
 impl ExtensionQuotaConfig {
+    /// Retain every bound from an older filename-based policy when an npm
+    /// entry acquires its package-qualified identity. `None` is unbounded.
+    fn restrict_to(&mut self, other: &Self) {
+        fn limit<T: Copy + Ord>(current: Option<T>, other: Option<T>) -> Option<T> {
+            match (current, other) {
+                (Some(left), Some(right)) => Some(left.min(right)),
+                (left, right) => left.or(right),
+            }
+        }
+
+        self.max_hostcalls_per_second = limit(
+            self.max_hostcalls_per_second,
+            other.max_hostcalls_per_second,
+        );
+        self.max_hostcalls_per_minute = limit(
+            self.max_hostcalls_per_minute,
+            other.max_hostcalls_per_minute,
+        );
+        self.max_hostcalls_total = limit(self.max_hostcalls_total, other.max_hostcalls_total);
+        self.max_subprocesses = limit(self.max_subprocesses, other.max_subprocesses);
+        self.max_write_bytes = limit(self.max_write_bytes, other.max_write_bytes);
+        self.max_http_requests = limit(self.max_http_requests, other.max_http_requests);
+    }
+
     /// Create quota defaults appropriate for a given policy mode.
     ///
     /// - **Strict**: restrictive burst/rate limits and low subprocess fan-out.
@@ -9625,9 +9670,26 @@ impl ExtensionPolicy {
 
     /// Evaluate policy for a capability with optional extension context.
     ///
-    /// Applies the full precedence chain documented above.
-    #[allow(clippy::too_many_lines)]
+    /// Applies the full precedence chain documented above. Package-qualified
+    /// identities also retain restrictions from their old filename ID.
+    /// An ambiguous filename allow cannot grant authority to a newly distinct
+    /// package, and a package-specific allow cannot erase an existing deny.
     pub fn evaluate_for(&self, capability: &str, extension_id: Option<&str>) -> PolicyCheck {
+        let check = self.evaluate_for_exact(capability, extension_id);
+        if let Some(alias) = extension_id
+            .and_then(package_extension_policy_alias)
+            .filter(|alias| self.per_extension.contains_key(*alias))
+        {
+            let inherited = self.evaluate_for_exact(capability, Some(alias));
+            if decision_strictness(inherited.decision) > decision_strictness(check.decision) {
+                return inherited;
+            }
+        }
+        check
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn evaluate_for_exact(&self, capability: &str, extension_id: Option<&str>) -> PolicyCheck {
         let normalized = capability.trim().to_ascii_lowercase();
         if normalized.is_empty() {
             return PolicyCheck {
@@ -9727,6 +9789,8 @@ impl ExtensionPolicy {
     /// Check whether a specific extension has any overrides configured.
     pub fn has_override(&self, extension_id: &str) -> bool {
         self.per_extension.contains_key(extension_id)
+            || package_extension_policy_alias(extension_id)
+                .is_some_and(|alias| self.per_extension.contains_key(alias))
     }
 
     /// Create a policy from a named profile.
@@ -9876,9 +9940,17 @@ impl PolicySnapshot {
             || self.fallback.evaluate_for(capability, extension_id),
             |cap| {
                 let idx = cap.index();
-                let entry = extension_id
+                let mut entry = extension_id
                     .and_then(|id| self.per_extension.get(id))
                     .map_or(&self.global[idx], |arr| &arr[idx]);
+                if let Some(inherited) = extension_id
+                    .and_then(package_extension_policy_alias)
+                    .and_then(|alias| self.per_extension.get(alias))
+                    .map(|arr| &arr[idx])
+                    && decision_strictness(inherited.decision) > decision_strictness(entry.decision)
+                {
+                    entry = inherited;
+                }
                 PolicyCheck {
                     decision: entry.decision,
                     capability: capability.to_string(),
@@ -9895,7 +9967,9 @@ impl PolicySnapshot {
     ) -> [SnapshotEntry; NUM_CAPABILITIES] {
         let mut decisions = [SnapshotEntry::default(); NUM_CAPABILITIES];
         for cap in ALL_CAPABILITIES {
-            let check = policy.evaluate_for(cap.as_str(), extension_id);
+            // Store only this key's own decision. lookup applies one literal
+            // filename alias, even when that filename itself contains "npm:".
+            let check = policy.evaluate_for_exact(cap.as_str(), extension_id);
             decisions[cap.index()] = SnapshotEntry {
                 decision: check.decision,
                 reason: Self::intern_reason(&check.reason),
@@ -10838,6 +10912,81 @@ pub struct JsExtensionLoadSpec {
     pub api_version: String,
 }
 
+/// Reserved prefixes distinguish inferred package identities from
+/// explicit extension-manifest IDs (which cannot contain `:`). The suffix is
+/// only a restrictive policy alias; it never supplies a permission grant.
+fn package_extension_policy_alias(extension_id: &str) -> Option<&str> {
+    let qualified = extension_id
+        .strip_prefix("npm:")
+        .or_else(|| extension_id.strip_prefix("package:"))?;
+    let (package, alias) = qualified.split_once(':')?;
+    (!package.is_empty() && !alias.is_empty()).then_some(alias)
+}
+
+fn extension_package_name(name: &str) -> Option<&str> {
+    let valid_component = |component: &str| {
+        !component.is_empty()
+            && component != "."
+            && component != ".."
+            && component
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    };
+    let valid = if let Some(scoped) = name.strip_prefix('@') {
+        let (scope, package) = scoped.split_once('/')?;
+        valid_component(scope) && valid_component(package)
+    } else {
+        valid_component(name)
+    };
+    valid.then_some(name)
+}
+
+fn is_node_modules_directory(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| {
+            value == "node_modules" || (cfg!(windows) && value.eq_ignore_ascii_case("node_modules"))
+        })
+}
+
+/// Confirm the package name against its installed location, independently of
+/// the stricter application-storage namespace rules. A package named `auth`,
+/// for example, has an identity but still cannot own Pi's auth directory.
+fn npm_extension_package_name<'a>(package_root: &Path, name: &'a str) -> Option<&'a str> {
+    let name = extension_package_name(name)?;
+    if let Some(scoped) = name.strip_prefix('@') {
+        let (scope, package) = scoped.split_once('/')?;
+        let scope_root = package_root.parent()?;
+        if package_root.file_name()?.to_str()? != package
+            || scope_root.file_name()?.to_str()? != format!("@{scope}")
+            || !is_node_modules_directory(scope_root.parent()?)
+        {
+            return None;
+        }
+    } else if package_root.file_name()?.to_str()? != name
+        || !is_node_modules_directory(package_root.parent()?)
+    {
+        return None;
+    }
+    Some(name)
+}
+
+fn extension_package_identity_prefix(package_root: &Path, name: &str) -> Option<&'static str> {
+    extension_package_name(name)?;
+    if npm_extension_package_name(package_root, name).is_some() {
+        Some("npm")
+    } else if package_root.ancestors().any(is_node_modules_directory) {
+        // An installed package with a mismatching name must not bypass the
+        // install-name check by falling back to a local-package identity.
+        None
+    } else {
+        // The caller has established that the nearest owning manifest
+        // declares this exact entry. Git/local package names supply identity
+        // only, never npm storage grants or another package's roots.
+        Some("package")
+    }
+}
+
 impl JsExtensionLoadSpec {
     pub fn from_entry_path(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
@@ -10863,7 +11012,7 @@ impl JsExtensionLoadSpec {
             )));
         }
 
-        let extension_id = if file_stem == "index" {
+        let mut extension_id = if file_stem == "index" {
             entry_path
                 .parent()
                 .and_then(|p| p.file_name())
@@ -10901,6 +11050,28 @@ impl JsExtensionLoadSpec {
                 {
                     version = manifest_version.trim().to_string();
                 }
+            }
+        }
+
+        // Nested entrypoints such as src/index.ts and dist/extension.js are
+        // common across unrelated npm, Git and local packages. Qualify the
+        // owner using the package that actually declares this exact entry,
+        // never an arbitrary ancestor's display name. Explicit manifest IDs
+        // still take the separate from_manifest path and remain unchanged.
+        // Malformed manifests still fail closed at group admission; they do
+        // not acquire a package identity through a best-effort metadata read.
+        if let Ok(JsExtensionProvenance::DeclaredPackage(root)) =
+            js_extension_provenance(&entry_path, &mut JsPackageEntryCache::new())
+            && let Ok(Some(json)) = read_js_package_manifest(&root.join("package.json"))
+            && let Some(package_name) = json.get("name").and_then(Value::as_str)
+            && let Some(prefix) = extension_package_identity_prefix(&root, package_name)
+        {
+            extension_id = format!("{prefix}:{package_name}:{extension_id}");
+            name = package_name.to_string();
+            if let Some(package_version) = json.get("version").and_then(Value::as_str)
+                && !package_version.trim().is_empty()
+            {
+                version = package_version.trim().to_string();
             }
         }
 
@@ -11753,6 +11924,11 @@ enum JsRuntimeCommand {
         deadline: Instant,
         reply: oneshot::Sender<Vec<ExtensionRepairEvent>>,
     },
+    /// Read bounded, non-draining module-resolution evidence.
+    ModuleResolutionSnapshot {
+        deadline: Instant,
+        reply: oneshot::Sender<Result<ModuleResolutionSnapshot>>,
+    },
     /// Reset every realm and remove all shards from actor routing.
     ///
     /// The next load is always a cold transactional rebuild; no realm-local
@@ -12369,10 +12545,54 @@ pub struct JsExtensionRuntimeHandle {
     /// with the manager-side static-registration fallback so every
     /// conformance-only behavior observes the same per-runtime decision.
     compat_scan_mode: bool,
-    /// Receives `()` when the runtime thread exits its event loop.
-    /// Wrapped in `Arc<Mutex<Option<_>>>` so only the first `shutdown()`
-    /// caller actually awaits the signal.
-    exit_signal: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+    /// Every shutdown caller observes the same confirmed actor exit. The
+    /// receiver stays owned by the handle when a waiter times out or drops.
+    exit_signal: Arc<JsRuntimeExitSignal>,
+}
+
+struct JsRuntimeExitSignal {
+    receiver: futures::lock::Mutex<oneshot::Receiver<()>>,
+    confirmed: AtomicBool,
+}
+
+impl JsRuntimeExitSignal {
+    fn new(receiver: oneshot::Receiver<()>) -> Arc<Self> {
+        Arc::new(Self {
+            receiver: futures::lock::Mutex::new(receiver),
+            confirmed: AtomicBool::new(false),
+        })
+    }
+
+    async fn wait(&self) -> bool {
+        if self.confirmed.load(StdOrdering::Acquire) {
+            return true;
+        }
+        // Borrow the retained receiver in place. Dropping this wait releases
+        // the mutex without losing the receipt; another caller can retry.
+        let mut receiver = self.receiver.lock().await;
+        if self.confirmed.load(StdOrdering::Acquire) {
+            return true;
+        }
+        let cx = Cx::for_request();
+        let confirmed = match receiver.recv(&cx).await {
+            Ok(()) => true,
+            Err(oneshot::RecvError::Cancelled) => false,
+            Err(error) => {
+                // The sender belongs to the actor. Its destruction also
+                // confirms exit, unlike cancellation of this receiver.
+                tracing::warn!(
+                    event = "extension_runtime.shutdown_exit_signal_dropped",
+                    %error,
+                    "JS extension runtime exit signal channel closed before ack"
+                );
+                true
+            }
+        };
+        if confirmed {
+            self.confirmed.store(true, StdOrdering::Release);
+        }
+        confirmed
+    }
 }
 
 impl Clone for JsExtensionRuntimeHandle {
@@ -12401,6 +12621,10 @@ impl Clone for JsExtensionRuntimeHandle {
 /// by that same filter and omits bindings unsuitable for child environments,
 /// allowing safe copies without exposing secret names or values.
 fn apply_env_capability(config: &mut PiJsRuntimeConfig, policy: &ExtensionPolicy) {
+    let has_explicit_environment = !config.env.is_empty();
+    config
+        .env
+        .retain(|key, _| !key.eq_ignore_ascii_case("OSC7577_TOKEN"));
     // Capture once when at least one realm can use the snapshot. Each runtime
     // applies evaluate_for again with its immutable owner before exposing any
     // keys, values or child environment. A global deny still defeats every
@@ -12414,12 +12638,13 @@ fn apply_env_capability(config: &mut PiJsRuntimeConfig, policy: &ExtensionPolicy
         return;
     }
     config.deny_env = false;
-    if config.env.is_empty() {
+    if !has_explicit_environment {
         // `std::env::vars()` panics on non-UTF-8 names/values; use the OS
         // variant and skip entries that cannot be represented as UTF-8
         // (they could not round-trip through the JS bridge anyway).
         config.env = std::env::vars_os()
             .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+            .filter(|(key, _)| !key.eq_ignore_ascii_case("OSC7577_TOKEN"))
             .collect();
     }
 }
@@ -12567,6 +12792,7 @@ impl JsExtensionRuntimeHandle {
                 }
 
                 let mut shard_set = JsRuntimeShardSet::default();
+                let mut failed_module_resolutions = ModuleResolutionSnapshot::default();
 
                 while !actor_lifecycle.is_stopped() {
                     // Commands, especially lifecycle operations, take priority
@@ -12636,6 +12862,8 @@ impl JsExtensionRuntimeHandle {
                             let fingerprint_short =
                                 short_warm_pool_fingerprint(&load_fingerprint).to_string();
                             let next_provider_stream_id = shard_set.next_provider_stream_id;
+                            let candidate_observations =
+                                Rc::new(RefCell::new(ModuleResolutionSnapshot::default()));
                             let build_result = timeout(
                                 wall_now(),
                                 Duration::from_millis(timeout_ms),
@@ -12646,9 +12874,18 @@ impl JsExtensionRuntimeHandle {
                                     &specs,
                                     origin.as_ref(),
                                     deadline,
+                                    Rc::clone(&candidate_observations),
                                 )),
                             )
                             .await;
+                            // Build guards capture observations even when the
+                            // timeout drops a partially loaded candidate. Keep
+                            // them until this candidate is actually installed;
+                            // a closed reply or expired cleanup budget can also
+                            // abandon an otherwise successful build.
+                            failed_module_resolutions =
+                                std::mem::take(&mut *candidate_observations.borrow_mut());
+                            failed_module_resolutions.complete = false;
                             let result = match build_result {
                                 Err(_) => Err(Error::extension(
                                     "JS extension runtime load expired during actor execution",
@@ -12716,6 +12953,8 @@ impl JsExtensionRuntimeHandle {
                                         shard.provider_generation = Some(provider_generation);
                                     }
                                     shard_set = candidate;
+                                    failed_module_resolutions =
+                                        ModuleResolutionSnapshot::default();
                                     tracing::info!(
                                         event = "extension_runtime.shards.reload",
                                         reload_mode = "cold_transactional",
@@ -13381,6 +13620,31 @@ impl JsExtensionRuntimeHandle {
                                 .collect();
                             let _ = reply.send(&cx, events);
                         }
+                        JsRuntimeCommand::ModuleResolutionSnapshot { deadline, reply } => {
+                            if reply.is_closed() {
+                                continue;
+                            }
+                            let result = (|| {
+                                js_runtime_remaining_timeout_ms(
+                                    deadline,
+                                    "module-resolution query",
+                                )?;
+                                let mut snapshot = failed_module_resolutions.clone();
+                                for shard in &shard_set.shards {
+                                    js_runtime_remaining_timeout_ms(
+                                        deadline,
+                                        "module-resolution query",
+                                    )?;
+                                    snapshot.merge(shard.runtime.module_resolution_snapshot());
+                                }
+                                js_runtime_remaining_timeout_ms(
+                                    deadline,
+                                    "module-resolution query",
+                                )?;
+                                Ok(snapshot)
+                            })();
+                            let _ = reply.send(&cx, result);
+                        }
                         JsRuntimeCommand::ResetTransientState { deadline, reply } => {
                             if reply.is_closed() {
                                 continue;
@@ -13392,6 +13656,10 @@ impl JsExtensionRuntimeHandle {
                                 continue;
                             }
                             let result = scrub_and_drop_runtime_shards(&mut shard_set, &warm_pool).await;
+                            // The reset gate drops every realm even when its
+                            // scrub report contains errors. No candidate or
+                            // active-load history belongs to the reset actor.
+                            failed_module_resolutions = ModuleResolutionSnapshot::default();
                             let _ = reply.send(&cx, result);
                         }
                         #[cfg(test)]
@@ -13431,7 +13699,7 @@ impl JsExtensionRuntimeHandle {
             runtime_owner_lifetime: Some(runtime_owner_lifetime),
             manager_ref,
             compat_scan_mode,
-            exit_signal: Arc::new(Mutex::new(Some(exit_rx))),
+            exit_signal: JsRuntimeExitSignal::new(exit_rx),
         })
     }
 
@@ -13466,15 +13734,7 @@ impl JsExtensionRuntimeHandle {
             .map(SessionActionOriginSource::capture)
     }
 
-    /// Request the JS runtime thread to shut down gracefully.
-    ///
-    /// Signals shutdown and waits up to `budget` for the thread
-    /// to exit its event loop.  Returns `true` if the runtime exited
-    /// within the budget.
-    pub async fn shutdown(&self, budget: Duration) -> bool {
-        let cx = Cx::for_request();
-        let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
-
+    fn request_shutdown(&self) {
         // Stop is a latch, not an ordinary queued command. In particular,
         // waiting to send into a full queue must not consume an unbounded
         // amount of time before the cleanup budget starts.
@@ -13483,33 +13743,18 @@ impl JsExtensionRuntimeHandle {
         } else {
             let _ = self.sender.try_send(JsRuntimeCommand::Shutdown);
         }
+    }
 
-        // Take the exit signal — only the first caller can await it.
-        let exit_rx = {
-            let Ok(mut guard) = self.exit_signal.lock() else {
-                return false;
-            };
-            guard.take()
-        };
-
-        let Some(mut rx) = exit_rx else {
-            // Already shut down or another caller is waiting.
-            return true;
-        };
-
-        match timeout(wall_now(), budget, rx.recv(&cx)).await {
-            Ok(Ok(())) => true,
-            Ok(Err(err)) => {
-                // Sender dropped without explicit ack: runtime is gone, so cleanup is
-                // complete, but log for postmortem visibility.
-                tracing::warn!(
-                    event = "extension_runtime.shutdown_exit_signal_dropped",
-                    budget_ms,
-                    error = %err,
-                    "JS extension runtime exit signal channel closed before ack"
-                );
-                true
-            }
+    /// Request the JS runtime thread to shut down gracefully.
+    ///
+    /// Every caller waits for the same actor-exit acknowledgement, with its
+    /// own budget. A timeout or dropped wait does not consume that receipt or
+    /// let a concurrent caller mistake an in-progress shutdown for success.
+    pub async fn shutdown(&self, budget: Duration) -> bool {
+        self.request_shutdown();
+        let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
+        match timeout(wall_now(), budget, self.exit_signal.wait()).await {
+            Ok(confirmed) => confirmed,
             Err(_) => {
                 tracing::warn!(
                     event = "extension_runtime.shutdown_timeout",
@@ -14089,6 +14334,54 @@ impl JsExtensionRuntimeHandle {
             return Vec::new();
         };
         reply_rx.recv(&cx).await.unwrap_or_default()
+    }
+
+    /// Read module-resolution evidence without draining it.
+    ///
+    /// Failed or interrupted candidate loads remain visible alongside active
+    /// shards until a fresh candidate is installed or the actor is reset.
+    /// Unavailable actor replies are errors, so missing evidence cannot appear
+    /// to be a complete ledger.
+    pub async fn module_resolution_snapshot(&self) -> Result<ModuleResolutionSnapshot> {
+        if self
+            .actor_lifecycle
+            .upgrade()
+            .is_none_or(|actor| actor.is_stopped())
+        {
+            return Err(Error::extension(
+                "JS extension runtime is shut down during module-resolution query",
+            ));
+        }
+        let timeout_ms = EXTENSION_QUERY_BUDGET_MS;
+        let deadline = js_runtime_request_deadline(timeout_ms);
+        let cx = cx_with_deadline(timeout_ms);
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        let command = JsRuntimeCommand::ModuleResolutionSnapshot {
+            deadline,
+            reply: reply_tx,
+        };
+        let fut = async move {
+            self.sender
+                .send(&cx, command)
+                .await
+                .map_err(|_| Error::extension("JS extension runtime channel closed"))?;
+            reply_rx
+                .recv(&cx)
+                .await
+                .map_err(|_| Error::extension("JS extension runtime task cancelled"))?
+        };
+
+        timeout(
+            wall_now(),
+            Duration::from_millis(timeout_ms),
+            box_send_future(fut),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(Error::extension(format!(
+                "JS extension runtime module-resolution query timed out after {timeout_ms}ms"
+            )))
+        })
     }
 
     /// Fully reset every isolated extension realm's transient state.
@@ -14869,6 +15162,13 @@ fn js_extension_provenance(
     })
 }
 
+/// Resolve a file entry's source boundary using the same package declarations
+/// and independent-entry rules as runtime shard construction.
+pub(crate) fn js_extension_source_root(entry: &Path) -> Result<PathBuf> {
+    js_extension_provenance(entry, &mut JsPackageEntryCache::new())
+        .map(|provenance| provenance.filesystem_root())
+}
+
 #[derive(Debug)]
 struct JsExtensionSpecPlan<'a> {
     spec: &'a JsExtensionLoadSpec,
@@ -15240,6 +15540,152 @@ mod application_storage_tests {
     }
 
     #[test]
+    fn npm_extension_identity_requires_owning_declaration_and_matching_install_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let make_package = |directory: &str, name: &str, declaration: &str| {
+            let root = temp.path().join(directory);
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::write(
+                root.join("package.json"),
+                json!({"name": name, "pi": {"extensions": [declaration]}}).to_string(),
+            )
+            .unwrap();
+            let entry = root.join("src/index.mjs");
+            fs::write(&entry, "export default function() {}").unwrap();
+            (root, entry)
+        };
+        for (directory, name, expected) in [
+            ("node_modules/pi.tool", "pi.tool", "npm:pi.tool:src"),
+            (
+                "node_modules/@fixture/pkg_test",
+                "@fixture/pkg_test",
+                "npm:@fixture/pkg_test:src",
+            ),
+            ("node_modules/auth", "auth", "npm:auth:src"),
+            ("node_modules/installed", "different-name", "src"),
+            (
+                "loose-package",
+                "loose-package",
+                "package:loose-package:src",
+            ),
+            ("invalid-package", "invalid:name", "src"),
+            ("empty-package", "", "src"),
+        ] {
+            let (_, entry) = make_package(directory, name, "./src/index.mjs");
+            assert_eq!(
+                JsExtensionLoadSpec::from_entry_path(entry)
+                    .unwrap()
+                    .extension_id,
+                expected
+            );
+        }
+
+        let (_, undeclared) = make_package("node_modules/undeclared", "undeclared", "./other.mjs");
+        assert_eq!(
+            JsExtensionLoadSpec::from_entry_path(undeclared)
+                .unwrap()
+                .extension_id,
+            "src"
+        );
+
+        let (root, entry) = make_package("node_modules/outer", "outer", "./src/index.mjs");
+        fs::write(
+            root.join("src/package.json"),
+            r#"{"name":"nested-package"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            JsExtensionLoadSpec::from_entry_path(entry)
+                .unwrap()
+                .extension_id,
+            "src",
+            "an outer declaration cannot cross a nearer package boundary"
+        );
+
+        let (root, _) = make_package("node_modules/explicit", "explicit", "./src/index.mjs");
+        let manifest: ExtensionManifest = serde_json::from_value(json!({
+            "schema": "pi.ext.manifest.v1", "extension_id": "chosen-owner",
+            "name": "Explicit name", "version": "1.0.0", "api_version": PROTOCOL_VERSION,
+            "runtime": "js", "entrypoint": "src/index.mjs",
+        }))
+        .unwrap();
+        assert_eq!(
+            JsExtensionLoadSpec::from_manifest(&manifest, &root)
+                .unwrap()
+                .extension_id,
+            "chosen-owner"
+        );
+        assert_eq!(
+            package_extension_policy_alias("npm:pi.tool:entry:part"),
+            Some("entry:part")
+        );
+        assert!(npm_extension_package_name(Path::new("node_modules/foo:bar"), "foo:bar").is_none());
+    }
+
+    #[test]
+    fn local_package_identity_requires_owning_declaration_and_grants_no_npm_storage() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("git/github.com/fixture/context-mode");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"context-mode","version":"1.0.0","pi":{"extensions":["./src/index.mjs"]}}"#,
+        )
+        .unwrap();
+        let entry = root.join("src/index.mjs");
+        fs::write(&entry, "export default function() {}").unwrap();
+        let spec = JsExtensionLoadSpec::from_entry_path(&entry).unwrap();
+        assert_eq!(spec.extension_id, "package:context-mode:src");
+        let original_identity = spec.extension_id.clone();
+        let specs = vec![spec];
+        let explicit = HashSet::from([safe_canonicalize(&entry)]);
+        let grouped = group_js_extension_specs(&specs, &explicit).unwrap();
+        let storage = collect_js_application_storage_namespaces(&grouped);
+        assert!(
+            storage.owned.iter().all(|(_, roots)| roots.is_empty()),
+            "a Git package name must not acquire npm application storage"
+        );
+        assert!(storage.denied.is_empty());
+
+        // Package updates and different checkout locations do not change the
+        // declared identity; unrelated copies still collide at group admission.
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"context-mode","version":"2.0.0","pi":{"extensions":["./src/index.mjs"]}}"#,
+        )
+        .unwrap();
+        let reloaded = JsExtensionLoadSpec::from_entry_path(&entry).unwrap();
+        assert_eq!(reloaded.extension_id, original_identity);
+        assert_eq!(reloaded.version, "2.0.0");
+
+        // Merely naming an ancestor package is insufficient: its declaration
+        // must cover this exact entry, and a nearer package remains a boundary.
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"context-mode","pi":{"extensions":["./different.mjs"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            JsExtensionLoadSpec::from_entry_path(&entry)
+                .unwrap()
+                .extension_id,
+            "src"
+        );
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"context-mode","pi":{"extensions":["./src/index.mjs"]}}"#,
+        )
+        .unwrap();
+        fs::write(root.join("src/package.json"), r#"{"name":"nested"}"#).unwrap();
+        assert_eq!(
+            JsExtensionLoadSpec::from_entry_path(entry)
+                .unwrap()
+                .extension_id,
+            "src"
+        );
+    }
+
+    #[test]
     fn nested_package_entry_cannot_borrow_an_ancestor_root_or_storage_namespace() {
         let temp = tempfile::tempdir().unwrap();
         let outer = temp.path().join("node_modules/outer");
@@ -15417,12 +15863,14 @@ mod application_storage_tests {
             ]
         );
 
-        // A loose entry with the same legacy filename-derived ID cannot
+        // A loose entry explicitly claiming the package-qualified ID cannot
         // borrow the verified package's persistent storage capability.
         let loose = temp.path().join("loose/extension.js");
         fs::create_dir_all(loose.parent().unwrap()).unwrap();
         fs::write(&loose, "export default function(pi) {}").unwrap();
-        let specs = vec![valid, JsExtensionLoadSpec::from_entry_path(loose).unwrap()];
+        let mut loose = JsExtensionLoadSpec::from_entry_path(loose).unwrap();
+        loose.extension_id.clone_from(&valid.extension_id);
+        let specs = vec![valid, loose];
         let explicit = specs.iter().map(|spec| spec.entry_path.clone()).collect();
         assert!(group_js_extension_specs(&specs, &explicit).is_err());
         let grouped = storage_plans_without_group_admission(&specs);
@@ -15551,6 +15999,22 @@ pub(crate) fn sanitize_extension_data_id(extension_id: &str) -> String {
     format!("{prefix}-{suffix}")
 }
 
+/// Keep candidate evidence alive across load errors and future cancellation.
+/// The extra runtime reference ensures its ledger is read before the realm is
+/// destroyed, regardless of which prepared or installed candidate owns it.
+struct JsModuleResolutionCaptureGuard {
+    runtime: Rc<PiJsRuntime>,
+    collected: Rc<RefCell<ModuleResolutionSnapshot>>,
+}
+
+impl Drop for JsModuleResolutionCaptureGuard {
+    fn drop(&mut self) {
+        self.collected
+            .borrow_mut()
+            .merge(self.runtime.module_resolution_snapshot());
+    }
+}
+
 async fn build_js_runtime_shards(
     warm_pool: &crate::extensions_js::WarmIsolatePool,
     policy: &ExtensionPolicy,
@@ -15558,6 +16022,7 @@ async fn build_js_runtime_shards(
     specs: &[JsExtensionLoadSpec],
     origin: Option<&SessionActionOrigin>,
     root_deadline: Instant,
+    resolution_observations: Rc<RefCell<ModuleResolutionSnapshot>>,
 ) -> Result<JsRuntimeShardSet> {
     let explicit_entry_paths = specs
         .iter()
@@ -15573,6 +16038,7 @@ async fn build_js_runtime_shards(
     let application_namespaces = collect_js_application_storage_namespaces(&grouped_specs);
 
     let mut prepared = Vec::with_capacity(shard_count);
+    let mut resolution_captures = Vec::with_capacity(shard_count);
     let mut application_roots_by_id = Vec::with_capacity(shard_count);
     let mut configuration_files_by_id = Vec::with_capacity(shard_count);
     let mut denied_application_roots = BTreeSet::new();
@@ -15614,6 +16080,11 @@ async fn build_js_runtime_shards(
             extension_id.clone(),
         )
         .await?;
+        let runtime = Rc::new(runtime);
+        resolution_captures.push(JsModuleResolutionCaptureGuard {
+            runtime: Rc::clone(&runtime),
+            collected: Rc::clone(&resolution_observations),
+        });
 
         // Resolve a namespace only in its owner's realm. A peer may have a
         // different env capability and therefore a different effective HOME;
@@ -15626,6 +16097,14 @@ async fn build_js_runtime_shards(
             .iter()
             .find(|(owner, _)| owner == &extension_id)
         {
+            // Only the admitted, unambiguous installed package may consume
+            // this settings section. Never grant access to the agent directory.
+            if namespaces
+                .iter()
+                .any(|ns| ns == Path::new("@rochecompaan/pi-context-paging"))
+            {
+                runtime.allow_agent_settings_section(&extension_id, "contextPaging");
+            }
             roots.extend(
                 namespaces
                     .iter()
@@ -15768,7 +16247,7 @@ async fn build_js_runtime_shards(
         candidate.shards.push(JsRuntimeShard {
             extension_id,
             tool_generation: Uuid::new_v4(),
-            runtime: Rc::new(runtime),
+            runtime,
             published_provider_specs: snapshot.providers.clone(),
             published_mcp_specs: snapshot.mcp_servers.clone(),
             published_command_specs: snapshot.slash_commands.clone(),
@@ -16589,6 +17068,26 @@ fn remaining_js_task_timeout(deadline: Instant, operation: &str) -> Result<Durat
         })
 }
 
+fn is_session_before_event(event_name: &str) -> bool {
+    matches!(
+        event_name,
+        "session_before_switch"
+            | "session_before_fork"
+            | "session_before_compact"
+            | "session_before_tree"
+    )
+}
+
+fn event_response_cancels(response: &Value) -> bool {
+    response.as_bool() == Some(false)
+        || response.get("cancel").and_then(Value::as_bool) == Some(true)
+        || response.get("cancelled").and_then(Value::as_bool) == Some(true)
+}
+
+fn session_event_response_cancels(event_name: &str, response: &Value) -> bool {
+    is_session_before_event(event_name) && event_response_cancels(response)
+}
+
 fn json_value_is_truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -16975,6 +17474,9 @@ async fn dispatch_extension_event_across_shards_until(
                 else {
                     continue;
                 };
+                if value.get("__pi_context_aborted") == Some(&Value::Bool(true)) {
+                    return Ok(value);
+                }
                 let next = if value.is_array() {
                     Some(value)
                 } else {
@@ -17183,8 +17685,7 @@ async fn dispatch_extension_event_across_shards_until(
             }
             let should_stop = (event_name == "tool_call"
                 && value.get("block").is_some_and(json_value_is_truthy))
-                || (event_name.starts_with("session_before_")
-                    && value.get("cancel").is_some_and(json_value_is_truthy));
+                || session_event_response_cancels(event_name, &value);
             last = Some(value);
             if should_stop {
                 return Ok(last.expect("value assigned above"));
@@ -20091,7 +20592,7 @@ async fn prompt_capability_once(
     }
 }
 
-// NOTE: Superseded by resolve_shared_policy_prompt in dispatch_host_call_shared (bd-1uy.1.3).
+// NOTE: Superseded by resolve_extension_policy_prompt in dispatch_host_call_shared (bd-1uy.1.3).
 #[allow(dead_code, clippy::future_not_send)]
 async fn resolve_js_hostcall_policy_decision(
     host: &JsRuntimeHost,
@@ -20427,7 +20928,7 @@ pub async fn dispatch_host_call_shared(
         PolicyDecision::Deny => (PolicyDecision::Deny, policy_check.reason),
         PolicyDecision::Prompt => {
             // Check prompt cache, then prompt the user.
-            resolve_shared_policy_prompt(ctx, capability).await
+            resolve_extension_policy_prompt(ctx.manager.as_ref(), ctx.extension_id, capability).await
         }
     };
 
@@ -21221,16 +21722,15 @@ const fn extension_body_type_name(body: &ExtensionBody) -> &'static str {
 
 /// Resolve a policy `Prompt` decision using the extension manager cache + UI.
 #[allow(clippy::future_not_send)]
-async fn resolve_shared_policy_prompt(
-    ctx: &HostCallContext<'_>,
+async fn resolve_extension_policy_prompt(
+    manager: Option<&ExtensionManager>,
+    extension_id: Option<&str>,
     capability: &str,
 ) -> (PolicyDecision, String) {
     // Check prompt cache.
-    if let Some(ext_id) = ctx.extension_id
-        && let Some(allow) = ctx
-            .manager
-            .as_ref()
-            .and_then(|m| m.cached_policy_prompt_decision(ext_id, capability))
+    if let Some(ext_id) = extension_id
+        && let Some(allow) =
+            manager.and_then(|manager| manager.cached_policy_prompt_decision(ext_id, capability))
     {
         let decision = if allow {
             PolicyDecision::Allow
@@ -21246,11 +21746,11 @@ async fn resolve_shared_policy_prompt(
     }
 
     // Prompt the user via UI.
-    let Some(ref manager) = ctx.manager else {
+    let Some(manager) = manager else {
         return (PolicyDecision::Deny, "shutdown".to_string());
     };
 
-    let prompt_ext_id = ctx.extension_id.unwrap_or("<unknown>");
+    let prompt_ext_id = extension_id.unwrap_or("<unknown>");
     let outcome = prompt_capability_once(manager, prompt_ext_id, capability).await;
     let (decision, reason) = match outcome {
         CapabilityPromptOutcome::UserDecision {
@@ -21260,7 +21760,7 @@ async fn resolve_shared_policy_prompt(
         } => {
             let persistence_failed = remember_capability_prompt_decision(
                 manager,
-                ctx.extension_id,
+                extension_id,
                 capability,
                 allow,
                 persist,
@@ -21374,11 +21874,7 @@ async fn dispatch_shared_allowed(
             #[allow(clippy::collection_is_never_read)]
             let mut _reactor_completion = None;
             if let Some(ref manager) = ctx.manager {
-                match manager.reactor_submit(
-                    call.call_id.clone(),
-                    opcode,
-                    params_without_key(&call.params, "op"),
-                ) {
+                match manager.reactor_submit_lazy(&call.call_id, opcode, &call.params) {
                     Some(Ok(reactor_req)) => {
                         tracing::trace!(
                             event = "host_call.reactor_routed",
@@ -21464,6 +21960,20 @@ async fn dispatch_hostcall_session_fast_ref(
     };
 
     let opcode = parse_session_opcode_atom(op);
+    if matches!(
+        opcode,
+        Some(
+            CommonHostcallOpcode::SessionGetMessages
+                | CommonHostcallOpcode::SessionGetEntries
+                | CommonHostcallOpcode::SessionGetBranch
+        )
+    ) && let Err(err) = session.prepare_history().await
+    {
+        return HostcallOutcome::Error {
+            code: err.hostcall_error_code().to_string(),
+            message: err.to_string(),
+        };
+    }
     let invalidate_ctx_cache = matches!(
         opcode,
         Some(
@@ -21625,6 +22135,7 @@ async fn dispatch_shared_allowed_fast(
                 &call.call_id,
                 "read",
                 &call.params,
+                NativeToolPolicy::from_context(ctx),
             )
             .await
         }
@@ -21635,6 +22146,7 @@ async fn dispatch_shared_allowed_fast(
                 &call.call_id,
                 "write",
                 &call.params,
+                NativeToolPolicy::from_context(ctx),
             )
             .await
         }
@@ -21645,6 +22157,7 @@ async fn dispatch_shared_allowed_fast(
                 &call.call_id,
                 "edit",
                 &call.params,
+                NativeToolPolicy::from_context(ctx),
             )
             .await
         }
@@ -21655,6 +22168,7 @@ async fn dispatch_shared_allowed_fast(
                 &call.call_id,
                 "bash",
                 &call.params,
+                NativeToolPolicy::from_context(ctx),
             )
             .await
         }
@@ -22089,8 +22603,15 @@ async fn dispatch_shared_allowed_legacy(
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            dispatch_hostcall_tool(ctx.tools, ctx.js_runtime, &call.call_id, name, &call.params)
-                .await
+            dispatch_hostcall_tool(
+                ctx.tools,
+                ctx.js_runtime,
+                &call.call_id,
+                name,
+                &call.params,
+                NativeToolPolicy::from_context(ctx),
+            )
+            .await
         }
         "exec" => {
             let cmd = call
@@ -22484,6 +23005,56 @@ async fn dispatch_hostcall_with_runtime(
     host_result_to_outcome(result)
 }
 
+/// Extension capability authority for a native tool hostcall. Tool dispatch
+/// retains the caller's ordinary capability gate and checks stronger effects
+/// against this same extension identity before starting a backend.
+#[derive(Clone, Copy)]
+pub(crate) struct NativeToolPolicy<'a> {
+    pub policy: &'a ExtensionPolicy,
+    pub extension_id: Option<&'a str>,
+    pub manager: Option<&'a ExtensionManager>,
+}
+
+impl<'a> NativeToolPolicy<'a> {
+    fn from_context(ctx: &'a HostCallContext<'_>) -> Self {
+        Self {
+            policy: ctx.policy,
+            extension_id: ctx.extension_id,
+            manager: ctx.manager.as_ref(),
+        }
+    }
+}
+
+#[allow(clippy::future_not_send)]
+async fn native_read_capability_denial(
+    policy: NativeToolPolicy<'_>,
+    name: &str,
+    effects: crate::tools::ToolEffects,
+) -> Option<HostcallOutcome> {
+    for (required, capability) in [(effects.processes(), "exec"), (effects.networks(), "http")] {
+        if !required {
+            continue;
+        }
+        let check = policy.policy.evaluate_for(capability, policy.extension_id);
+        let (decision, reason) = match check.decision {
+            PolicyDecision::Prompt => {
+                resolve_extension_policy_prompt(policy.manager, policy.extension_id, capability)
+                    .await
+            }
+            decision => (decision, check.reason),
+        };
+        if decision != PolicyDecision::Allow {
+            return Some(HostcallOutcome::Error {
+                code: "denied".to_string(),
+                message: format!(
+                    "Native tool '{name}' requires capability '{capability}', denied by policy ({reason})"
+                ),
+            });
+        }
+    }
+    None
+}
+
 /// One replaceable progress snapshot bounds memory while JavaScript is busy.
 #[derive(Default)]
 struct NativeFactoryProgress {
@@ -22498,6 +23069,7 @@ pub(crate) async fn dispatch_hostcall_tool<C: crate::scheduler::Clock + 'static>
     call_id: &str,
     name: &str,
     params: &Value,
+    policy: NativeToolPolicy<'_>,
 ) -> HostcallOutcome {
     let builtin = params.get("builtin") == Some(&Value::Bool(true));
     if params
@@ -22554,6 +23126,50 @@ pub(crate) async fn dispatch_hostcall_tool<C: crate::scheduler::Clock + 'static>
             message: "Tool factory progress requires a JavaScript runtime".to_string(),
         };
     }
+    let input = params.get("input").cloned().unwrap_or(Value::Null);
+    let admission_cwd = if builtin { cwd } else { None };
+    let admission_options = if builtin { options } else { &empty_options };
+    // The native tool owns rebasing and option validation. Capture effects
+    // only after those transformations, then retain this exact handle and
+    // ceiling across capability prompts. Custom tools keep their own contract.
+    let admitted_effects = match tool.native_read_admission(&input, admission_cwd, admission_options) {
+        Some(Ok(effects)) => {
+            if let Some(denied) = native_read_capability_denial(policy, name, effects).await {
+                return denied;
+            }
+            let current = match tool.native_read_admission(&input, admission_cwd, admission_options) {
+                Some(Ok(current)) => current,
+                Some(Err(error)) => {
+                    return HostcallOutcome::Error {
+                        code: "io".to_string(),
+                        message: error.to_string(),
+                    };
+                }
+                None => {
+                    return HostcallOutcome::Error {
+                        code: "denied".to_string(),
+                        message: "READ_EFFECTS_CHANGED: native read admission changed during approval"
+                            .to_string(),
+                    };
+                }
+            };
+            if current.union(effects) != effects {
+                return HostcallOutcome::Error {
+                    code: "denied".to_string(),
+                    message: "READ_EFFECTS_CHANGED: native read requires effects that were not approved; retry the call"
+                        .to_string(),
+                };
+            }
+            Some(effects)
+        }
+        Some(Err(error)) => {
+            return HostcallOutcome::Error {
+                code: "io".to_string(),
+                message: error.to_string(),
+            };
+        }
+        None => None,
+    };
     let progress = stream.then(|| Arc::new(NativeFactoryProgress::default()));
     let on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>> =
         progress.as_ref().map(|progress| {
@@ -22566,11 +23182,15 @@ pub(crate) async fn dispatch_hostcall_tool<C: crate::scheduler::Clock + 'static>
                 progress.waker.wake();
             }) as Box<dyn Fn(ToolUpdate) + Send + Sync>
         });
-    let input = params.get("input").cloned().unwrap_or(Value::Null);
-    let mut execution = if builtin {
-        tool.execute_from_factory(call_id, input, cwd, options, on_update)
-    } else {
-        tool.execute(call_id, input, on_update)
+    let mut execution = match (builtin, admitted_effects) {
+        (true, Some(effects)) => tool.execute_from_factory_with_admitted_effects(
+            call_id, input, cwd, options, on_update, effects,
+        ),
+        (false, Some(effects)) => {
+            tool.execute_with_admitted_effects(call_id, input, on_update, None, effects)
+        }
+        (true, None) => tool.execute_from_factory(call_id, input, cwd, options, on_update),
+        (false, None) => tool.execute(call_id, input, on_update),
     };
     let mut sequence = 0_u64;
     let output = if let Some(progress) = progress {
@@ -23536,6 +24156,7 @@ export default async function(pi) {{
                 &[spec],
                 None,
                 js_runtime_request_deadline(5_000),
+                Rc::new(RefCell::new(ModuleResolutionSnapshot::default())),
             )
             .await
             .expect("activate extension without starving native I/O");
@@ -23593,7 +24214,11 @@ export default async function(pi) {{
             runtime_owner_lifetime: None,
             manager_ref: Weak::new(),
             compat_scan_mode: false,
-            exit_signal: Arc::new(Mutex::new(None)),
+            exit_signal: {
+                let (sender, receiver) = oneshot::channel();
+                drop(sender);
+                JsRuntimeExitSignal::new(receiver)
+            },
         };
         (
             JsProviderStreamStartGuard {
@@ -23838,6 +24463,16 @@ async fn dispatch_hostcall_session_ref(
         };
     };
 
+    if matches!(
+        op_kind,
+        SessionHostcallOp::GetMessages | SessionHostcallOp::GetEntries | SessionHostcallOp::GetBranch
+    ) && let Err(err) = session.prepare_history().await
+    {
+        return HostcallOutcome::Error {
+            code: err.hostcall_error_code().to_string(),
+            message: err.to_string(),
+        };
+    }
     let invalidate_ctx_cache = matches!(
         op_kind,
         SessionHostcallOp::AppendMessage
@@ -25206,6 +25841,7 @@ pub(crate) struct RegistrySnapshot {
     pub flags: Vec<Value>,
     /// Current working directory.
     pub cwd: Option<String>,
+    pub project_trusted: bool,
     /// Model registry key-value pairs.
     pub model_registry_values: HashMap<String, String>,
     /// Current provider identifier.
@@ -25345,6 +25981,7 @@ struct ExtensionManagerInner {
     mcp_servers: Vec<Value>,
     flags: Vec<Value>,
     cwd: Option<String>,
+    project_trusted: bool,
     model_registry_values: HashMap<String, String>,
     current_provider: Option<String>,
     current_model_id: Option<String>,
@@ -25445,7 +26082,24 @@ impl Default for ExtensionManager {
 pub struct ExtensionRegion {
     manager: ExtensionManager,
     cleanup_budget: Duration,
-    shutdown_done: std::sync::atomic::AtomicBool,
+    shutdown_started: AtomicBool,
+    shutdown_clean: AtomicBool,
+    runtime_shutdown_confirmed: AtomicBool,
+}
+
+/// A cancelled shutdown must still signal the actor. This guard deliberately
+/// does not certify cleanup: only the awaited exit receipt can do that.
+struct ExtensionRegionShutdownGuard {
+    runtime: Option<ExtensionRuntimeHandle>,
+    completed: bool,
+}
+
+impl Drop for ExtensionRegionShutdownGuard {
+    fn drop(&mut self) {
+        if !self.completed && let Some(runtime) = &self.runtime {
+            runtime.request_shutdown();
+        }
+    }
 }
 
 impl ExtensionRegion {
@@ -25454,7 +26108,9 @@ impl ExtensionRegion {
         Self {
             manager,
             cleanup_budget: ExtensionManager::DEFAULT_CLEANUP_BUDGET,
-            shutdown_done: std::sync::atomic::AtomicBool::new(false),
+            shutdown_started: AtomicBool::new(false),
+            shutdown_clean: AtomicBool::new(false),
+            runtime_shutdown_confirmed: AtomicBool::new(false),
         }
     }
 
@@ -25463,7 +26119,9 @@ impl ExtensionRegion {
         Self {
             manager,
             cleanup_budget: budget,
-            shutdown_done: std::sync::atomic::AtomicBool::new(false),
+            shutdown_started: AtomicBool::new(false),
+            shutdown_clean: AtomicBool::new(false),
+            runtime_shutdown_confirmed: AtomicBool::new(false),
         }
     }
 
@@ -25475,36 +26133,87 @@ impl ExtensionRegion {
     /// Consume the region and return the inner manager (caller takes
     /// responsibility for shutdown).
     pub fn into_inner(mut self) -> ExtensionManager {
-        self.shutdown_done
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.shutdown_started.store(true, StdOrdering::Release);
         std::mem::take(&mut self.manager)
+    }
+
+    /// Whether the captured runtime exited with no replacement remaining at
+    /// completion. A hook may have failed before that receipt, so this is
+    /// weaker than a clean shutdown but lets the owning session persist
+    /// accepted hook mutations. The owner must not install another runtime
+    /// after terminal shutdown.
+    pub(crate) fn runtime_shutdown_confirmed(&self) -> bool {
+        self.runtime_shutdown_confirmed.load(StdOrdering::Acquire)
     }
 
     /// Explicitly shut down extensions with the configured budget.
     ///
-    /// Returns `true` if the runtime exited cleanly within the budget.
-    /// Subsequent calls are no-ops and return `true`.
+    /// The budget covers shutdown hooks (including their Session-context
+    /// preparation) and runtime exit together. Returns `true` only when both
+    /// complete successfully. Repeated calls retain that outcome; a concurrent
+    /// or abandoned call cannot report an unconfirmed shutdown as successful.
     pub async fn shutdown(&self) -> bool {
-        if self
-            .shutdown_done
-            .swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
-            return true; // already done
+        if self.shutdown_started.swap(true, StdOrdering::AcqRel) {
+            return self.shutdown_clean.load(StdOrdering::Acquire);
         }
-        if let Err(err) = self
+        let started = Instant::now();
+        let mut cleanup = ExtensionRegionShutdownGuard {
+            runtime: self.manager.runtime(),
+            completed: false,
+        };
+        let hooks_clean = match timeout(
+            wall_now(),
+            self.cleanup_budget,
+            self.manager.dispatch_event_with_response(
+                ExtensionEventName::SessionShutdown,
+                None,
+                ExtensionEventName::SessionShutdown.default_timeout_ms(),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(response)) => {
+                let errors = response
+                    .as_ref()
+                    .and_then(|value| value.get("__pi_hook_errors"))
+                    .and_then(Value::as_array);
+                if let Some(errors) = errors.filter(|errors| !errors.is_empty()) {
+                    tracing::warn!(?errors, "session_shutdown extension hooks failed");
+                    false
+                } else {
+                    true
+                }
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "session_shutdown extension hook failed");
+                false
+            }
+            Err(_) => {
+                tracing::warn!("session_shutdown extension hook exceeded cleanup budget");
+                false
+            }
+        };
+        // Always signal shutdown, even after an exhausted hook budget. A zero
+        // remainder still stops admission but cannot invent an exit receipt.
+        let runtime_clean = self
             .manager
-            .dispatch_event(ExtensionEventName::SessionShutdown, None)
-            .await
-        {
-            tracing::warn!("session_shutdown extension hook failed (fail-open): {err}");
-        }
-        self.manager.shutdown(self.cleanup_budget).await
+            .shutdown_runtime(
+                cleanup.runtime.clone(),
+                self.cleanup_budget.saturating_sub(started.elapsed()),
+            )
+            .await;
+        cleanup.completed = true;
+        self.runtime_shutdown_confirmed
+            .store(runtime_clean, StdOrdering::Release);
+        let clean = hooks_clean && runtime_clean;
+        self.shutdown_clean.store(clean, StdOrdering::Release);
+        clean
     }
 }
 
 impl Drop for ExtensionRegion {
     fn drop(&mut self) {
-        if self.shutdown_done.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.shutdown_started.load(StdOrdering::Acquire) {
             return;
         }
         // Releasing the final application manager/handle lifetime signals the
@@ -25523,10 +26232,12 @@ impl std::fmt::Debug for ExtensionRegion {
             .field("manager", &self.manager)
             .field("cleanup_budget", &self.cleanup_budget)
             .field(
-                "shutdown_done",
-                &self
-                    .shutdown_done
-                    .load(std::sync::atomic::Ordering::Relaxed),
+                "shutdown_started",
+                &self.shutdown_started.load(StdOrdering::Relaxed),
+            )
+            .field(
+                "shutdown_clean",
+                &self.shutdown_clean.load(StdOrdering::Relaxed),
             )
             .finish()
     }

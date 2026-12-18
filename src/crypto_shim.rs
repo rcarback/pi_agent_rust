@@ -2,18 +2,21 @@
 //!
 //! Registers native functions on the QuickJS global object that provide real
 //! cryptographic operations (SHA-256, SHA-384, SHA-512, SHA-1, MD5, HMAC, random bytes,
-//! UUID generation, Ed25519 signing/verification, constant-time comparison) to the `node:crypto`
-//! JS module.
+//! UUID generation, Ed25519 key generation/signing/verification, constant-time
+//! comparison) to the `node:crypto` JS module.
 
 use pbkdf2::pbkdf2_hmac;
 use ring::{
     aead::{AES_128_GCM, AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
-    signature::{Ed25519KeyPair, UnparsedPublicKey},
+    signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey},
 };
 use rquickjs::prelude::Func;
 use scrypt::{Params as ScryptParams, scrypt};
 use sha2::{Digest, Sha256, Sha384};
 use uuid::Builder;
+
+mod async_kdf;
+pub(crate) use async_kdf::{AsyncCryptoRuntime, register_async_crypto_hostcalls};
 
 const KDF_MAX_OUTPUT_BYTES: usize = 1_048_576; // 1MB
 const KDF_MAX_PBKDF2_ITERATIONS: u32 = 1_000_000;
@@ -21,6 +24,12 @@ const KDF_MAX_SCRYPT_LOG_N: u8 = 20; // N <= 2^20
 const KDF_MAX_SCRYPT_R: u32 = 16;
 const KDF_MAX_SCRYPT_P: u32 = 16;
 const KDF_MAX_SCRYPT_MEM_BYTES: usize = 32 * 1024 * 1024; // 32MB
+const ED25519_PKCS8_V1_PREFIX: &[u8] = &[
+    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+];
+const ED25519_SPKI_PREFIX: &[u8] = &[
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
 
 /// Register all crypto hostcalls on the QuickJS global object.
 ///
@@ -542,6 +551,22 @@ fn aes_gcm_key(algorithm: &str, key_bytes: &[u8]) -> rquickjs::Result<LessSafeKe
 }
 
 fn register_ed25519_hostcalls(global: &rquickjs::Object<'_>) -> rquickjs::Result<()> {
+    // Fixed-size generation has no guest-controlled parameters. The JS API
+    // admits its key type and export options before requesting any entropy.
+    global.set(
+        "__pi_crypto_ed25519_generate_keypair_native",
+        Func::from(|| -> rquickjs::Result<String> {
+            let pair = generate_ed25519_keypair_with(|seed| {
+                getrandom::fill(seed).map_err(|err| map_entropy_error("generateKeyPairSync", err))
+            })?;
+            Ok(serde_json::json!({
+                "publicKey": hex_lower(&pair.public_key),
+                "privateKey": hex_lower(&pair.private_key),
+            })
+            .to_string())
+        }),
+    )?;
+
     // __pi_crypto_ed25519_sign_native(pkcs8_private_key, data, encoding) -> signature string
     global.set(
         "__pi_crypto_ed25519_sign_native",
@@ -592,6 +617,41 @@ fn register_ed25519_hostcalls(global: &rquickjs::Object<'_>) -> rquickjs::Result
     )
 }
 
+// Do not derive Debug: diagnostics must never render the private key material.
+struct Ed25519KeyPairDer {
+    public_key: [u8; 44],
+    private_key: [u8; 48],
+}
+
+fn generate_ed25519_keypair_with<F>(mut fill: F) -> rquickjs::Result<Ed25519KeyPairDer>
+where
+    F: FnMut(&mut [u8]) -> rquickjs::Result<()>,
+{
+    let mut seed = [0_u8; 32];
+    fill(&mut seed)?;
+    ed25519_keypair_from_seed(&seed)
+}
+
+fn ed25519_keypair_from_seed(seed: &[u8; 32]) -> rquickjs::Result<Ed25519KeyPairDer> {
+    // This is a fresh seed owned by the generator, not imported key material
+    // with an independently supplied public key that needs a consistency check.
+    let pair = Ed25519KeyPair::from_seed_unchecked(seed)
+        .map_err(|_| rquickjs::Error::new_from_js("crypto", "Ed25519 key generation failed"))?;
+    let mut public_key = [0_u8; 44];
+    public_key[..ED25519_SPKI_PREFIX.len()].copy_from_slice(ED25519_SPKI_PREFIX);
+    public_key[ED25519_SPKI_PREFIX.len()..].copy_from_slice(pair.public_key().as_ref());
+
+    // RFC 8410 encodes the seed in a nested OCTET STRING. Use PKCS#8 v1,
+    // matching Node/OpenSSL exports; ring's generate_pkcs8 emits a v2 document.
+    let mut private_key = [0_u8; 48];
+    private_key[..ED25519_PKCS8_V1_PREFIX.len()].copy_from_slice(ED25519_PKCS8_V1_PREFIX);
+    private_key[ED25519_PKCS8_V1_PREFIX.len()..].copy_from_slice(seed);
+    Ok(Ed25519KeyPairDer {
+        public_key,
+        private_key,
+    })
+}
+
 /// Encode bytes as hex or base64 string.
 fn encode_output(bytes: &[u8], encoding: &str) -> String {
     match encoding {
@@ -633,9 +693,6 @@ fn hex_decode(hex: &str) -> Vec<u8> {
 }
 
 fn ed25519_public_key_from_spki(der: &[u8]) -> rquickjs::Result<&[u8]> {
-    const ED25519_SPKI_PREFIX: &[u8] = &[
-        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-    ];
     if der.len() == 32 {
         return Ok(der);
     }
@@ -693,6 +750,61 @@ fn random_uuid() -> Result<String, getrandom::Error> {
 
 /// The JS source for the `node:crypto` virtual module.
 pub const NODE_CRYPTO_JS: &str = r"
+import { Buffer as CryptoBuffer } from 'node:buffer';
+
+// Capture the actual provider and conversion primitives when the module loads.
+// A callable export alone is not evidence that its operation is supported.
+const generateEd25519Native = globalThis.__pi_crypto_ed25519_generate_keypair_native;
+const keyPairBufferFrom = CryptoBuffer.from.bind(CryptoBuffer);
+const keyPairBufferToString = Function.call.bind(CryptoBuffer.prototype.toString);
+const keyPairJsonParse = JSON.parse;
+const cryptoErrorType = Error;
+const cryptoOwnKeys = Reflect.ownKeys;
+const cryptoGetPrototypeOf = Object.getPrototypeOf;
+const cryptoGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const cryptoHasOwn = Function.call.bind(Object.prototype.hasOwnProperty);
+const cryptoObjectPrototype = Object.prototype;
+const cryptoUnsupportedCode = 'ERR_PI_SHIM_UNSUPPORTED_OPERATION';
+const keyPairProviderAvailable = typeof generateEd25519Native === 'function';
+const cryptoCapabilities = Object.freeze({
+  schemaVersion: 1,
+  module: 'node:crypto',
+  operations: Object.freeze({
+    generateKeyPairSync: Object.freeze({
+      supported: keyPairProviderAvailable,
+      keyTypes: Object.freeze(keyPairProviderAvailable ? ['ed25519'] : []),
+      publicKeyEncoding: Object.freeze({
+        type: 'spki', formats: Object.freeze(['pem', 'der']),
+      }),
+      privateKeyEncoding: Object.freeze({
+        type: 'pkcs8', formats: Object.freeze(['pem', 'der']), encrypted: false,
+      }),
+      requiresExplicitEncodings: true,
+      keyObjects: false,
+      permissions: Object.freeze([]),
+      limits: Object.freeze({ publicKeyDerBytes: 44, privateKeyDerBytes: 48 }),
+      code: keyPairProviderAvailable ? null : cryptoUnsupportedCode,
+      reason: keyPairProviderAvailable ? null : 'provider_unavailable',
+    }),
+    publicEncrypt: Object.freeze({
+      supported: false,
+      keyTypes: Object.freeze([]),
+      code: cryptoUnsupportedCode,
+      reason: 'unsupported_operation',
+    }),
+    privateDecrypt: Object.freeze({
+      supported: false,
+      keyTypes: Object.freeze([]),
+      code: cryptoUnsupportedCode,
+      reason: 'unsupported_operation',
+    }),
+  }),
+});
+
+export function getCryptoCapabilities() {
+  return cryptoCapabilities;
+}
+
 // Helper: convert hex string to Uint8Array with Buffer-like toString
 function hexToBuffer(hex) {
   const bytes = new Uint8Array(hex.length / 2);
@@ -880,8 +992,68 @@ function normalizeDigestName(input) {
     .replace(/[^a-z0-9]/g, '');
 }
 
+function cryptoOperationError(operation, reason, message, code = cryptoUnsupportedCode) {
+  const error = new cryptoErrorType(message);
+  error.code = code;
+  error.module = 'node:crypto';
+  error.operation = operation;
+  error.reason = reason;
+  return error;
+}
+
 function unsupportedCryptoApi(name) {
-  throw new Error(`${name} is not implemented in the Pi node:crypto shim`);
+  // Refuse without inspecting key or options arguments, including coercion and
+  // getters. Unsupported operations must have no native or diagnostic effect.
+  throw cryptoOperationError(name, 'unsupported_operation', `${name} is not supported in the Pi node:crypto shim`);
+}
+
+function readKeyGenerationRecord(value, firstName, secondName, reason) {
+  try {
+    if (value !== null && typeof value === 'object') {
+      const prototype = cryptoGetPrototypeOf(value);
+      const keys = cryptoOwnKeys(value);
+      if ((prototype === null || prototype === cryptoObjectPrototype) &&
+          keys.length === 2 &&
+          ((keys[0] === firstName && keys[1] === secondName) ||
+           (keys[0] === secondName && keys[1] === firstName))) {
+        const first = cryptoGetOwnPropertyDescriptor(value, firstName);
+        const second = cryptoGetOwnPropertyDescriptor(value, secondName);
+        if (first && second && cryptoHasOwn(first, 'value') && cryptoHasOwn(second, 'value')) {
+          return [first.value, second.value];
+        }
+      }
+    }
+  } catch (_) {
+    // A proxy may throw while inspecting its shape. Do not repeat its text in
+    // diagnostics: it can contain passphrases or other caller-owned secrets.
+  }
+  const message = reason === 'unsupported_options'
+    ? 'generateKeyPairSync requires only explicit publicKeyEncoding and privateKeyEncoding options'
+    : 'generateKeyPairSync requires SPKI public and unencrypted PKCS8 private encodings with PEM or DER formats';
+  throw cryptoOperationError('generateKeyPairSync', reason, message);
+}
+
+function prepareKeyGenerationEncoding(value, requiredType) {
+  const [type, format] = readKeyGenerationRecord(value, 'type', 'format', 'unsupported_key_encoding');
+  if (type !== requiredType || (format !== 'pem' && format !== 'der')) {
+    throw cryptoOperationError('generateKeyPairSync', 'unsupported_key_encoding',
+      'generateKeyPairSync requires SPKI public and unencrypted PKCS8 private encodings with PEM or DER formats');
+  }
+  return format;
+}
+
+function encodeGeneratedKey(hex, byteLength, format, label) {
+  if (typeof hex !== 'string' || hex.length !== byteLength * 2 || /[^0-9a-f]/.test(hex)) {
+    throw new cryptoErrorType('Invalid generated key encoding');
+  }
+  const der = keyPairBufferFrom(hex, 'hex');
+  if (format === 'der') return der;
+  const base64 = keyPairBufferToString(der, 'base64');
+  let pem = `-----BEGIN ${label}-----\n`;
+  for (let offset = 0; offset < base64.length; offset += 64) {
+    pem += base64.slice(offset, offset + 64) + '\n';
+  }
+  return pem + `-----END ${label}-----\n`;
 }
 
 function normalizeCryptoOptionsEncoding(options, apiName) {
@@ -1035,33 +1207,38 @@ export function getHashes() {
   return ['md5', 'sha1', 'sha256', 'sha384', 'sha512'];
 }
 
-export function pbkdf2Sync(password, salt, iterations, keylen, digest) {
+function preparePbkdf2(password, salt, iterations, keylen, digest, apiName) {
   const algo = normalizeDigestName(digest);
   if (!Number.isSafeInteger(iterations) || iterations <= 0) {
-    throw new Error('pbkdf2Sync: iterations must be a positive integer');
+    throw new Error(`${apiName}: iterations must be a positive integer`);
   }
   if (!Number.isSafeInteger(keylen) || keylen <= 0) {
-    throw new Error('pbkdf2Sync: keylen must be a positive integer');
+    throw new Error(`${apiName}: keylen must be a positive integer`);
   }
   if (iterations > 1000000) {
-    throw new Error('pbkdf2Sync: iterations must be <= 1000000');
+    throw new Error(`${apiName}: iterations must be <= 1000000`);
   }
   if (keylen > 1048576) {
-    throw new Error('pbkdf2Sync: keylen must be <= 1048576');
+    throw new Error(`${apiName}: keylen must be <= 1048576`);
   }
+  return [toUint8Array(password), toUint8Array(salt), iterations, keylen, algo];
+}
+
+function requireAsyncCryptoRuntime(apiName) {
+  const runtime = globalThis.__pi_crypto_async_runtime;
+  if (!runtime || typeof runtime.submit !== 'function') {
+    throw new Error(`${apiName}: asynchronous crypto runtime is unavailable`);
+  }
+  return runtime;
+}
+
+export function pbkdf2Sync(password, salt, iterations, keylen, digest) {
+  const args = preparePbkdf2(password, salt, iterations, keylen, digest, 'pbkdf2Sync');
   const pbkdf2Native = requireCryptoHostcall(
     '__pi_crypto_pbkdf2_native',
     'pbkdf2Sync',
   );
-  const hex = pbkdf2Native(
-    toUint8Array(password),
-    toUint8Array(salt),
-    iterations,
-    keylen,
-    algo,
-    'hex',
-  );
-  return hexToBuffer(hex);
+  return hexToBuffer(pbkdf2Native(...args, 'hex'));
 }
 
 export function pbkdf2(password, salt, iterations, keylen, digest, callback) {
@@ -1072,12 +1249,8 @@ export function pbkdf2(password, salt, iterations, keylen, digest, callback) {
   if (typeof callback !== 'function') {
     throw new Error('pbkdf2: callback is required');
   }
-  try {
-    const value = pbkdf2Sync(password, salt, iterations, keylen, digest);
-    callback(null, value);
-  } catch (e) {
-    callback(e);
-  }
+  const args = preparePbkdf2(password, salt, iterations, keylen, digest, 'pbkdf2');
+  requireAsyncCryptoRuntime('pbkdf2').submit('pbkdf2', args, callback, hexToBuffer);
 }
 
 export function createCipheriv(algorithm, key, iv) {
@@ -1169,12 +1342,12 @@ export function createDecipheriv(algorithm, key, iv) {
   };
 }
 
-export function scryptSync(password, salt, keylen, options) {
+function prepareScrypt(password, salt, keylen, options, apiName) {
   if (!Number.isSafeInteger(keylen) || keylen <= 0) {
-    throw new Error('scryptSync: keylen must be a positive integer');
+    throw new Error(`${apiName}: keylen must be a positive integer`);
   }
   if (keylen > 1048576) {
-    throw new Error('scryptSync: keylen must be <= 1048576');
+    throw new Error(`${apiName}: keylen must be <= 1048576`);
   }
   let encoding;
   let opts = {};
@@ -1192,58 +1365,84 @@ export function scryptSync(password, salt, keylen, options) {
   const r = Number.isSafeInteger(opts.r) ? opts.r : 8;
   const p = Number.isSafeInteger(opts.p) ? opts.p : 1;
   if (r <= 0 || p <= 0) {
-    throw new Error('scryptSync: r/p must be positive integers');
+    throw new Error(`${apiName}: r/p must be positive integers`);
   }
   if (!Number.isSafeInteger(nRaw) || nRaw <= 1) {
-    throw new Error('scryptSync: N must be an integer > 1');
+    throw new Error(`${apiName}: N must be an integer > 1`);
   }
   const logN = Math.log2(nRaw);
   if (!Number.isFinite(logN) || Math.floor(logN) !== logN) {
-    throw new Error('scryptSync: N must be a power of two');
+    throw new Error(`${apiName}: N must be a power of two`);
   }
   if (logN > 20) {
-    throw new Error('scryptSync: N must be <= 2^20');
+    throw new Error(`${apiName}: N must be <= 2^20`);
   }
   if (r > 16 || p > 16) {
-    throw new Error('scryptSync: r/p must be <= 16');
+    throw new Error(`${apiName}: r/p must be <= 16`);
   }
   const maxMem = 32 * 1024 * 1024;
   const n = 1 << logN;
   const memBytes = 128 * r * n * p;
   if (memBytes > maxMem) {
-    throw new Error(`scryptSync: parameters exceed memory limit (${maxMem} bytes)`);
+    throw new Error(`${apiName}: parameters exceed memory limit (${maxMem} bytes)`);
   }
+  return {
+    args: [toUint8Array(password), toUint8Array(salt), keylen, logN, r, p],
+    encoding,
+  };
+}
+
+export function scryptSync(password, salt, keylen, options) {
+  const { args, encoding } = prepareScrypt(password, salt, keylen, options, 'scryptSync');
   const scryptNative = requireCryptoHostcall(
     '__pi_crypto_scrypt_native',
     'scryptSync',
   );
-  const hex = scryptNative(
-    toUint8Array(password),
-    toUint8Array(salt),
-    keylen,
-    logN,
-    r,
-    p,
-    'hex',
-  );
-  const buffer = hexToBuffer(hex);
+  const buffer = hexToBuffer(scryptNative(...args, 'hex'));
   return encoding ? buffer.toString(encoding) : buffer;
 }
 
 export function scrypt(password, salt, keylen, options, callback) {
-  if (typeof options === 'function') { callback = options; }
+  if (typeof options === 'function') {
+    callback = options;
+    options = undefined;
+  }
   if (typeof callback !== 'function') {
     throw new Error('scrypt: callback is required');
   }
-  try {
-    const value = scryptSync(password, salt, keylen, options);
-    callback(null, value);
-  } catch (e) {
-    callback(e);
-  }
+  const { args, encoding } = prepareScrypt(password, salt, keylen, options, 'scrypt');
+  requireAsyncCryptoRuntime('scrypt').submit('scrypt', args, callback, (hex) => {
+    const buffer = hexToBuffer(hex);
+    return encoding ? buffer.toString(encoding) : buffer;
+  });
 }
 
-export function generateKeyPairSync() { unsupportedCryptoApi('generateKeyPairSync'); }
+export function generateKeyPairSync(type, options) {
+  if (type !== 'ed25519') {
+    throw cryptoOperationError('generateKeyPairSync', 'unsupported_key_type',
+      'generateKeyPairSync supports only the ed25519 key type');
+  }
+  const [publicEncoding, privateEncoding] = readKeyGenerationRecord(
+    options, 'publicKeyEncoding', 'privateKeyEncoding', 'unsupported_options');
+  const publicFormat = prepareKeyGenerationEncoding(publicEncoding, 'spki');
+  const privateFormat = prepareKeyGenerationEncoding(privateEncoding, 'pkcs8');
+  if (!keyPairProviderAvailable) {
+    throw cryptoOperationError('generateKeyPairSync', 'provider_unavailable',
+      'generateKeyPairSync is unavailable because the native key generator is not registered');
+  }
+  // All option refusals precede entropy generation. Errors from the provider or
+  // serializer are reported without rendering its key material or exception.
+  try {
+    const pair = keyPairJsonParse(generateEd25519Native());
+    return {
+      publicKey: encodeGeneratedKey(pair.publicKey, 44, publicFormat, 'PUBLIC KEY'),
+      privateKey: encodeGeneratedKey(pair.privateKey, 48, privateFormat, 'PRIVATE KEY'),
+    };
+  } catch (_) {
+    throw cryptoOperationError('generateKeyPairSync', 'generation_failed',
+      'Ed25519 key generation failed', 'ERR_PI_CRYPTO_OPERATION_FAILED');
+  }
+}
 export function publicEncrypt() { unsupportedCryptoApi('publicEncrypt'); }
 export function privateDecrypt() { unsupportedCryptoApi('privateDecrypt'); }
 export function sign(algorithm, data, key) {
@@ -1265,7 +1464,7 @@ export default {
   randomUUID, createHash, createHmac, randomBytes,
   randomInt, timingSafeEqual, getHashes, pbkdf2Sync, pbkdf2,
   createCipheriv, createDecipheriv, scryptSync, scrypt,
-  generateKeyPairSync, publicEncrypt, privateDecrypt, sign, verify,
+  generateKeyPairSync, publicEncrypt, privateDecrypt, getCryptoCapabilities, sign, verify,
 };
 ";
 
@@ -1384,6 +1583,103 @@ mod tests {
     fn random_bytes_propagates_fill_errors() {
         let err = fill_random_bytes_with(8, |_| Err("entropy unavailable")).unwrap_err();
         assert_eq!(err, "entropy unavailable");
+    }
+
+    #[test]
+    fn generated_ed25519_der_matches_rfc8032_key_and_signature() {
+        // RFC 8032 section 7.1, test 1. These are published disposable bytes,
+        // independently pinning key derivation and RFC 8410 serialization.
+        let seed: [u8; 32] = hex_decode(
+            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        )
+        .try_into()
+        .expect("RFC seed length");
+        let encoded = ed25519_keypair_from_seed(&seed).expect("derive RFC key pair");
+        assert_eq!(
+            hex_lower(&encoded.public_key),
+            concat!(
+                "302a300506032b6570032100",
+                "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+            )
+        );
+        assert_eq!(
+            hex_lower(&encoded.private_key),
+            concat!(
+                "302e020100300506032b657004220420",
+                "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+            )
+        );
+        let imported = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&encoded.private_key)
+            .expect("import generated PKCS8 v1 key");
+        let signature = imported.sign(b"");
+        assert_eq!(
+            hex_lower(signature.as_ref()),
+            concat!(
+                "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155",
+                "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+            )
+        );
+        let public = ed25519_public_key_from_spki(&encoded.public_key).expect("import SPKI");
+        let verifier = UnparsedPublicKey::new(&ring::signature::ED25519, public);
+        assert!(verifier.verify(b"", signature.as_ref()).is_ok());
+        assert!(verifier.verify(b"altered", signature.as_ref()).is_err());
+    }
+
+    #[test]
+    fn ed25519_generation_fails_when_the_single_seed_read_fails() {
+        let mut calls = 0;
+        let result = generate_ed25519_keypair_with(|seed| {
+            calls += 1;
+            assert_eq!(seed.len(), 32);
+            Err(rquickjs::Error::new_from_js("entropy", "unavailable"))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn ed25519_native_keygen_returns_fresh_matching_keys() {
+        let runtime = rquickjs::Runtime::new().expect("create runtime");
+        let context = rquickjs::Context::full(&runtime).expect("create context");
+        context
+            .with(|ctx| -> rquickjs::Result<()> {
+                let globals = ctx.globals();
+                register_ed25519_hostcalls(&globals)?;
+                let generate: rquickjs::Function<'_> =
+                    globals.get("__pi_crypto_ed25519_generate_keypair_native")?;
+                let first: String = generate.call(())?;
+                let second: String = generate.call(())?;
+                let first: serde_json::Value = serde_json::from_str(&first).expect("first pair");
+                let second: serde_json::Value = serde_json::from_str(&second).expect("second pair");
+                assert_ne!(first["publicKey"], second["publicKey"]);
+                assert_ne!(first["privateKey"], second["privateKey"]);
+
+                let public = hex_decode(first["publicKey"].as_str().expect("public hex"));
+                let private = hex_decode(first["privateKey"].as_str().expect("private hex"));
+                assert_eq!(public.len(), 44);
+                assert_eq!(private.len(), 48);
+                let imported = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&private)
+                    .expect("import fresh private key");
+                let signature = imported.sign(b"fresh key pair");
+                let verifier = UnparsedPublicKey::new(
+                    &ring::signature::ED25519,
+                    ed25519_public_key_from_spki(&public)?,
+                );
+                assert!(verifier.verify(b"fresh key pair", signature.as_ref()).is_ok());
+                let other_public =
+                    hex_decode(second["publicKey"].as_str().expect("second public hex"));
+                let other_verifier = UnparsedPublicKey::new(
+                    &ring::signature::ED25519,
+                    ed25519_public_key_from_spki(&other_public)?,
+                );
+                assert!(
+                    other_verifier
+                        .verify(b"fresh key pair", signature.as_ref())
+                        .is_err()
+                );
+                Ok(())
+            })
+            .expect("native Ed25519 generation");
     }
 
     // ─── SHA-256 known-answer tests ──────────────────────────────────────

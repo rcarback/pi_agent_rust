@@ -216,6 +216,416 @@ fn foreign_review_with_same_id_and_text_cannot_control_a_new_store() {
 }
 
 #[test]
+fn branch_navigation_retires_approved_context_and_requires_fresh_review() {
+    for save in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut stored = Session::in_memory();
+        if save {
+            stored.path = Some(temp.path().join("branch-plan.jsonl"));
+        }
+        let (mut handle, events) = fixture(stored, save);
+        let owner = AgentCx::for_request();
+        let _ = run(handle.enter_plan_mode(&owner)).unwrap();
+        let planning_leaf = handle
+            .session_store()
+            .try_lock()
+            .unwrap()
+            .leaf_id()
+            .unwrap()
+            .to_string();
+        let old = submit(&handle);
+        let _ = run(handle.approve_plan_review(&owner, &old)).unwrap();
+        let approved_leaf = handle
+            .session_store()
+            .try_lock()
+            .unwrap()
+            .leaf_id()
+            .unwrap()
+            .to_string();
+        let state = handle.session().agent.plan_state();
+        let prompt = handle.session().agent.system_prompt().unwrap().to_string();
+
+        // Selecting the current leaf is a no-op, including for live authority.
+        run(handle.switch_to_entry(&approved_leaf)).unwrap();
+        assert_eq!(state.mode(), PlanMode::Approved);
+        assert_eq!(
+            handle.session().agent.system_prompt(),
+            Some(prompt.as_str())
+        );
+
+        run(handle.switch_to_entry(&planning_leaf)).unwrap();
+        assert_eq!(state.mode(), PlanMode::Planning);
+        assert!(state.plan().is_none());
+        assert!(!state.allows_effects(ToolEffects::write()));
+        assert_eq!(
+            handle.session().agent.system_prompt(),
+            Some("original instructions")
+        );
+        assert!(run(handle.approve_plan_review(&owner, &old)).is_err());
+
+        // Forward navigation into the old approved history cannot resurrect
+        // approval either. Recover its text explicitly for a new decision.
+        run(handle.switch_to_entry(&approved_leaf)).unwrap();
+        assert_eq!(state.mode(), PlanMode::Planning);
+        assert!(handle.pending_plan_review().unwrap().is_none());
+        let restored = run(handle.restore_plan_checkpoint(&owner)).unwrap();
+        assert_eq!(restored.mode, PlanMode::PendingApproval);
+        let current = handle.pending_plan_review().unwrap().unwrap();
+        assert_eq!(current.text(), old.text());
+        assert!(!current.same_submission(&old));
+        assert!(!state.allows_effects(ToolEffects::write()));
+        assert!(run(handle.approve_plan_review(&owner, &old)).is_err());
+        assert_eq!(events.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn sibling_navigation_invalidates_pending_review_without_changing_other_history() {
+    let mut stored = Session::in_memory();
+    let root = stored.append_custom_entry("root".to_string(), None);
+    let sibling = stored.append_custom_entry("other-branch".to_string(), None);
+    assert!(stored.navigate_to(&root));
+    let (mut handle, _) = fixture(stored, false);
+    let owner = AgentCx::for_request();
+    let _ = run(handle.enter_plan_mode(&owner)).unwrap();
+    let review = submit(&handle);
+    let source = handle
+        .session_store()
+        .try_lock()
+        .unwrap()
+        .leaf_id()
+        .unwrap()
+        .to_string();
+    run(handle.switch_to_entry(&source)).unwrap();
+    assert!(review.same_submission(&handle.pending_plan_review().unwrap().unwrap()));
+
+    run(handle.switch_to_entry(&sibling)).unwrap();
+    assert_eq!(handle.session().agent.plan_state().mode(), PlanMode::Off);
+    assert!(handle.pending_plan_review().unwrap().is_none());
+    assert!(run(handle.approve_plan_review(&owner, &review)).is_err());
+    assert!(run(handle.reject_plan_review(&owner, &review)).is_err());
+    let store = handle.session_store();
+    let session = store.try_lock().unwrap();
+    assert_eq!(session.leaf_id(), Some(sibling.as_str()));
+    assert!(session.get_entry(&source).is_some());
+    assert!(session.get_entry(&root).is_some());
+}
+
+#[test]
+fn retry_and_user_rewind_remove_approval_from_the_abandoned_context() {
+    for retry in [false, true] {
+        let (mut handle, owner, review) = pending();
+        let _ = run(handle.approve_plan_review(&owner, &review)).unwrap();
+        let store = handle.session_store();
+        let (approved_leaf, user) = {
+            let mut session = store.try_lock().unwrap();
+            let approved_leaf = session.leaf_id().unwrap().to_string();
+            let user = session.append_message(crate::session::SessionMessage::User {
+                content: crate::model::UserContent::Text("revise this turn".to_string()),
+                timestamp: Some(0),
+            });
+            (approved_leaf, user)
+        };
+        if retry {
+            let input = run(handle.prepare_retry_content()).unwrap();
+            assert!(
+                matches!(input, crate::model::UserContent::Text(text) if text == "revise this turn")
+            );
+        } else {
+            let _ = run(handle.rewind_to_user_message(&user)).unwrap();
+        }
+        assert_eq!(
+            store.try_lock().unwrap().leaf_id(),
+            Some(approved_leaf.as_str())
+        );
+        let state = handle.session().agent.plan_state();
+        assert_eq!(state.mode(), PlanMode::Planning);
+        assert!(state.plan().is_none());
+        assert!(!state.allows_effects(ToolEffects::write()));
+        assert_eq!(
+            handle.session().agent.system_prompt(),
+            Some("original instructions")
+        );
+    }
+
+    let mut stored = Session::in_memory();
+    stored.append_message(crate::session::SessionMessage::User {
+        content: crate::model::UserContent::Text("first turn".to_string()),
+        timestamp: Some(0),
+    });
+    let (mut handle, _) = fixture(stored, false);
+    let owner = AgentCx::for_request();
+    let _ = run(handle.enter_plan_mode(&owner)).unwrap();
+    let review = submit(&handle);
+    let _ = run(handle.approve_plan_review(&owner, &review)).unwrap();
+    let _ = run(handle.prepare_retry_content()).unwrap();
+    assert!(
+        handle
+            .session_store()
+            .try_lock()
+            .unwrap()
+            .leaf_id()
+            .is_none()
+    );
+    assert_eq!(handle.session().agent.plan_state().mode(), PlanMode::Off);
+    assert_eq!(
+        handle.session().agent.system_prompt(),
+        Some("original instructions")
+    );
+}
+
+#[test]
+fn native_rewind_distinguishes_branch_departure_from_same_turn_recovery() {
+    for save in [false, true] {
+        for incomplete_only in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut stored = Session::in_memory();
+            if save {
+                stored.path = Some(temp.path().join("native-plan-rewind.jsonl"));
+            }
+            let (mut handle, _) = fixture(stored, save);
+            let owner = AgentCx::for_request();
+            let _ = run(handle.enter_plan_mode(&owner)).unwrap();
+            let review = submit(&handle);
+            let _ = run(handle.approve_plan_review(&owner, &review)).unwrap();
+            let prompt = handle.session().agent.system_prompt().unwrap().to_string();
+            let state = handle.session().agent.plan_state();
+            let store = handle.session_store();
+            let messages = {
+                let mut stored = store.try_lock().unwrap();
+                stored.append_message(crate::session::SessionMessage::User {
+                    content: crate::model::UserContent::Text("implement the plan".to_string()),
+                    timestamp: Some(0),
+                });
+                stored.append_message(crate::session::SessionMessage::Assistant {
+                    message: crate::model::AssistantMessage {
+                        content: vec![crate::model::ContentBlock::Text(
+                            crate::model::TextContent::new("interrupted output"),
+                        )],
+                        api: "openai-completions".to_string(),
+                        provider: "openai".to_string(),
+                        model: "plan-control-fixture".to_string(),
+                        usage: crate::model::Usage::default(),
+                        stop_reason: crate::model::StopReason::Error,
+                        stop_details: None,
+                        error_message: Some("connection interrupted".to_string()),
+                        timestamp: 0,
+                    },
+                });
+                stored.to_messages_for_current_path()
+            };
+            handle.session_mut().agent.replace_messages(messages);
+            let changed = if incomplete_only {
+                run(handle.session_mut().revert_incomplete_response())
+            } else {
+                run(handle.session_mut().revert_last_user_message())
+            }
+            .unwrap();
+            assert!(changed);
+            if incomplete_only {
+                assert_eq!(state.mode(), PlanMode::Approved);
+                assert_eq!(state.approved_plan().as_deref(), Some(review.text()));
+                assert!(state.allows_effects(ToolEffects::write()));
+                assert_eq!(
+                    handle.session().agent.system_prompt(),
+                    Some(prompt.as_str()),
+                );
+            } else {
+                assert_eq!(state.mode(), PlanMode::Planning);
+                assert!(state.plan().is_none());
+                assert!(!state.allows_effects(ToolEffects::write()));
+                assert_eq!(
+                    handle.session().agent.system_prompt(),
+                    Some("original instructions"),
+                );
+            }
+            handle
+                .session()
+                .ensure_provider_reentry_allowed()
+                .expect("accepted rewind");
+        }
+    }
+}
+
+#[test]
+fn failed_native_rewind_preserves_the_approved_branch_and_prompt() {
+    for incomplete_only in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut stored = Session::in_memory();
+        stored.path = Some(temp.path().join("native-plan-failed-rewind.jsonl"));
+        let (mut handle, _) = fixture(stored, true);
+        let owner = AgentCx::for_request();
+        let _ = run(handle.enter_plan_mode(&owner)).unwrap();
+        let review = submit(&handle);
+        let _ = run(handle.approve_plan_review(&owner, &review)).unwrap();
+        let store = handle.session_store();
+        let source = {
+            let mut stored = store.try_lock().unwrap();
+            stored.append_message(crate::session::SessionMessage::User {
+                content: crate::model::UserContent::Text("keep this turn".to_string()),
+                timestamp: Some(0),
+            });
+            stored.append_message(crate::session::SessionMessage::Assistant {
+                message: crate::model::AssistantMessage {
+                    content: vec![crate::model::ContentBlock::Text(
+                        crate::model::TextContent::new("partial response"),
+                    )],
+                    api: "openai-completions".to_string(),
+                    provider: "openai".to_string(),
+                    model: "plan-control-fixture".to_string(),
+                    usage: crate::model::Usage::default(),
+                    stop_reason: crate::model::StopReason::Error,
+                    stop_details: None,
+                    error_message: Some("connection interrupted".to_string()),
+                    timestamp: 0,
+                },
+            });
+            stored.path = Some(temp.path().to_path_buf());
+            stored.leaf_id().unwrap().to_string()
+        };
+        let prompt = handle.session().agent.system_prompt().unwrap().to_string();
+        let result = if incomplete_only {
+            run(handle.session_mut().revert_incomplete_response())
+        } else {
+            run(handle.session_mut().revert_last_user_message())
+        };
+        assert!(result.unwrap_err().is_session_persistence());
+        assert_eq!(store.try_lock().unwrap().leaf_id(), Some(source.as_str()));
+        assert_eq!(
+            handle.session().agent.plan_state().mode(),
+            PlanMode::Approved
+        );
+        assert_eq!(
+            handle
+                .session()
+                .agent
+                .plan_state()
+                .approved_plan()
+                .as_deref(),
+            Some(review.text()),
+        );
+        assert_eq!(
+            handle.session().agent.system_prompt(),
+            Some(prompt.as_str())
+        );
+        assert!(handle.session().ensure_provider_reentry_allowed().is_err());
+    }
+}
+
+#[test]
+fn append_only_context_replacement_keeps_the_current_plan_and_prompt() {
+    let (mut handle, owner, review) = pending();
+    let _ = run(handle.approve_plan_review(&owner, &review)).unwrap();
+    let prompt = handle.session().agent.system_prompt().unwrap().to_string();
+    run(async {
+        let admission = handle.session().provider_admission_gate();
+        let _provider = admission
+            .acquire_transition_authority(owner.cx())
+            .await
+            .unwrap();
+        let actions = handle.session().session_action_admission_gate();
+        let _action = actions.acquire(owner.cx()).await.unwrap();
+        let store = handle.session_store();
+        let mut live = asupersync::sync::OwnedMutexGuard::lock(store, owner.cx())
+            .await
+            .unwrap();
+        let mut candidate = live.clone();
+        candidate.append_custom_entry("context-metadata".to_string(), None);
+        candidate.append_custom_entry("context-metadata".to_string(), None);
+        handle
+            .session_mut()
+            .install_context_candidate(
+                &mut live,
+                candidate,
+                true,
+                &admission,
+                "append-only context replacement",
+                owner.cx(),
+            )
+            .await
+            .unwrap();
+    });
+    assert_eq!(
+        handle.session().agent.plan_state().mode(),
+        PlanMode::Approved
+    );
+    assert_eq!(
+        handle.session().agent.system_prompt(),
+        Some(prompt.as_str())
+    );
+    assert_eq!(
+        handle
+            .session()
+            .agent
+            .plan_state()
+            .approved_plan()
+            .as_deref(),
+        Some(review.text())
+    );
+}
+
+#[test]
+fn failed_branch_installation_preserves_live_plan_prompt_and_selection() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut stored = Session::in_memory();
+    stored.path = Some(temp.path().join("source.jsonl"));
+    let target = stored.append_custom_entry("before-plan".to_string(), None);
+    let (mut handle, _) = fixture(stored, true);
+    let owner = AgentCx::for_request();
+    let _ = run(handle.enter_plan_mode(&owner)).unwrap();
+    let review = submit(&handle);
+    let _ = run(handle.approve_plan_review(&owner, &review)).unwrap();
+    let source = handle
+        .session_store()
+        .try_lock()
+        .unwrap()
+        .leaf_id()
+        .unwrap()
+        .to_string();
+    let prompt = handle.session().agent.system_prompt().unwrap().to_string();
+
+    handle
+        .session_mut()
+        .agent
+        .set_system_prompt(Some("rewritten pin".to_string()));
+    let error = run(handle.switch_to_entry(&target)).unwrap_err();
+    assert!(error.to_string().contains("PLAN_CONTEXT_CHANGED"));
+    assert_eq!(
+        handle.session_store().try_lock().unwrap().leaf_id(),
+        Some(source.as_str())
+    );
+    assert_eq!(
+        handle.session().agent.system_prompt(),
+        Some("rewritten pin")
+    );
+    assert_eq!(
+        handle.session().agent.plan_state().mode(),
+        PlanMode::Approved
+    );
+
+    handle
+        .session_mut()
+        .agent
+        .set_system_prompt(Some(prompt.clone()));
+    handle.session_store().try_lock().unwrap().path = Some(temp.path().to_path_buf());
+    let error = run(handle.switch_to_entry(&target)).unwrap_err();
+    assert!(error.is_session_persistence());
+    assert_eq!(
+        handle.session_store().try_lock().unwrap().leaf_id(),
+        Some(source.as_str())
+    );
+    assert_eq!(
+        handle.session().agent.system_prompt(),
+        Some(prompt.as_str())
+    );
+    assert_eq!(
+        handle.session().agent.plan_state().mode(),
+        PlanMode::Approved
+    );
+    assert!(handle.session().ensure_provider_reentry_allowed().is_err());
+}
+
+#[test]
 fn identity_changes_in_the_same_store_also_invalidate_a_review() {
     let (mut handle, owner, review) = pending();
     handle.session_store().try_lock().unwrap().header.id = "replacement".to_string();
@@ -468,6 +878,7 @@ fn a_failed_save_is_a_committed_live_change_not_an_error_or_rollback() {
     assert!(run(handle.approve_plan_review(&owner, &review)).is_err());
     assert_eq!(modes(&handle), ["planning", "approved"]);
     assert_eq!(std::fs::read(&blocker).unwrap(), b"sentinel");
+    assert!(handle.session().ensure_provider_reentry_allowed().is_ok());
 }
 
 #[test]
@@ -482,6 +893,7 @@ fn successful_save_contains_the_existing_transition_journal_shape() {
     let (mut handle, _) = fixture(stored, true);
     let change = run(handle.enter_plan_mode(&AgentCx::for_request())).unwrap();
     assert_eq!(change.persistence, PlanPersistence::Saved);
+    assert!(handle.session().ensure_provider_reentry_allowed().is_ok());
     let lines = std::fs::read_to_string(&path).unwrap();
     let rows: Vec<Value> = lines
         .lines()
@@ -508,6 +920,141 @@ fn cancelled_controls_and_unpolled_controls_leave_no_transition() {
         PlanMode::PendingApproval
     );
     assert_eq!(modes(&handle), ["planning"]);
+    assert!(handle.session().ensure_provider_reentry_allowed().is_ok());
+}
+
+#[test]
+fn interrupted_plan_saves_keep_live_decisions_and_fence_provider_reentry() {
+    #[derive(Clone, Copy, Debug)]
+    enum Action {
+        Enter,
+        Approve,
+        Reject,
+        Exit,
+        Checkpoint,
+        Restore,
+    }
+
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+        .blocking_threads(1, 1)
+        .build()
+        .unwrap();
+    runtime.block_on(Box::pin(async {
+        for (action, expected_mode) in [
+            (Action::Enter, PlanMode::Planning),
+            (Action::Approve, PlanMode::Approved),
+            (Action::Reject, PlanMode::Planning),
+            (Action::Exit, PlanMode::Off),
+            (Action::Checkpoint, PlanMode::PendingApproval),
+            (Action::Restore, PlanMode::PendingApproval),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("interrupted-plan.jsonl");
+            let mut stored = Session::in_memory();
+            stored.path = Some(path.clone());
+            let (mut handle, _) = fixture(stored, true);
+            let owner = AgentCx::for_current_or_request();
+            let state = handle.session().agent.plan_state();
+            handle.session_mut().persist_session().await.unwrap();
+            let review = if matches!(action, Action::Enter) {
+                None
+            } else {
+                assert_eq!(
+                    handle.enter_plan_mode(&owner).await.unwrap().persistence,
+                    PlanPersistence::Saved
+                );
+                assert!(state.submit_plan(PLAN.to_string()));
+                assert_eq!(
+                    handle.checkpoint_plan(&owner).await.unwrap(),
+                    PlanPersistence::Saved
+                );
+                handle.pending_plan_review().unwrap()
+            };
+            if matches!(action, Action::Exit) {
+                let _ = handle
+                    .approve_plan_review(&owner, review.as_ref().unwrap())
+                    .await
+                    .unwrap();
+            } else if matches!(action, Action::Restore) {
+                state.reset_for_session(PlanMode::Planning);
+            }
+            let store = handle.session_store();
+            let admission = handle.session().provider_admission_gate();
+            assert!(admission.ensure_allowed().is_ok());
+            store
+                .try_lock()
+                .unwrap()
+                .append_session_info(Some("retained during plan save".to_string()));
+            let before_disk = std::fs::read(&path).unwrap();
+            // The real blocking writer cannot finish while this lock is held.
+            // Polling then dropping exercises cancellation after live mutation.
+            let disk_lock = crate::session::lock_session_persistence(&path).unwrap();
+            let mut saving = Box::pin(async {
+                match action {
+                    Action::Enter => handle.enter_plan_mode(&owner).await.map(|c| c.persistence),
+                    Action::Approve => handle
+                        .approve_plan_review(&owner, review.as_ref().unwrap())
+                        .await
+                        .map(|c| c.persistence),
+                    Action::Reject => handle
+                        .reject_plan_review(&owner, review.as_ref().unwrap())
+                        .await
+                        .map(|c| c.persistence),
+                    Action::Exit => handle.exit_plan_mode(&owner).await.map(|c| c.persistence),
+                    Action::Checkpoint => handle.checkpoint_plan(&owner).await,
+                    Action::Restore => handle
+                        .restore_plan_checkpoint(&owner)
+                        .await
+                        .map(|c| c.persistence),
+                }
+            });
+            assert!(futures::poll!(saving.as_mut()).is_pending(), "{action:?}");
+            assert!(store.try_lock().is_err(), "{action:?}: save owns the store");
+            drop(saving);
+            assert!(
+                admission
+                    .ensure_allowed()
+                    .is_err_and(|error| error.is_session_persistence()),
+                "{action:?}: an unobserved write must fence provider admission"
+            );
+            assert_eq!(state.mode(), expected_mode, "{action:?}");
+            let prompt = handle.session().agent.system_prompt().unwrap();
+            if matches!(action, Action::Approve) {
+                assert!(prompt.contains(PLAN));
+            } else {
+                assert_eq!(prompt, "original instructions");
+            }
+            {
+                let stored = store.try_lock().expect("drop releases the store");
+                assert_eq!(
+                    stored.get_name().as_deref(),
+                    Some("retained during plan save")
+                );
+                assert!(stored.autosave_metrics().pending_mutations > 0);
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), before_disk);
+            assert!(
+                handle
+                    .prompt("must not dispatch after an interrupted plan save", |_| {})
+                    .await
+                    .is_err_and(|error| error.is_session_persistence()),
+                "{action:?}"
+            );
+            drop(disk_lock);
+            // Drain the single worker before retiring its temporary store.
+            asupersync::runtime::spawn_blocking(|| {}).await;
+            assert!(admission.ensure_allowed().is_err());
+            assert_eq!(
+                handle.checkpoint_plan(&owner).await.unwrap(),
+                PlanPersistence::Saved
+            );
+            assert!(
+                admission.ensure_allowed().is_err(),
+                "{action:?}: a later checkpoint must not clear another operation's fence"
+            );
+        }
+    }));
 }
 
 #[test]
@@ -534,16 +1081,18 @@ fn persistent_transition_cannot_borrow_the_polling_callers_authority() {
 fn cancellation_before_save_reports_unconfirmed_not_saved() {
     let owner = AgentCx::for_request();
     let mut session = Session::in_memory();
+    let admission = ProviderAdmissionGate::default();
     session.append_custom_entry("plan_mode".to_string(), Some(json!({"mode":"approved"})));
     owner.cancel_with(
         asupersync::types::CancelKind::User,
         Some("after live transition"),
     );
     assert!(matches!(
-        run(persist(&mut session, &owner, true)),
+        run(persist(&mut session, &owner, true, &admission)),
         PlanPersistence::Unconfirmed { .. }
     ));
     assert_eq!(session.entries.len(), 1);
+    assert!(admission.ensure_allowed().is_ok());
 }
 
 #[test]
@@ -856,5 +1405,91 @@ mod wire {
     #[test]
     fn manual_entry_rebinds_a_foreign_auto_approving_helper_even_when_already_planning() {
         lifecycle(true);
+    }
+
+    #[test]
+    fn rpc_plan_controls_reach_the_provider_context_and_native_write_gate() {
+        let peer = Peer::new();
+        let temp = tempfile::tempdir().unwrap();
+        let mut handle = peer.handle(temp.path());
+        let mut control = crate::plan::rpc::RpcPlanControl::default();
+        run(async {
+            let owner = AgentCx::for_current_or_request();
+            handle.prompt("warm schema cache", |_| {}).await.unwrap();
+            control
+                .command(
+                    handle.session_mut(),
+                    &owner,
+                    "set_plan_mode",
+                    &json!({"mode": "on"}),
+                )
+                .await
+                .unwrap();
+            handle.prompt("prepare a plan", |_| {}).await.unwrap();
+            assert!(
+                !temp.path().join("result.txt").exists(),
+                "the real write tool must be blocked while planning"
+            );
+            let view = control
+                .command(handle.session_mut(), &owner, "get_plan", &json!({}))
+                .await
+                .unwrap();
+            let plan = view["plan"].as_str().unwrap();
+            assert!(plan.contains("Files: [\"result.txt\"]"));
+            {
+                let requests = peer.requests.lock().unwrap();
+                assert_eq!(requests.len(), 4);
+                assert!(has_submit_schema(&requests[1]));
+                assert!(requests[2].to_string().contains("PLAN_MODE_BLOCKED"));
+            }
+            let approved = control
+                .command(
+                    handle.session_mut(),
+                    &owner,
+                    "approve_plan",
+                    &json!({"reviewId": view["reviewId"]}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(approved["plan"], plan);
+            assert_eq!(peer.requests.lock().unwrap().len(), 4);
+            handle
+                .prompt("execute reviewed work", |_| {})
+                .await
+                .unwrap();
+            assert_eq!(
+                std::fs::read(temp.path().join("result.txt")).unwrap(),
+                b"approved mutation"
+            );
+            {
+                let requests = peer.requests.lock().unwrap();
+                assert_eq!(requests.len(), 6);
+                assert!(
+                    requests[4]["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|message| {
+                            matches!(message["role"].as_str(), Some("system" | "developer"))
+                                && message["content"]
+                                    .as_str()
+                                    .is_some_and(|text| text.contains(plan))
+                        })
+                );
+            }
+            control
+                .command(
+                    handle.session_mut(),
+                    &owner,
+                    "set_plan_mode",
+                    &json!({"mode": "off"}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                handle.session().agent.system_prompt(),
+                Some("base instructions")
+            );
+        });
     }
 }

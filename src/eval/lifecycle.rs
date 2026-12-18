@@ -13,6 +13,8 @@ use crate::tools::{ToolOutput, ToolUpdate};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::future::Future;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(super) mod source;
@@ -28,7 +30,7 @@ pub(super) enum Kernel {
 }
 
 impl Kernel {
-    const fn name(self) -> &'static str {
+    pub(super) const fn name(self) -> &'static str {
         match self {
             Self::Python => "python",
             Self::Js => "js",
@@ -50,6 +52,24 @@ struct Cell {
     soft_timeout_secs: Option<u64>,
     #[serde(default)]
     reset: bool,
+}
+
+pub(super) struct PreparedCell<'p> {
+    cell: Cell,
+    judgments: super::judgment::Invocation<'p>,
+    archive_path: Option<String>,
+    load_path: Option<PathBuf>,
+    timeout: Duration,
+}
+
+impl PreparedCell<'_> {
+    pub(super) const fn kernel(&self) -> Kernel {
+        self.cell.kernel
+    }
+
+    pub(super) const fn timeout(&self) -> Duration {
+        self.timeout
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,9 +113,19 @@ async fn wait_owned<F: Future>(
     deadline: Option<Instant>,
     future: F,
 ) -> std::result::Result<F::Output, CellStop> {
+    wait_owned_checked(owner, deadline, future, || Ok(())).await
+}
+
+async fn wait_owned_checked<F: Future>(
+    owner: &AgentCx,
+    deadline: Option<Instant>,
+    future: F,
+    check: impl Fn() -> std::result::Result<(), CellStop>,
+) -> std::result::Result<F::Output, CellStop> {
     let mut pending = Box::pin(owner.with_current(future));
     loop {
         checkpoint(owner, deadline)?;
+        check()?;
         let tick = Duration::from_millis(20);
         let wait = deadline.map_or(tick, |deadline| {
             deadline.saturating_duration_since(Instant::now()).min(tick)
@@ -107,6 +137,7 @@ async fn wait_owned<F: Future>(
                 // A blocking section may have returned Ready after its budget.
                 // Do not publish that as success merely because it won a poll.
                 checkpoint(owner, deadline)?;
+                check()?;
                 return Ok(output);
             }
             futures::future::Either::Right(((), operation)) => pending = operation,
@@ -119,28 +150,33 @@ async fn wait_owned<F: Future>(
 /// session lock remains pending, but cannot hide cancellation or the deadline.
 async fn wait_in_session<F: Future>(
     owner: &AgentCx,
-    deadline: Instant,
+    deadline: Option<Instant>,
     session: &CellSession,
     future: F,
 ) -> std::result::Result<F::Output, CellStop> {
-    wait_owned(owner, Some(deadline), async {
-        let mut pending = Box::pin(future);
-        loop {
-            session.check().await.map_err(CellStop::Session)?;
-            let time = owner.time();
-            let sleeper = Box::pin(time.sleep(Duration::from_millis(20)));
-            match futures::future::select(pending, sleeper).await {
-                futures::future::Either::Left((output, _)) => {
-                    // Includes a callback changing session during a Ready
-                    // poll. The kernel may already have returned to its slot;
-                    // the caller retires it while still holding admission.
-                    session.check().await.map_err(CellStop::Session)?;
-                    return Ok(output);
+    wait_owned_checked(
+        owner,
+        deadline,
+        async {
+            let mut pending = Box::pin(future);
+            loop {
+                session.check().await.map_err(CellStop::Session)?;
+                let time = owner.time();
+                let sleeper = Box::pin(time.sleep(Duration::from_millis(20)));
+                match futures::future::select(pending, sleeper).await {
+                    futures::future::Either::Left((output, _)) => {
+                        // Includes a callback changing session during a Ready
+                        // poll. The kernel may already have returned to its slot;
+                        // the caller retires it while still holding admission.
+                        session.check().await.map_err(CellStop::Session)?;
+                        return Ok(output);
+                    }
+                    futures::future::Either::Right(((), operation)) => pending = operation,
                 }
-                futures::future::Either::Right(((), operation)) => pending = operation,
             }
-        }
-    })
+        },
+        || session.check_immediate().map_err(CellStop::Session),
+    )
     .await?
 }
 
@@ -155,20 +191,71 @@ fn before_execution_stop(stop: CellStop) -> Error {
 }
 
 impl EvalTool {
-    // The execution guard serializes the whole cell, not just its activation.
-    #[allow(clippy::too_many_lines, clippy::significant_drop_tightening)]
-    pub(super) async fn execute_cell(
+    /// The resolver itself may be contended. A retained owner's synchronous
+    /// lease check must remain observable while that asynchronous read waits.
+    pub(super) async fn wait_eval_owner<F: Future>(&self, future: F) -> Result<F::Output> {
+        let owner = AgentCx::for_current_or_request();
+        wait_owned_checked(&owner, None, future, || {
+            if let Some(host) = &self.background_host {
+                let Some(expected) = self.background_session.as_deref() else {
+                    return Err(CellStop::Session(OwnershipStop::Unavailable));
+                };
+                if self.retired.load(std::sync::atomic::Ordering::Acquire)
+                    || host.background_privacy(expected).is_err()
+                {
+                    return Err(CellStop::Session(OwnershipStop::Unavailable));
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(before_execution_stop)
+    }
+
+    /// Background ownership can be revoked while another cell owns the lease
+    /// or source/archive preparation waits on I/O. Watch before execution too,
+    /// without retiring the kernel currently owned by another invocation.
+    async fn wait_cell_preflight<F: Future>(
+        &self,
+        owner: &AgentCx,
+        session: &CellSession,
+        future: F,
+    ) -> std::result::Result<F::Output, CellStop> {
+        if self.background_host.is_some() {
+            wait_in_session(owner, None, session, future).await
+        } else {
+            wait_owned(owner, None, future).await
+        }
+    }
+
+    pub(super) async fn invocation_hub(&self) -> Result<crate::agent_hub::SharedHub> {
+        if !self.hub_session_bound {
+            return Ok(crate::agent_hub::current_registry());
+        }
+        let session_id = self
+            .wait_eval_owner(self.eval_invocation_session_id())
+            .await??;
+        self.session_scope
+            .agent_hub_for_session(&session_id)
+            .map_err(|_| {
+                Error::tool(
+                    "eval",
+                    "EVAL_SESSION_UNAVAILABLE: live session hub is unavailable",
+                )
+            })
+    }
+
+    pub(super) fn prepare_cell<'p>(
         &self,
         input: Value,
-        on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
-        protect: Option<&crate::judgment::Protect<'_>>,
-        host: Option<&dyn crate::tools::ToolInvocationHost>,
-        snapshot_privacy: Option<&super::judgment::SnapshotPrivacy<'_>>,
-    ) -> Result<ToolOutput> {
+        protect: Option<&'p crate::judgment::Protect<'p>>,
+        host: Option<&'p dyn crate::tools::ToolInvocationHost>,
+        snapshot_privacy: Option<&'p super::judgment::SnapshotPrivacy<'p>>,
+    ) -> Result<PreparedCell<'p>> {
         // Validate before waiting, spawning, or destroying any retained state.
         // A misspelled language or a string-valued reset cannot silently reset
         // Python. Unknown extension fields remain ignored as before.
-        let mut judgments = super::judgment::Invocation::new(self.judge.clone(), &input, protect)?
+        let judgments = super::judgment::Invocation::new(self.judge.clone(), &input, protect)?
             .with_cost_budget(self.cost_scope.current())
             .with_host(host)
             .with_snapshot_privacy(snapshot_privacy);
@@ -198,37 +285,73 @@ impl EvalTool {
                 ));
             }
         }
+        Ok(PreparedCell {
+            cell,
+            judgments,
+            archive_path,
+            load_path,
+            timeout,
+        })
+    }
+
+    // The execution guard serializes the whole cell, not just its activation.
+    #[allow(clippy::too_many_lines, clippy::significant_drop_tightening)]
+    pub(super) async fn execute_cell(
+        &self,
+        request: PreparedCell<'_>,
+        on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+    ) -> Result<ToolOutput> {
+        let PreparedCell {
+            cell,
+            mut judgments,
+            archive_path,
+            load_path,
+            timeout,
+        } = request;
         let owner = AgentCx::for_current_or_request();
         // Bind on first poll, before queueing. Never redirect an old request
         // or reset into whichever session happens to be current on admission.
-        let requested_session = wait_owned(&owner, None, self.eval_session_id())
-            .await
-            .map_err(before_execution_stop)??;
+        let requested_session = self
+            .wait_eval_owner(self.eval_invocation_session_id())
+            .await??;
         judgments.bind_host_session(&requested_session);
-        // Waiting is asynchronous and consumes no cell runtime budget. The
-        // guard releases on success, error, panic, or future abandonment.
-        // No FIFO ordering is promised between simultaneous callers.
-        let execution = wait_owned(&owner, None, self.execution.lock())
+        let session_guard = CellSession::new(self.session_scope.clone(), requested_session.clone())
+            .with_incarnation(Arc::clone(&self.retired))
+            .with_background_host(self.background_host.clone());
+        // Waiting is asynchronous and consumes no foreground cell budget.
+        // A native background job separately bounds its complete lifetime.
+        // The guard releases on any result or future abandonment; no FIFO
+        // ordering is promised between simultaneous callers.
+        let execution = self
+            .wait_cell_preflight(&owner, &session_guard, self.execution.lock())
             .await
             .map_err(before_execution_stop)?;
-        wait_owned(&owner, None, self.require_eval_session(&requested_session))
-            .await
-            .map_err(before_execution_stop)??;
+        self.wait_cell_preflight(
+            &owner,
+            &session_guard,
+            self.require_eval_session(&requested_session),
+        )
+        .await
+        .map_err(before_execution_stop)??;
         // Read on admission, not while queued. Preparation errors never
         // discard a retained kernel, even for a reset request.
         let prepared = match load_path {
             Some(path) => Some(
-                wait_owned(&owner, None, source::load(self.cwd.clone(), path))
-                    .await
-                    .map_err(before_execution_stop)??,
+                self.wait_cell_preflight(
+                    &owner,
+                    &session_guard,
+                    source::load(self.cwd.clone(), path),
+                )
+                .await
+                .map_err(before_execution_stop)??,
             ),
             None => None,
         };
         let archive = match archive_path {
             Some(path) => Some(
-                wait_owned(
+                self.wait_cell_preflight(
                     &owner,
-                    None,
+                    &session_guard,
                     super::output::Archive::prepare(self.cwd.clone(), path, cell.kernel.name()),
                 )
                 .await
@@ -238,11 +361,15 @@ impl EvalTool {
         };
         // Preflight may await disk I/O. Recheck before rotating namespaces or
         // destroying either language's retained state.
-        wait_owned(&owner, None, self.require_eval_session(&requested_session))
-            .await
-            .map_err(before_execution_stop)??;
+        self.wait_cell_preflight(
+            &owner,
+            &session_guard,
+            self.require_eval_session(&requested_session),
+        )
+        .await
+        .map_err(before_execution_stop)??;
         let activation = self.activate_eval_session(&requested_session, &execution, &owner);
-        let session_guard = CellSession::new(self.session_scope.clone(), requested_session);
+        judgments.bind_cell_session(session_guard.clone());
         if cell.reset {
             // Drop outside the short slot lock, before starting the next cell.
             // This uses the same process-tree/worker cleanup as session end.
@@ -270,7 +397,7 @@ impl EvalTool {
             Kernel::Python => {
                 wait_in_session(
                     &owner,
-                    deadline,
+                    Some(deadline),
                     &session_guard,
                     self.run_py_cell(
                         &cell.code,
@@ -290,7 +417,7 @@ impl EvalTool {
                 let filename = prepared.as_ref().map(|file| file.path.as_str());
                 wait_in_session(
                     &owner,
-                    deadline,
+                    Some(deadline),
                     &session_guard,
                     self.run_js_cell(
                         code,
@@ -1021,7 +1148,7 @@ mod tests {
         let session = CellSession::new(scope.clone(), "a".into());
         let result = run(wait_in_session(
             &owner,
-            Instant::now() + Duration::from_secs(5),
+            Some(Instant::now() + Duration::from_secs(5)),
             &session,
             async {
                 scope.bind(std::sync::Arc::new(|| Box::pin(async { Some("b".into()) })));
@@ -1032,7 +1159,7 @@ mod tests {
         let started = std::cell::Cell::new(false);
         let result = run(wait_in_session(
             &owner,
-            Instant::now() + Duration::from_secs(5),
+            Some(Instant::now() + Duration::from_secs(5)),
             &session,
             async {
                 started.set(true);
@@ -1051,7 +1178,7 @@ mod tests {
         let started = std::cell::Cell::new(false);
         let result = run(wait_in_session(
             &owner,
-            Instant::now() + Duration::from_millis(30),
+            Some(Instant::now() + Duration::from_millis(30)),
             &session,
             async {
                 started.set(true);
@@ -1062,7 +1189,7 @@ mod tests {
         run(async {
             let mut waiting = Box::pin(wait_in_session(
                 &owner,
-                Instant::now() + Duration::from_secs(60),
+                Some(Instant::now() + Duration::from_secs(60)),
                 &session,
                 async {
                     started.set(true);

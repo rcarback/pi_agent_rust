@@ -117,9 +117,16 @@ struct OpenDoc {
     language_id: String,
     text: std::sync::Arc<str>,
     opened: bool,
-    // Accepted pushes for this document incarnation. An exhausted counter
-    // never authorizes a pull, so saturation cannot make old output current.
+    // Accepted pushes or peer changes for this document incarnation. An
+    // exhausted counter never authorizes a pull, so saturation cannot make
+    // old output current.
     push_generation: u64,
+    // A peer changed after this document's last wire revision. Even a push
+    // matching our version may describe the previous dependency context.
+    diagnostic_context_stale: bool,
+    // Retained across edits to the same open document so quick fixes can wait
+    // for a replacement report without blocking servers that never push one.
+    has_pushed_diagnostics: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -345,6 +352,43 @@ impl LspClient {
     pub fn diagnostics_snapshot(&self) -> HashMap<String, Vec<Value>> {
         self.poll_notifications();
         Self::lock(&self.diagnostics).clone()
+    }
+
+    pub(in crate::lsp) async fn cached_code_action_diagnostics(
+        &self,
+        uri: &str,
+        wait_for_replacement: bool,
+        timeout: Duration,
+    ) -> Result<Vec<Value>> {
+        let budget = request::RequestBudget::new(timeout);
+        loop {
+            budget.remaining()?;
+            self.poll_notifications();
+            if !self.is_alive() {
+                return Err(Error::tool(
+                    "lsp",
+                    "[LSP_TRANSPORT_CLOSED] diagnostic connection closed",
+                ));
+            }
+            {
+                let docs = Self::lock(&self.open_docs);
+                let document = docs.get(uri).ok_or_else(|| {
+                    Error::tool(
+                        "lsp",
+                        "[LSP_DIAGNOSTIC_STALE] code action document was closed",
+                    )
+                })?;
+                if let Some(report) = Self::lock(&self.diagnostics).get(uri) {
+                    return Ok(report.clone());
+                }
+                if !wait_for_replacement || !document.has_pushed_diagnostics {
+                    return Ok(Vec::new());
+                }
+            }
+            // The previous report was invalidated. An explicit empty push
+            // completes the wait just as a nonempty replacement does.
+            budget.pause(WAIT_TICK).await?;
+        }
     }
 
     #[must_use]

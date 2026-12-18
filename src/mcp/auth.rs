@@ -1876,6 +1876,43 @@ pub mod configured_tests {
         OAuthCallbackPortLockGuard(Some(guard))
     }
 
+    fn reserve_localhost_ipv4_listener() -> (TcpListener, u16) {
+        for _ in 0..64 {
+            let ipv4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .expect("reserve IPv4 OAuth callback port");
+            let port = ipv4.local_addr().expect("reserved IPv4 address").port();
+            match TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
+                Ok(_ipv6) => return (ipv4, port),
+                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {}
+                Err(_) => return (ipv4, port),
+            }
+        }
+        panic!("could not reserve a free loopback OAuth callback port on IPv4/IPv6");
+    }
+
+    fn reserve_localhost_ipv6_listener() -> Option<(TcpListener, u16)> {
+        for _ in 0..64 {
+            let Ok(ipv6) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) else {
+                return None;
+            };
+            let port = ipv6.local_addr().expect("occupied address").port();
+            match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+                Ok(_ipv4) => return Some((ipv6, port)),
+                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {}
+                Err(err) => panic!("reserve IPv4 companion port: {err}"),
+            }
+        }
+        panic!("could not reserve a free loopback OAuth callback port on IPv6/IPv4");
+    }
+
+    /// Reserve an ephemeral loopback port currently free on IPv4 and (when
+    /// supported) IPv6 so configured-client OAuth tests never collide with
+    /// fixed port 3000 or another listener on the host.
+    pub fn reserve_localhost_callback_port() -> u16 {
+        let (_listener, port) = reserve_localhost_ipv4_listener();
+        port
+    }
+
     pub struct OAuthFixture {
         pub(crate) origin: String,
         methods: Vec<String>,
@@ -2272,9 +2309,7 @@ pub mod configured_tests {
         let temp = tempfile::tempdir().expect("credential directory");
         let binding = AuthBinding::new(temp.path(), "configured", &fixture.resource())
             .expect("configured auth binding");
-        let reservation = TcpListener::bind(("127.0.0.1", 0)).expect("callback port reservation");
-        let port = reservation.local_addr().expect("reserved address").port();
-        drop(reservation);
+        let port = reserve_localhost_callback_port();
         let redirect = format!("http://localhost:{port}/registered%20callback");
         let options = McpOAuthConfig {
             client_id: Some("configured-client".to_string()),
@@ -2429,9 +2464,7 @@ pub mod configured_tests {
                 .expect("public client binding");
             let browser = Arc::new(Mutex::new(Vec::new()));
             let callback = browser_callback(Arc::clone(&browser), fixture.metadata().issuer);
-            let reservation = TcpListener::bind(("127.0.0.1", 0)).expect("callback port");
-            let port = reservation.local_addr().expect("callback address").port();
-            drop(reservation);
+            let port = reserve_localhost_callback_port();
             let options = McpOAuthConfig {
                 client_id: Some("public-configured-client".to_string()),
                 scope: scope.map(str::to_string),
@@ -2668,29 +2701,44 @@ pub mod configured_tests {
 
     #[test]
     fn occupied_callback_port_never_falls_back_to_an_unregistered_port() {
-        let occupied = TcpListener::bind(("127.0.0.1", 0)).expect("occupied callback port");
-        let port = occupied.local_addr().expect("occupied address").port();
-        let redirect = format!("http://localhost:{port}/registered%20callback");
-        for options in [
-            McpOAuthConfig {
+        let _lock = oauth_callback_port_lock();
+        let mut last_result = None;
+        for _ in 0..16 {
+            let (occupied, port) = reserve_localhost_ipv4_listener();
+            let port_options = McpOAuthConfig {
                 callback_port: Some(port),
                 callback_path: Some("/registered%20callback".to_string()),
                 ..McpOAuthConfig::default()
-            },
-            McpOAuthConfig {
-                redirect_uri: Some(redirect.clone()),
+            };
+            let redirect_options = McpOAuthConfig {
+                redirect_uri: Some(format!("http://localhost:{port}/registered%20callback")),
                 ..McpOAuthConfig::default()
-            },
-        ] {
-            let error = bind_callback(&options).expect_err("fixed port must remain fixed");
-            assert!(error.to_string().contains("MCP_AUTH_CALLBACK"));
+            };
+            for options in [&port_options, &redirect_options] {
+                let error = bind_callback(options).expect_err("fixed port must remain fixed");
+                assert!(error.to_string().contains("MCP_AUTH_CALLBACK"));
+            }
+            drop(occupied);
+            // Retry with a fresh ephemeral port if an unrelated parallel test
+            // claimed `port` between `drop(occupied)` and `bind_callback`.
+            match bind_callback(&redirect_options) {
+                Ok((listeners, registered)) => {
+                    last_result = Some(Ok((
+                        port,
+                        redirect_options.redirect_uri.unwrap_or_default(),
+                        listeners,
+                        registered,
+                    )));
+                    break;
+                }
+                Err(err) => {
+                    last_result = Some(Err(err));
+                }
+            }
         }
-        drop(occupied);
-        let options = McpOAuthConfig {
-            redirect_uri: Some(redirect.clone()),
-            ..McpOAuthConfig::default()
-        };
-        let (listeners, registered) = bind_callback(&options).expect("released registered port");
+        let (port, redirect, listeners, registered) = last_result
+            .expect("at least one loopback callback bind attempt")
+            .expect("released registered port");
         assert_eq!(registered, redirect);
         assert_eq!(
             listeners
@@ -2759,24 +2807,46 @@ pub mod configured_tests {
 
     #[test]
     fn a_localhost_callback_also_receives_a_browser_on_ipv6_loopback() {
-        let Ok(occupied) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) else {
-            return; // This host has no IPv6 loopback for a browser to use.
-        };
-        let port = occupied.local_addr().expect("occupied address").port();
-        let redirect = format!("http://localhost:{port}/callback");
-        let options = McpOAuthConfig {
-            redirect_uri: Some(redirect.clone()),
-            ..McpOAuthConfig::default()
-        };
-        // A browser that resolves localhost to ::1 would reach that process.
-        let error = bind_callback(&options).expect_err("[::1] belongs to another listener");
-        assert_eq!(
-            error.to_string().matches("[MCP_AUTH_CALLBACK]").count(),
-            1,
-            "{error}"
-        );
-        drop(occupied);
-        let (listeners, _) = bind_callback(&options).expect("both loopback families");
+        let _lock = oauth_callback_port_lock();
+        let mut last_result = None;
+        for _ in 0..16 {
+            let Some((occupied, port)) = reserve_localhost_ipv6_listener() else {
+                if last_result.is_none() {
+                    return; // This host has no IPv6 loopback for a browser to use.
+                }
+                break;
+            };
+            let options = McpOAuthConfig {
+                redirect_uri: Some(format!("http://localhost:{port}/callback")),
+                ..McpOAuthConfig::default()
+            };
+            // A browser that resolves localhost to ::1 would reach that process.
+            let error = bind_callback(&options).expect_err("[::1] belongs to another listener");
+            assert_eq!(
+                error.to_string().matches("[MCP_AUTH_CALLBACK]").count(),
+                1,
+                "{error}"
+            );
+            drop(occupied);
+            // Retry with a fresh ephemeral port if an unrelated parallel test
+            // claimed `port` between `drop(occupied)` and `bind_callback`.
+            match bind_callback(&options) {
+                Ok((listeners, _)) => {
+                    last_result = Some(Ok((
+                        port,
+                        options.redirect_uri.unwrap_or_default(),
+                        listeners,
+                    )));
+                    break;
+                }
+                Err(err) => {
+                    last_result = Some(Err(err));
+                }
+            }
+        }
+        let (port, redirect, listeners) = last_result
+            .expect("at least one loopback callback bind attempt")
+            .expect("both loopback families");
         let addresses: Vec<SocketAddr> = listeners
             .iter()
             .map(|listener| listener.local_addr().expect("callback address"))

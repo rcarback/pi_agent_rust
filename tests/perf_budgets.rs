@@ -659,6 +659,28 @@ fn collect_post_generation_evidence_files(
     Ok(())
 }
 
+fn is_valid_clean_overlay_receipt(
+    receipt: &str,
+    expected_source_commit: &str,
+    overlay_fingerprint: &str,
+) -> bool {
+    let prefix = format!(
+        "[RCH] clean-overlay receipt: base={expected_source_commit} overlay-fingerprint={overlay_fingerprint}"
+    );
+    let Some(suffix) = receipt.strip_prefix(&prefix) else {
+        return false;
+    };
+    if suffix.is_empty() {
+        return true;
+    }
+    suffix.strip_prefix(" tree=").is_some_and(|tree| {
+        tree.len() == 40
+            && tree
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    })
+}
+
 fn validate_admission_receipts(
     payload: &Value,
     field: &str,
@@ -718,10 +740,11 @@ fn validate_admission_receipts(
                     || timing.is_empty()
                     || timing.contains(')')
             })
-            || clean_overlay_receipt
-                != format!(
-                    "[RCH] clean-overlay receipt: base={expected_source_commit} overlay-fingerprint={overlay_fingerprint}"
-                )
+            || !is_valid_clean_overlay_receipt(
+                clean_overlay_receipt,
+                expected_source_commit,
+                overlay_fingerprint,
+            )
             || entry
                 .get("remote_execution_verified")
                 .and_then(Value::as_bool)
@@ -3527,19 +3550,40 @@ fn require_pijs_perf_binary_path(record: &Value) -> Result<(), String> {
     let cargo_bench_name = binary_name
         .and_then(|name| name.strip_prefix("pijs_workload-"))
         .is_some_and(|disambiguator| {
-            disambiguator.len() == 16
+            let valid_hash = disambiguator.len() == 16
                 && disambiguator
                     .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-                && path
-                    .parent()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
+            if !valid_hash {
+                return false;
+            }
+            let parent = path.parent();
+            let in_deps = parent.and_then(Path::file_name).and_then(OsStr::to_str) == Some("deps");
+            let in_build_out = parent.and_then(Path::file_name).and_then(OsStr::to_str)
+                == Some("out")
+                && parent
+                    .and_then(Path::parent)
                     .and_then(Path::file_name)
                     .and_then(OsStr::to_str)
-                    == Some("deps")
+                    == Some(disambiguator)
+                && parent
+                    .and_then(Path::parent)
+                    .and_then(Path::parent)
+                    .and_then(Path::file_name)
+                    .and_then(OsStr::to_str)
+                    == Some("pi_agent_rust")
+                && parent
+                    .and_then(Path::parent)
+                    .and_then(Path::parent)
+                    .and_then(Path::parent)
+                    .and_then(Path::file_name)
+                    .and_then(OsStr::to_str)
+                    == Some("build");
+            in_deps || in_build_out
         });
     if binary_name != Some("pijs_workload") && !cargo_bench_name {
         return Err(format!(
-            "binary_path must identify the pijs_workload executable or its CargoBench perf/deps artifact (observed={binary_path:?})"
+            "binary_path must identify the pijs_workload executable or its CargoBench perf/deps or perf/build artifact (observed={binary_path:?})"
         ));
     }
     let derived_profile = profile_from_target_path(path);
@@ -4495,7 +4539,7 @@ fn read_binary_size(root: &Path) -> (Option<f64>, String) {
         Err(error) => return (None, error.to_string()),
     };
     let source = format!(
-        "{}#control=release_binary_v1;control_sha256={};binary_sha256={};size_bytes={};profile=release;opt_level=z;strip=true",
+        "{}#control=release_binary_v1;control_sha256={};binary_sha256={};size_bytes={};profile=release;opt_level=3;strip=true",
         display_source_path(root, &verified.control_path),
         verified.control_sha256,
         verified.binary_sha256,
@@ -5439,6 +5483,42 @@ fn pijs_gate_reader_derives_perf_profile_from_binary_path() {
                 && failure.detail.contains(expected_error)
         }));
     }
+}
+
+#[test]
+fn pijs_gate_reader_accepts_cargo_build_dir_layout_and_rejects_mismatched_hash() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let artifact_path = tmp.path().join("target/perf/perf/pijs_workload_perf.jsonl");
+    let valid_bin = tmp.path().join(
+        "target/perf/build/pi_agent_rust/e128b87d788c3d90/out/pijs_workload-e128b87d788c3d90",
+    );
+    let mut rec_one = valid_pijs_gate_record(tmp.path(), 1);
+    let mut rec_ten = valid_pijs_gate_record(tmp.path(), 10);
+    retarget_pijs_record(&mut rec_one, &valid_bin, b"pijs-build-dir-binary");
+    retarget_pijs_record(&mut rec_ten, &valid_bin, b"pijs-build-dir-binary");
+    write_pijs_workload_records(&artifact_path, &[rec_one, rec_ten]);
+    let failures = evaluate_pijs_workload_gate_contract(tmp.path(), DEFAULT_MAX_ARTIFACT_AGE_HOURS);
+    assert!(
+        failures.is_empty(),
+        "canonical Cargo build-dir perf binary must pass gate contract: {failures:?}"
+    );
+
+    // Mismatched hash directory vs binary disambiguator must fail closed.
+    let mismatched_bin = tmp.path().join(
+        "target/perf/build/pi_agent_rust/aaaaaaaaaaaaaaaa/out/pijs_workload-bbbbbbbbbbbbbbbb",
+    );
+    let mut bad_one = valid_pijs_gate_record(tmp.path(), 1);
+    let mut bad_ten = valid_pijs_gate_record(tmp.path(), 10);
+    retarget_pijs_record(&mut bad_one, &mismatched_bin, b"pijs-mismatched");
+    retarget_pijs_record(&mut bad_ten, &mismatched_bin, b"pijs-mismatched");
+    write_pijs_workload_records(&artifact_path, &[bad_one, bad_ten]);
+    let bad_failures =
+        evaluate_pijs_workload_gate_contract(tmp.path(), DEFAULT_MAX_ARTIFACT_AGE_HOURS);
+    assert!(bad_failures.iter().any(|failure| {
+        failure
+            .detail
+            .contains("must identify the pijs_workload executable")
+    }));
 }
 
 #[test]
@@ -6928,7 +7008,7 @@ fn write_binary_size_control_fixture(root: &Path, source_dirty: bool) -> PathBuf
         "size_bytes": 18,
         "cargo_profile": "release",
         "compiled_profile_family": "release",
-        "compiled_opt_level": "z",
+        "compiled_opt_level": "3",
         "strip": true,
         "profile_source": "Cargo.toml#profile.release",
         "build_command": "cargo build --bin pi --release"
@@ -6949,7 +7029,7 @@ fn binary_size_budget_requires_hash_bound_release_control() {
     let (actual, source) = read_binary_size(tmp.path());
     assert_eq!(actual, Some(18.0 / 1024.0 / 1024.0));
     assert!(source.contains("#control=release_binary_v1;"));
-    assert!(source.contains("profile=release;opt_level=z;strip=true"));
+    assert!(source.contains("profile=release;opt_level=3;strip=true"));
 
     write_binary_size_control_fixture(tmp.path(), true);
     let (actual, source) = read_binary_size(tmp.path());
@@ -8345,4 +8425,43 @@ fn pijs_gate_refuses_stub_records_even_when_marked_eligible() {
         !error.contains("observed 0"),
         "the flag should get these records as far as per-record validation; got: {error}"
     );
+}
+
+#[test]
+fn clean_overlay_receipt_accepts_optional_tree_oid_and_rejects_malformed_suffix() {
+    let commit = "2b01c39756c5e247c657f93d88d49879bf9673a9";
+    let fingerprint = "fe0d5151031be8fda7951fe7fe1f42f7ce344018fdb3ed21e6ada866b230b195";
+    let tree = "303614b7f090b314059b50818d370b7be4a0477f";
+
+    let legacy =
+        format!("[RCH] clean-overlay receipt: base={commit} overlay-fingerprint={fingerprint}");
+    let with_tree = format!("{legacy} tree={tree}");
+    assert!(is_valid_clean_overlay_receipt(&legacy, commit, fingerprint));
+    assert!(is_valid_clean_overlay_receipt(
+        &with_tree,
+        commit,
+        fingerprint
+    ));
+
+    // Malformed, uppercase, short, wrong-commit, or extra-token receipts fail closed.
+    assert!(!is_valid_clean_overlay_receipt(
+        &format!("{legacy} tree=not-a-tree"),
+        commit,
+        fingerprint
+    ));
+    assert!(!is_valid_clean_overlay_receipt(
+        &format!("{legacy} tree={}", tree.to_ascii_uppercase()),
+        commit,
+        fingerprint
+    ));
+    assert!(!is_valid_clean_overlay_receipt(
+        &format!("{with_tree} extra=1"),
+        commit,
+        fingerprint
+    ));
+    assert!(!is_valid_clean_overlay_receipt(
+        &with_tree,
+        "0000000000000000000000000000000000000000",
+        fingerprint
+    ));
 }

@@ -37,7 +37,9 @@ fn main() -> std::io::Result<()> {
         for command in submit_rx {
             let prompt = match command {
                 UiCommand::Prompt(prompt) => prompt,
-                UiCommand::SetModel { provider, model } => {
+                UiCommand::SetModel {
+                    provider, model, ..
+                } => {
                     let _ = agent_tx.send(PiMsg::System(format!(
                         "(fake agent) pretending to switch to {provider}/{model}"
                     )));
@@ -63,7 +65,7 @@ fn main() -> std::io::Result<()> {
                     let _ = agent_tx.send(PiMsg::System(note));
                     continue;
                 }
-                UiCommand::Compact { request, .. } | UiCommand::Shake { request } => {
+                UiCommand::Compact { request, .. } => {
                     let _ = agent_tx.send(PiMsg::CompactionFinished {
                         request_id: request.id().to_string(),
                         event: Box::new(PiMsg::System(String::from(

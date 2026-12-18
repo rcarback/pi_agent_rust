@@ -9,10 +9,87 @@ use crate::provider_metadata::{
     split_provider_model_spec,
 };
 
-#[cfg(feature = "clipboard")]
+#[cfg(all(feature = "clipboard", not(windows)))]
 use arboard::Clipboard as ArboardClipboard;
 
 const BASH_COMPLETION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Resolve model-role and terminal selectors through one identity parser.
+/// Exact catalog identities win before interpreting a named thinking suffix;
+/// provider-qualified unknown models remain available for runtime validation.
+pub fn resolve_model_selector(
+    available: &[String],
+    selector: &str,
+) -> Result<(String, String, Option<ThinkingLevel>), String> {
+    let selector = selector.trim();
+    let id_of = |full: &str| {
+        full.split_once('/')
+            .map_or(full, |(_, id)| id)
+            .to_ascii_lowercase()
+    };
+    let names_available_model = |candidate: &str| {
+        let lower = candidate.to_ascii_lowercase();
+        available
+            .iter()
+            .any(|full| full.to_ascii_lowercase() == lower || id_of(full) == lower)
+    };
+    let (spec, level) = match selector.rsplit_once(':') {
+        Some((spec, level))
+            if !spec.is_empty()
+                && !level.bytes().all(|byte| byte.is_ascii_digit())
+                && !names_available_model(selector) =>
+        {
+            level
+                .parse::<ThinkingLevel>()
+                .map_or((selector, None), |level| (spec, Some(level)))
+        }
+        _ => (selector, None),
+    };
+    let lower = spec.to_ascii_lowercase();
+    let mut matches: Vec<&String> = available
+        .iter()
+        .filter(|full| full.to_ascii_lowercase() == lower || id_of(full) == lower)
+        .collect();
+    if matches.is_empty() {
+        matches = available
+            .iter()
+            .filter(|full| full.to_ascii_lowercase().contains(&lower))
+            .collect();
+    }
+    let split = |full: &str| {
+        full.split_once('/')
+            .map(|(provider, id)| (provider.to_string(), id.to_string()))
+    };
+    match matches.as_slice() {
+        [one] => split(one)
+            .map(|(provider, id)| (provider, id, level))
+            .ok_or_else(|| format!("malformed model entry: {one}")),
+        [] => match split(spec) {
+            Some((provider, id)) if !provider.is_empty() && !id.is_empty() => {
+                Ok((provider, id, level))
+            }
+            _ => Err(format!("Model not found: {spec}")),
+        },
+        many => {
+            let preview = many
+                .iter()
+                .take(8)
+                .map(|model| format!("  - {model}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Err(format!(
+                "Ambiguous model \"{spec}\". Matches:\n{preview}\nUse provider/id for an exact match."
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CredentialSyncOutcome {
+    Applied,
+    Busy,
+    Blocked,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BashPersistenceOutcome {
@@ -426,7 +503,7 @@ impl SlashCommand {
   /template <name> [args] - Expand a prompt template by name
   /share             - Upload current branch to an unlisted gist (not private; inspect sensitive context)
   /mcp               - Manage MCP servers: list, add, remove, test, trust, reauth, unauth
-  /plan [approve|reject|off|status] - Enter plan mode / review a submitted plan
+  /plan [enter|status|review|approve <id>|reject <id>|off|save|restore] - Review plans
   /goal              - Review goals, manage budgets, and run bounded goal work
   /prewalk [into]    - Arm a model handoff; restart [from] [into], status, off
   /approval [always-ask|write|yolo|status] - Set or show tool approval mode
@@ -465,17 +542,8 @@ impl SlashCommand {
 
 pub(super) fn parse_extension_command(input: &str) -> Option<(String, &str)> {
     let input = input.trim();
-    if !input.starts_with('/') {
-        return None;
-    }
-
-    // Built-in slash commands are handled elsewhere.
-    if SlashCommand::parse(input).is_some() {
-        return None;
-    }
-
+    let input = input.strip_prefix('/')?;
     let (cmd, rest) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
-    let cmd = cmd.trim_start_matches('/').trim();
     if cmd.is_empty() {
         return None;
     }
@@ -968,42 +1036,66 @@ pub fn copy_text_to_clipboard(text: &str) -> String {
         Ok(path)
     }
 
-    // GH #242: under WSL without WSLg there is no display for arboard, but
-    // WSL puts Windows' clip.exe on PATH.
-    if running_under_wsl() && copy_via_clip_exe(text).is_ok() {
-        return String::from("Copied to clipboard");
-    }
-
-    #[cfg(feature = "clipboard")]
-    {
-        match ArboardClipboard::new().and_then(|mut clipboard| clipboard.set_text(text.to_string()))
-        {
-            Ok(()) => String::from("Copied to clipboard"),
-            Err(err) => match write_fallback(text) {
-                Ok(path) => format!(
-                    "Clipboard support is disabled or unavailable ({err}). Wrote to {}",
-                    path.display()
-                ),
-                Err(io_err) => format!(
-                    "Clipboard support is disabled or unavailable ({err}); also failed to write fallback file: {io_err}"
-                ),
-            },
-        }
-    }
-
-    #[cfg(not(feature = "clipboard"))]
-    {
-        match write_fallback(text) {
-            Ok(path) => format!("Clipboard support is disabled. Wrote to {}", path.display()),
-            Err(err) => {
-                format!("Clipboard support is disabled; failed to write fallback file: {err}")
-            }
-        }
+    match set_system_clipboard_text(text) {
+        Ok(()) => String::from("Copied to clipboard"),
+        Err(error) => match write_fallback(text) {
+            Ok(path) => format!(
+                "Clipboard support is disabled or unavailable ({error}). Wrote to {}",
+                path.display()
+            ),
+            Err(io_error) => format!(
+                "Clipboard support is disabled or unavailable ({error}); also failed to write fallback file: {io_error}"
+            ),
+        },
     }
 }
 
-/// Whether this process runs inside WSL (GH #242).
-pub fn running_under_wsl() -> bool {
+/// Copy without creating a fallback file. Sharing a gist uses this path so a
+/// clipboard failure doesn't leave an extra copy of its secret URL on disk.
+pub(super) fn set_system_clipboard_text(text: &str) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        // CF_UNICODETEXT is NUL-terminated. Preserve the whole selection in
+        // the caller's fallback rather than reporting a partial copy.
+        if text.contains('\0') {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Windows clipboard text contains an embedded NUL",
+            ));
+        }
+        clipboard_win::set_clipboard_string(text)
+            .map_err(|error| std::io::Error::other(error.to_string()))
+    }
+
+    #[cfg(not(windows))]
+    {
+        if running_under_wsl() && copy_via_clip_exe(text).is_ok() {
+            return Ok(());
+        }
+        #[cfg(feature = "clipboard")]
+        {
+            ArboardClipboard::new()
+                .and_then(|mut clipboard| clipboard.set_text(text))
+                .map_err(std::io::Error::other)
+        }
+        #[cfg(not(feature = "clipboard"))]
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "no system clipboard backend available",
+        ))
+    }
+}
+
+/// Native full builds use arboard directly. WSL and native Windows TUI builds
+/// without the optional image backend can read images via Windows PowerShell.
+pub fn windows_clipboard_images_use_powershell() -> bool {
+    if cfg!(windows) {
+        return !cfg!(all(feature = "clipboard", feature = "image-resize"));
+    }
+    running_under_wsl()
+}
+
+fn running_under_wsl() -> bool {
     wsl_detected(
         std::env::var_os("WSL_DISTRO_NAME").is_some() || std::env::var_os("WSL_INTEROP").is_some(),
         std::fs::read_to_string("/proc/sys/kernel/osrelease")
@@ -1019,6 +1111,7 @@ fn wsl_detected(wsl_env: bool, kernel_release: Option<&str>) -> bool {
 
 /// What `clip.exe` is fed: UTF-16LE with a byte-order mark. Plain UTF-8 is
 /// read in the console code page and garbles anything non-ASCII.
+#[cfg(any(not(windows), test))]
 fn clip_exe_payload(text: &str) -> Vec<u8> {
     let mut bytes = vec![0xFF, 0xFE];
     for unit in text.encode_utf16() {
@@ -1028,18 +1121,23 @@ fn clip_exe_payload(text: &str) -> Vec<u8> {
 }
 
 /// Put `text` on the Windows clipboard from inside WSL.
-pub fn copy_via_clip_exe(text: &str) -> std::io::Result<()> {
+#[cfg(not(windows))]
+fn copy_via_clip_exe(text: &str) -> std::io::Result<()> {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    let mut child = Command::new("clip.exe")
+    let mut command = Command::new("clip.exe");
+    command
+        .env_remove("OSC7577_TOKEN")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&clip_exe_payload(text))?;
-    }
+        .stderr(Stdio::null());
+    let mut child = crate::tools::guard_process_spawn(|| command.spawn())?;
+    let write_result = child
+        .stdin
+        .take()
+        .map_or(Ok(()), |mut stdin| stdin.write_all(&clip_exe_payload(text)));
     let status = child.wait()?;
+    write_result?;
     if status.success() {
         Ok(())
     } else {
@@ -1345,156 +1443,233 @@ impl PiApp {
             .clamp_thinking_level(configured.unwrap_or(ThinkingLevel::XHigh))
     }
 
-    pub(super) fn sync_active_provider_credentials(&mut self, changed_provider: &str) {
-        let changed_canonical = normalize_auth_provider_input(changed_provider);
-        let auth = match load_runtime_auth(&self.cwd) {
+    pub(super) fn schedule_credential_sync(
+        &mut self,
+        provider: String,
+        auth_path: PathBuf,
+        status_prefix: String,
+    ) -> Option<Cmd> {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        self.pending_credential_sync = Some(PendingCredentialSync {
+            id: request_id.clone(),
+            provider,
+            auth_path,
+            origin: self.session_action_admission.capture_origin(),
+            status_prefix,
+        });
+        self.handle_pi_message(PiMsg::CredentialUpdated { request_id })
+    }
+
+    /// Retain admission until the latest auth file reaches the SDK. Exhausting
+    /// UI retries must never make a revoked cached key usable by the next turn.
+    pub(super) fn sync_active_provider_credentials(
+        &mut self,
+        recover_model: bool,
+    ) -> CredentialSyncOutcome {
+        let Some(request) = self.pending_credential_sync.clone() else {
+            return CredentialSyncOutcome::Applied;
+        };
+        if self.agent_state != AgentState::Idle || self.model_selection.is_some() {
+            return CredentialSyncOutcome::Busy;
+        }
+        let Ok(mut agent) = self.agent.try_lock() else {
+            return CredentialSyncOutcome::Busy;
+        };
+        // Reload strictly after acquiring the owner: an older deferred logout
+        // must not publish credentials from before a more recent login or
+        // removal, and a malformed auth file must fail closed instead of being
+        // silently replaced with an empty credential store.
+        let auth = crate::auth::AuthStorage::load_strict(request.auth_path.clone()).and_then(
+            |mut auth| {
+                auth.set_command_working_directory(&self.cwd)?;
+                Ok(auth)
+            },
+        );
+        let auth = match auth {
             Ok(auth) => auth,
-            Err(err) => {
-                tracing::warn!(
-                    event = "pi.auth.sync_credentials.load_failed",
-                    provider = %changed_canonical,
-                    error = %err,
-                    "Skipping in-memory credential sync because auth storage could not be loaded"
-                );
-                return;
+            Err(error) => {
+                drop(agent);
+                if self
+                    .session_action_admission
+                    .origin_source()
+                    .accepts(&request.origin)
+                {
+                    self.status_message = Some(format!(
+                        "{} Could not refresh credentials: {error}. Input is retained until credentials can be refreshed.",
+                        request.status_prefix
+                    ));
+                }
+                return CredentialSyncOutcome::Blocked;
             }
         };
-        let adopted_runtime_key = self.agent.try_lock().ok().map(|mut agent| {
-            agent.handle.adopt_auth_storage(auth.clone());
-            agent.stream_options().api_key.clone()
-        });
-
-        let provider_matches_changed =
-            |provider: &str| normalize_auth_provider_input(provider) == changed_canonical;
-
-        if !provider_matches_changed(&self.model_entry.model.provider) {
-            return;
+        // The SDK distinguishes stored credentials from inline/CLI keys. Its
+        // registry cannot offer a logged-out provider using a stale picker key.
+        agent.handle.adopt_auth_storage(auth);
+        let resolved_key = agent.stream_options().api_key.clone();
+        let active = agent
+            .handle
+            .session()
+            .current_model_entry()
+            .unwrap_or_else(|| self.model_entry.clone());
+        let registry = agent.handle.session().model_registry_snapshot();
+        drop(agent);
+        if !self
+            .session_action_admission
+            .origin_source()
+            .accepts(&request.origin)
+        {
+            // Auth is global, but an old action cannot select a new session's
+            // model or claim its draft, queue, status, or foreground owner.
+            self.pending_credential_sync = None;
+            return CredentialSyncOutcome::Applied;
         }
-
-        // Keep catalog/model-scope entries immutable here so inline model keys
-        // are never overwritten by transient auth state. We only refresh the
-        // active runtime key.
-        let fallback_inline_key = self
-            .available_models
-            .iter()
-            .find(|entry| model_entry_matches(entry, &self.model_entry))
-            .and_then(|entry| normalize_api_key_opt(entry.api_key.clone()))
-            .or_else(|| normalize_api_key_opt(self.model_entry.api_key.clone()));
-
-        let resolved_key_opt = adopted_runtime_key.unwrap_or_else(|| {
-            normalize_api_key_opt(auth.resolve_api_key(&changed_canonical, None))
-                .or(fallback_inline_key)
-        });
-
-        self.model_entry.api_key.clone_from(&resolved_key_opt);
-        if let Ok(mut shared_entry) = self.model_entry_shared.lock() {
-            shared_entry.api_key.clone_from(&resolved_key_opt);
+        if model_entry_matches(&active, &self.model_entry) {
+            self.model_entry.api_key.clone_from(&resolved_key);
+            if let Ok(mut shared) = self.model_entry_shared.lock() {
+                shared.api_key.clone_from(&resolved_key);
+            }
         }
-
-        // #81: when the active model no longer has resolvable
-        // credentials (e.g. the user just `/logout`ed its provider, or
-        // `/login`ed a different provider entirely), try to migrate
-        // the active model so the next user message doesn't fail with
-        // an auth error against the old provider. Preference order:
-        //   1. A model from the just-changed provider (if it now has
-        //      credentials — i.e. the user logged INTO that provider).
-        //   2. Any model whose provider has stored credentials.
-        // If no authenticated model is available we leave the active
-        // model alone — the user will see the auth error and can run
-        // `/login <provider>` to fix it.
-        let model_still_authenticated = self
-            .model_entry
-            .api_key
-            .as_deref()
-            .is_some_and(|k| !k.is_empty())
-            || !model_requires_configured_credential(&self.model_entry);
-        if !model_still_authenticated {
-            self.auto_switch_to_authenticated_model(&auth, &changed_canonical);
+        if normalize_api_key_opt(resolved_key).is_some()
+            || !model_requires_configured_credential(&active)
+        {
+            self.pending_credential_sync = None;
+            self.status_message = Some(request.status_prefix);
+            return CredentialSyncOutcome::Applied;
+        }
+        if !recover_model {
+            // Picker/role resolution needs fresh credentials, but inspecting
+            // choices is not a replacement. Keep turn admission until a ready
+            // model is installed or a durable selection takes ownership.
+            return CredentialSyncOutcome::Applied;
+        }
+        let candidates = registry
+            .map_err(|error| error.to_string())
+            .and_then(|registry| {
+                registry
+                    .ok_or_else(|| "Model catalog unavailable; try again".to_string())
+                    .map(|registry| self.auth_recovery_model_choices(&registry))
+            });
+        let started = match candidates {
+            Ok(candidates) => {
+                self.auto_switch_to_authenticated_model(&candidates, &request.provider)
+            }
+            Err(error) => {
+                self.status_message = Some(format!("Automatic model recovery failed: {error}"));
+                false
+            }
+        };
+        if let Some(status) = self.status_message.take() {
+            self.status_message = Some(format!("{} {status}", request.status_prefix));
+        }
+        if started {
+            self.pending_credential_sync = None;
+            if let Some(selection) = self.model_selection.as_mut() {
+                let recovery = selection.status_prefix.take().unwrap_or_default();
+                selection.status_prefix = Some(format!("{} {recovery}", request.status_prefix));
+            }
+            CredentialSyncOutcome::Applied
+        } else {
+            CredentialSyncOutcome::Blocked
         }
     }
 
-    /// Try to switch the active model to one that can actually
-    /// authenticate now. Called from sync_active_provider_credentials
-    /// when the current model lost its credentials. Best-effort: if
-    /// any step fails we just leave the model where it is and let the
-    /// regular auth-error flow surface the issue to the user.
+    pub(super) fn ensure_pending_credentials_ready(&mut self) -> bool {
+        if self.pending_credential_sync.is_none() {
+            return true;
+        }
+        match self.sync_active_provider_credentials(true) {
+            CredentialSyncOutcome::Applied => self.model_selection.is_none(),
+            CredentialSyncOutcome::Busy => {
+                self.status_message = Some(
+                    "Credentials are waiting for the current operation; your input is retained"
+                        .to_string(),
+                );
+                false
+            }
+            CredentialSyncOutcome::Blocked => false,
+        }
+    }
+
+    fn auth_recovery_model_choices(
+        &self,
+        registry: &crate::models::ModelRegistry,
+    ) -> Vec<ModelEntry> {
+        // The launcher retains effective CLI/workspace/global patterns here,
+        // including an explicit empty override. Embedders without this setting
+        // can still supply an already admitted scope.
+        let patterns = self.config.enabled_models.as_deref().unwrap_or_default();
+        let candidates = if !patterns.is_empty() {
+            crate::app::resolve_model_scope(patterns, registry, true)
+                .into_iter()
+                .map(|scoped| scoped.model)
+                .collect()
+        } else if self.config.enabled_models.is_none() && !self.model_scope.is_empty() {
+            registry
+                .refresh_model_choices(&self.model_scope, false)
+                .into_iter()
+                .cloned()
+                .collect()
+        } else {
+            registry
+                .refresh_model_choices(&self.available_models, true)
+                .into_iter()
+                .cloned()
+                .collect()
+        };
+        crate::app::model_choices_for_workspace(candidates, &self.config, &self.cwd)
+            .into_iter()
+            .filter(crate::models::model_entry_is_ready)
+            .collect()
+    }
+
+    /// Recovery transfers ownership to the durable /model transaction. Keep
+    /// the old provider until the replacement saves, including local models
+    /// and providers that resolve their credentials when making a request.
     fn auto_switch_to_authenticated_model(
         &mut self,
-        auth: &crate::auth::AuthStorage,
+        candidates: &[ModelEntry],
         preferred_provider: &str,
-    ) {
-        let preferred_canonical = normalize_auth_provider_input(preferred_provider);
-
-        // Helper closure: given a candidate, return Some(resolved_key)
-        // if it can authenticate now.
-        let resolved_key_for = |entry: &ModelEntry| -> Option<String> {
-            let resolved = auth.resolve_api_key(&entry.model.provider, None);
-            normalize_api_key_opt(resolved).or_else(|| normalize_api_key_opt(entry.api_key.clone()))
-        };
-
-        // First: try a model from the just-changed provider.
-        let preferred_match = self
-            .available_models
+    ) -> bool {
+        let preferred = normalize_auth_provider_input(preferred_provider);
+        let next = candidates
             .iter()
             .find(|entry| {
-                normalize_auth_provider_input(&entry.model.provider) == preferred_canonical
-                    && resolved_key_for(entry).is_some()
+                normalize_auth_provider_input(&entry.model.provider) == preferred
+                    && !model_entry_matches(entry, &self.model_entry)
+            })
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .find(|entry| !model_entry_matches(entry, &self.model_entry))
             })
             .cloned();
-
-        // Fallback: any model whose provider has stored credentials.
-        let any_authenticated = preferred_match.or_else(|| {
-            self.available_models
-                .iter()
-                .find(|entry| resolved_key_for(entry).is_some())
-                .cloned()
-        });
-
-        let Some(next) = any_authenticated else {
+        let Some(next) = next else {
             self.status_message = Some(format!(
-                "Active model {}/{} is no longer authenticated. Run /login <provider> to restore access.",
+                "Active model {}/{} is no longer authenticated. No ready model is allowed by the current scope and provider settings. Run /login <provider> or /model <provider/model>; input is retained.",
                 self.model_entry.model.provider, self.model_entry.model.id
             ));
-            return;
+            return false;
         };
-
-        if model_entry_matches(&next, &self.model_entry) {
-            return; // nothing to do
-        }
-
-        let resolved_key_opt = resolved_key_for(&next);
-        let provider_impl = match crate::providers::create_provider_with_auth(
-            &next,
-            self.extensions.as_ref(),
-            Some(auth),
-        ) {
-            Ok(p) => p,
-            Err(err) => {
-                self.status_message = Some(format!("Auto-switch failed: {err}"));
-                return;
-            }
-        };
-
         let previous_id = format!(
             "{}/{}",
             self.model_entry.model.provider, self.model_entry.model.id
         );
-        if let Err(message) = self.switch_active_model(
-            &next,
-            provider_impl,
-            resolved_key_opt.as_deref(),
-            "auth-sync",
-        ) {
+        if let Err(error) = self.request_manual_model_selection(&next, "auth-sync") {
             self.status_message = Some(format!(
-                "Auto-switch from {previous_id} aborted: {message}. Use /model <provider/model> to pick one manually."
+                "Auto-switch from {previous_id} aborted: {error}. Use /model <provider/model> to pick one manually."
             ));
-            return;
+            return false;
         }
-
-        let next_id = format!("{}/{}", next.model.provider, next.model.id);
+        if let Some(request) = self.model_selection.as_mut() {
+            request.status_prefix = Some(format!(
+                "{previous_id} can no longer authenticate; selected an available replacement."
+            ));
+        }
         self.status_message = Some(format!(
-            "Active model auto-switched from {previous_id} to {next_id} because {previous_id} can no longer authenticate."
+            "{previous_id} can no longer authenticate; saving replacement {}...",
+            next.model.display_label()
         ));
+        true
     }
 
     /// Admit one explicit selection without replacing live state before its
@@ -1502,6 +1677,35 @@ impl PiApp {
     pub(super) fn request_manual_model_selection(
         &mut self,
         next: &ModelEntry,
+        source: &str,
+    ) -> Result<(), String> {
+        if source != "auth-sync"
+            && self.pending_credential_sync.is_some()
+            && self.sync_active_provider_credentials(false) != CredentialSyncOutcome::Applied
+        {
+            return Err(self
+                .status_message
+                .clone()
+                .unwrap_or_else(|| "Credentials are still waiting to refresh".to_string()));
+        }
+        let result = self.request_manual_selection(Some(next), None, source);
+        if result.is_ok() {
+            self.pending_credential_sync = None;
+        }
+        result
+    }
+
+    pub(super) fn request_manual_thinking_selection(
+        &mut self,
+        level: ThinkingLevel,
+    ) -> Result<(), String> {
+        self.request_manual_selection(None, Some(level), "thinking")
+    }
+
+    fn request_manual_selection(
+        &mut self,
+        next: Option<&ModelEntry>,
+        thinking_only: Option<ThinkingLevel>,
         source: &str,
     ) -> Result<(), String> {
         if self.agent_state != AgentState::Idle || self.model_selection.is_some() {
@@ -1518,10 +1722,24 @@ impl PiApp {
             .session()
             .ensure_provider_reentry_allowed()
             .map_err(|error| error.to_string())?;
-        agent
+        let previous = agent
             .handle
             .session()
-            .ensure_manual_model_credentials(next)?;
+            .current_model_entry()
+            .unwrap_or_else(|| self.model_entry.clone());
+        if thinking_only.is_some() && previous.has_fixed_reasoning() {
+            return Err(
+                "This model uses fixed reasoning (always on); its effort cannot be changed"
+                    .to_string(),
+            );
+        }
+        let next = next.cloned().unwrap_or_else(|| previous.clone());
+        if thinking_only.is_none() {
+            agent
+                .handle
+                .session()
+                .ensure_manual_model_credentials(&next)?;
+        }
         let owner_session_id = self
             .session
             .try_lock()
@@ -1536,12 +1754,9 @@ impl PiApp {
             id: uuid::Uuid::new_v4().to_string(),
             owner_session_id,
             origin: self.session_action_admission.capture_origin(),
-            previous: agent
-                .handle
-                .session()
-                .current_model_entry()
-                .unwrap_or_else(|| self.model_entry.clone()),
+            previous,
             selected: next.clone(),
+            thinking_only,
             source: source.to_string(),
             status_prefix: None,
         };
@@ -1554,15 +1769,25 @@ impl PiApp {
         if let Err(error) = self
             .runtime_handle
             .try_spawn_with_cx(move |_task_cx| async move {
-                let error = agent
-                    .handle
-                    .set_model_from_origin(&provider, &model, &origin)
-                    .await
-                    .err()
-                    .map(|error| error.to_string());
+                let result = if let Some(level) = thinking_only {
+                    agent
+                        .handle
+                        .session_mut()
+                        .set_thinking_level_from_origin(level, &origin)
+                        .await
+                } else {
+                    agent
+                        .handle
+                        .set_model_from_origin(&provider, &model, &origin)
+                        .await
+                };
+                let error = result.err().map(|error| error.to_string());
                 if error.is_none() {
-                    // An explicit choice also retires plan-mode restoration.
-                    agent.plan_state().take_previous_model();
+                    // Retire restoration only after the durable choice commits.
+                    if thinking_only.is_none() {
+                        agent.plan_state().take_previous_model();
+                    }
+                    agent.plans.forget_model_restore();
                 }
                 drop(agent);
                 enqueue_pi_event(
@@ -1576,9 +1801,9 @@ impl PiApp {
             self.model_selection = None;
             return Err(format!("Could not start model selection: {error}"));
         }
-        self.status_message = Some(format!(
-            "Switching model to {}...",
-            next.model.display_label()
+        self.status_message = Some(thinking_only.map_or_else(
+            || format!("Switching model to {}...", next.model.display_label()),
+            |level| format!("Setting thinking level to {level}..."),
         ));
         Ok(())
     }
@@ -1606,6 +1831,7 @@ impl PiApp {
         error
     }
 
+    #[cfg(test)]
     pub(super) fn switch_active_model(
         &mut self,
         next: &ModelEntry,
@@ -1726,6 +1952,12 @@ impl PiApp {
 
     #[allow(clippy::too_many_lines)]
     pub(super) fn sync_runtime_selection_from_session_header(&mut self) -> Result<(), String> {
+        if !self.ensure_pending_credentials_ready() {
+            return Err(self
+                .status_message
+                .clone()
+                .unwrap_or_else(|| "Credentials are still waiting to refresh".to_string()));
+        }
         let previous_entry = self.model_entry.clone();
         let Ok(mut agent_guard) = self.agent.try_lock() else {
             return Err("Agent busy; try again".to_string());
@@ -2271,12 +2503,16 @@ impl PiApp {
             |p| p.display().to_string(),
         );
         let name = session.get_name().unwrap_or_else(|| "-".to_string());
-        let thinking = session
-            .header
-            .thinking_level
-            .as_deref()
-            .unwrap_or("off")
-            .to_string();
+        let thinking = if self.model_entry.has_fixed_reasoning() {
+            "fixed (always on)".to_string()
+        } else {
+            session
+                .header
+                .thinking_level
+                .as_deref()
+                .unwrap_or("off")
+                .to_string()
+        };
 
         let message_count = session
             .entries_for_current_path()
@@ -2307,6 +2543,26 @@ impl PiApp {
     /// Handle a slash command.
     #[allow(clippy::too_many_lines)]
     pub(super) fn handle_slash_command(&mut self, cmd: SlashCommand, args: &str) -> Option<Cmd> {
+        if matches!(
+            cmd,
+            SlashCommand::Compact
+                | SlashCommand::Plan
+                | SlashCommand::Goal
+                | SlashCommand::Prewalk
+                | SlashCommand::Advisor
+                | SlashCommand::Handoff
+                | SlashCommand::Btw
+                | SlashCommand::Tan
+                | SlashCommand::Omfg
+                | SlashCommand::Commit
+                | SlashCommand::Review
+                | SlashCommand::Rewind
+                | SlashCommand::Retry
+                | SlashCommand::Usage
+        ) && !self.ensure_pending_credentials_ready()
+        {
+            return None;
+        }
         if self.goal_invocation.is_some() && cmd != SlashCommand::Exit {
             self.status_message = Some(
                 "Goal work is active; Escape pauses it. Your draft has been retained".to_string(),
@@ -2314,6 +2570,9 @@ impl PiApp {
             return None;
         }
         self.retire_login();
+        if cmd == SlashCommand::Thinking {
+            return self.handle_slash_thinking(args);
+        }
         // Clear input
         self.input.reset();
 
@@ -2558,6 +2817,19 @@ impl PiApp {
                         self.status_message = Some("Session busy; try again".to_string());
                         return None;
                     };
+                    let replacement_prompt = match crate::plan::replacement_system_prompt(
+                        &agent_guard,
+                        &self.session,
+                        &session_guard,
+                    ) {
+                        Ok(prompt) => prompt,
+                        Err(error) => {
+                            self.status_message = Some(format!(
+                                "Plan context cleanup failed; session change was not applied: {error}"
+                            ));
+                            return None;
+                        }
+                    };
                     let reset_thinking = self.new_session_thinking_level();
                     let departing_services =
                         agent_guard.service_owner(session_guard.header.id.clone());
@@ -2571,6 +2843,7 @@ impl PiApp {
                     agent_guard.replace_messages(Vec::new());
                     agent_guard.stream_options_mut().thinking_level = Some(reset_thinking);
                     agent_guard.session_was_replaced(crate::plan::PlanMode::Off);
+                    agent_guard.set_system_prompt(replacement_prompt);
                     self.session_action_admission.advance_generation();
                     let shutdown = crate::hub::begin_session_shutdown(&departing_services);
                     drop(session_guard);
@@ -2589,10 +2862,13 @@ impl PiApp {
                     self.abort_handle = None;
                     self.retire_login();
                     self.model_selection = None;
+                    self.plan_request = None;
                     self.pending_inputs_paused_by_model_selection = false;
+                    self.pending_inputs_paused_by_plan_control = false;
                     self.title_cancellation = None;
                     self.title_requested = false;
                     self.role_model_overrides.clear();
+                    self.program_resume.clear_session();
                     self.displayed_session_id = Some(new_session_id.clone());
                     self.session_picker = None;
                     self.tree_ui = None;
@@ -2600,8 +2876,13 @@ impl PiApp {
                     self.autocomplete.close();
                     self.message_render_cache.clear();
 
+                    let thinking_label = if self.model_entry.has_fixed_reasoning() {
+                        "fixed (always on)".to_string()
+                    } else {
+                        reset_thinking.to_string()
+                    };
                     self.status_message = Some(format!(
-                        "Started new session\nModel set to {}\nThinking level: {reset_thinking}",
+                        "Started new session\nModel set to {}\nThinking level: {thinking_label}",
                         self.model
                     ));
                     self.scroll_to_bottom();
@@ -2641,6 +2922,11 @@ impl PiApp {
                 let model_id = self.model_entry.model.id.clone();
                 let model_label = self.model.clone();
                 let reset_thinking = self.new_session_thinking_level();
+                let thinking_label = if self.model_entry.has_fixed_reasoning() {
+                    "fixed (always on)".to_string()
+                } else {
+                    reset_thinking.to_string()
+                };
                 let event_tx = self.event_tx.clone();
                 let session = Arc::clone(&self.session);
                 let agent = Arc::clone(&self.agent);
@@ -2722,7 +3008,7 @@ impl PiApp {
                             messages: Vec::new(),
                             usage: Usage::default(),
                             status: Some(format!(
-                                "Started new session\nModel set to {model_label}\nThinking level: {reset_thinking}"
+                                "Started new session\nModel set to {model_label}\nThinking level: {thinking_label}"
                             )),
                         },
                     )
@@ -2988,7 +3274,7 @@ impl PiApp {
         auth_path: &std::path::Path,
     ) -> Option<Cmd> {
         self.retire_login();
-        if self.agent_state != AgentState::Idle {
+        if self.agent_state != AgentState::Idle || self.model_selection.is_some() {
             self.status_message = Some("Cannot login while processing".to_string());
             return None;
         }
@@ -3303,41 +3589,45 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
     }
 
     pub(super) fn handle_slash_logout(&mut self, args: &str) -> Option<Cmd> {
+        self.handle_slash_logout_with_auth_path(args, &crate::config::Config::auth_path())
+    }
+
+    fn handle_slash_logout_with_auth_path(
+        &mut self,
+        args: &str,
+        auth_path: &std::path::Path,
+    ) -> Option<Cmd> {
         self.retire_login();
-        if self.agent_state != AgentState::Idle {
+        if self.agent_state != AgentState::Idle || self.model_selection.is_some() {
             self.status_message = Some("Cannot logout while processing".to_string());
             return None;
         }
-
-        let requested_provider = if args.is_empty() {
-            self.model_entry.model.provider.clone()
-        } else {
-            args.split_whitespace().next().unwrap_or(args).to_string()
-        };
-        let requested_provider = requested_provider.trim().to_ascii_lowercase();
-        let provider = normalize_auth_provider_input(&requested_provider);
-
-        let auth_path = crate::config::Config::auth_path();
-        match crate::auth::AuthStorage::load(auth_path) {
+        let requested = args
+            .split_whitespace()
+            .next()
+            .unwrap_or(&self.model_entry.model.provider)
+            .trim()
+            .to_ascii_lowercase();
+        let provider = normalize_auth_provider_input(&requested);
+        match crate::auth::AuthStorage::load(auth_path.to_path_buf()) {
             Ok(mut auth) => {
-                let removed = remove_provider_credentials(&mut auth, &requested_provider);
-                if let Err(err) = auth.save() {
-                    self.status_message = Some(err.to_string());
+                let removed = remove_provider_credentials(&mut auth, &requested);
+                if let Err(error) = auth.save() {
+                    self.status_message = Some(error.to_string());
                     return None;
                 }
-                self.sync_active_provider_credentials(&provider);
-                if removed {
-                    self.status_message =
-                        Some(format!("Removed stored credentials for {provider}."));
+                let status = if removed {
+                    format!("Removed stored credentials for {provider}.")
                 } else {
-                    self.status_message = Some(format!("No stored credentials for {provider}."));
-                }
+                    format!("No stored credentials for {provider}.")
+                };
+                self.schedule_credential_sync(provider, auth_path.to_path_buf(), status)
             }
-            Err(err) => {
-                self.status_message = Some(err.to_string());
+            Err(error) => {
+                self.status_message = Some(error.to_string());
+                None
             }
         }
-        None
     }
 
     /// Resolve explicit commands against the complete runtime catalog. The
@@ -3375,8 +3665,13 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
     /// Refresh selector identities and routes together. Explicit cycling scopes
     /// retain their order and never grow when an extension registers a model.
     pub(super) fn refresh_runtime_model_choices(&mut self) -> Result<(), String> {
-        if self.extensions.is_none() {
-            return Ok(());
+        if self.pending_credential_sync.is_some()
+            && self.sync_active_provider_credentials(false) != CredentialSyncOutcome::Applied
+        {
+            return Err(self
+                .status_message
+                .clone()
+                .unwrap_or_else(|| "Credentials are still waiting to refresh".to_string()));
         }
         let registry = self
             .agent
@@ -3389,6 +3684,13 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
         let Some(registry) = registry else {
             return Ok(());
         };
+        if self
+            .synthetic_empty_model_registry
+            .as_ref()
+            .is_some_and(|synthetic| Arc::ptr_eq(synthetic, &registry))
+        {
+            return Ok(());
+        }
         self.available_models = crate::app::model_choices_for_workspace(
             registry
                 .refresh_model_choices(&self.available_models, true)
@@ -3678,6 +3980,7 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
                     {
                         Ok(note) if restarting => {
                             agent.plan_state().take_previous_model();
+                            agent.plans.forget_model_restore();
                             PiMsg::SessionModelChanged {
                                 owner_session_id: current,
                                 message: note,
@@ -3702,60 +4005,114 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
     }
 
     fn handle_slash_plan(&mut self, args: &str) -> Option<Cmd> {
-        let sub = args.trim().to_ascii_lowercase();
-        let (plan_state, builtins_disabled) = {
-            let Ok(agent_guard) = self.agent.try_lock() else {
-                self.status_message = Some("Agent busy; try again".to_string());
-                return None;
-            };
-            (
-                agent_guard.plan_state(),
-                agent_guard.shared_tools().snapshot().builtins_disabled(),
-            )
-        };
-        if builtins_disabled && matches!(sub.as_str(), "" | "on" | "start") {
-            self.status_message = Some(
-                "[PLAN_TOOLS_DISABLED] Plan mode is unavailable while built-in tools are disabled"
-                    .to_string(),
-            );
+        if let Err(error) = plan_commands::parse(args) {
+            self.status_message = Some(error.to_string());
             return None;
         }
-        match sub.as_str() {
-            "" | "on" | "start" => self.enter_plan_mode(&plan_state),
-            "status" => {
-                self.status_message = Some(format!("Plan mode: {}", plan_state.mode().as_str()));
-            }
-            "approve" => self.approve_plan_mode(&plan_state),
-            "reject" => {
-                if plan_state.reject() {
-                    Self::log_plan_transition(&self.session, "rejected");
-                    self.status_message =
-                        Some("Plan rejected — still planning; revise and resubmit".to_string());
+        if self.plan_request.is_some() {
+            self.status_message = Some("Plan control is still settling; try again".to_string());
+            return None;
+        }
+        // Reviewing a plan may retain queued input. Only an active foreground
+        // owner blocks admission; the queue stays paused after the decision.
+        if self.agent_state != AgentState::Idle
+            || self.model_selection.is_some()
+            || self.goal_invocation.is_some()
+            || self.handoff_request_id.is_some()
+            || self.mcp_auth_request_id.is_some()
+            || self.bash_running
+            || self.login_attempt.is_some()
+            || self.fork_draft.is_some()
+        {
+            self.status_message =
+                Some("Finish the current operation before using /plan".to_string());
+            return None;
+        }
+        let cx = Cx::current().unwrap_or_else(Cx::for_request);
+        if cx.is_cancel_requested() {
+            self.status_message = Some("Cancelled: no plan operation was started".to_string());
+            return None;
+        }
+        // Retain the actual SDK owner before scheduling. A delayed command
+        // cannot acquire a replacement session and approve its proposal.
+        let Ok(mut agent) = OwnedMutexGuard::try_lock(Arc::clone(&self.agent)) else {
+            self.status_message = Some("Agent busy; try again".to_string());
+            return None;
+        };
+        let owner_session_id = if let Ok(session) = self.session.try_lock() {
+            session.header.id.clone()
+        } else {
+            self.status_message = Some("Session busy; try again".to_string());
+            return None;
+        };
+        if self.displayed_session_id.as_deref() != Some(owner_session_id.as_str()) {
+            self.status_message = Some("Session display is catching up; try again".to_string());
+            return None;
+        }
+        let model_spec = self
+            .role_model_overrides
+            .get(&ModelRole::Plan)
+            .map(|(provider, model)| format!("{provider}/{model}"))
+            .or_else(|| {
+                self.config
+                    .model_roles
+                    .as_ref()
+                    .and_then(|roles| crate::app::role_spec_from_settings(roles, ModelRole::Plan))
+                    .map(str::to_string)
+            });
+        agent.plans.set_model_spec(model_spec);
+        let origin = self.session_action_admission.capture_origin();
+        let request_id = uuid::Uuid::new_v4().to_string();
+        self.plan_request = Some(PlanCommandRequest {
+            id: request_id.clone(),
+            owner_session_id: owner_session_id.clone(),
+            origin: origin.clone(),
+        });
+        let previous_queue_pause = self.pending_inputs_paused_by_plan_control;
+        self.pending_inputs_paused_by_plan_control = true;
+        self.agent_state = AgentState::Processing;
+        self.status_message = Some("Updating plan control...".to_string());
+        let args = args.to_string();
+        let event_tx = self.event_tx.clone();
+        if let Err(error) = self
+            .runtime_handle
+            .try_spawn_with_cx(move |_task_cx| async move {
+                let message = if agent
+                    .handle
+                    .session()
+                    .session_action_admission_gate()
+                    .origin_source()
+                    .accepts(&origin)
+                {
+                    agent
+                        .execute_plan_command(&args)
+                        .await
+                        .unwrap_or_else(|error| format!("Plan: {error}"))
                 } else {
-                    self.status_message = Some("No submitted plan to reject".to_string());
-                }
-            }
-            "off" | "exit" => {
-                plan_state.exit();
-                Self::log_plan_transition(&self.session, "off");
-                self.status_message = Some("Plan mode off".to_string());
-            }
-            other => {
-                self.status_message = Some(format!(
-                    "Unknown /plan subcommand {other:?}: use /plan [approve|reject|off|status]"
-                ));
-            }
+                    "Plan request belongs to an earlier session; nothing was changed".to_string()
+                };
+                drop(agent);
+                // Once a decision has begun saving, drain it to its reported
+                // outcome. Cancelling the display must not replay the decision.
+                enqueue_pi_event(
+                    &event_tx,
+                    &Cx::for_request(),
+                    PiMsg::PlanCommandFinished {
+                        owner_session_id,
+                        request_id,
+                        message,
+                    },
+                )
+                .await;
+            })
+        {
+            self.plan_request = None;
+            self.agent_state = AgentState::Idle;
+            self.pending_inputs_paused_by_plan_control = previous_queue_pause;
+            self.status_message = Some(format!("Could not start plan control: {error}"));
         }
+        self.scroll_to_bottom();
         None
-    }
-
-    fn log_plan_transition(session: &Arc<Mutex<crate::session::Session>>, mode: &str) {
-        if let Ok(mut guard) = session.try_lock() {
-            guard.append_custom_entry(
-                "plan_mode".to_string(),
-                Some(serde_json::json!({"mode": mode})),
-            );
-        }
     }
 
     fn handle_slash_approval(&mut self, args: &str) -> Option<Cmd> {
@@ -3774,6 +4131,7 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
 
         let (report, changed) = super::workspace_reports::approval(&state, args);
         if let Some(mode) = changed {
+            self.program_resume.set_approval_mode(Some(mode));
             Self::log_approval_transition(&self.session, mode);
         }
         self.show_workspace_report(report);
@@ -4178,12 +4536,17 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
     fn completed_tan_event(
         owner_session_id: String,
         completion: &pi::subagents::TanCompletion,
+        hub: &pi::agent_hub::SharedHub,
     ) -> PiMsg {
-        let card = pi::jobs::push_completion_notice(&owner_session_id, completion.follow_up_text())
-            .map_or_else(
-                |err| format!("(/tan failed to queue follow-up)\n{err}"),
-                |()| completion.card_text(),
-            );
+        let card = pi::jobs::push_completion_notice_in_hub(
+            &owner_session_id,
+            completion.follow_up_text(),
+            hub,
+        )
+        .map_or_else(
+            |err| format!("(/tan failed to queue follow-up)\n{err}"),
+            |()| completion.card_text(),
+        );
         PiMsg::SessionSystemNote {
             owner_session_id,
             message: card,
@@ -4200,6 +4563,7 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
             Enabled(
                 Option<pi::tools::ToolModelSelection>,
                 Option<pi::cost::CostBudget>,
+                pi::jobs::JobSessionScope,
             ),
             Disabled,
             Busy,
@@ -4215,12 +4579,16 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
         let gate = self.agent.try_lock().map_or(TanGate::Busy, |agent| {
             if agent.has_tool("subagent") {
                 let tools = agent.shared_tools().snapshot();
-                TanGate::Enabled(tools.model_scope().current(), tools.cost_scope().current())
+                TanGate::Enabled(
+                    tools.model_scope().current(),
+                    tools.cost_scope().current(),
+                    tools.job_session_scope(),
+                )
             } else {
                 TanGate::Disabled
             }
         });
-        let (parent_model, cost_budget) = match gate {
+        let (parent_model, cost_budget, job_session_scope) = match gate {
             TanGate::Busy => {
                 self.status_message = Some("/tan unavailable: agent session is busy".to_string());
                 self.scroll_to_bottom();
@@ -4234,7 +4602,7 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
                 self.scroll_to_bottom();
                 return None;
             }
-            TanGate::Enabled(model, cost) => (model, cost),
+            TanGate::Enabled(model, cost, scope) => (model, cost, scope),
         };
 
         // Same TryLockError-guard temporary pattern as /btw (bd-9x70g).
@@ -4248,7 +4616,18 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
             return None;
         }
 
+        let hub = match job_session_scope.agent_hub_for_session(&owner_session_id) {
+            Ok(hub) => hub,
+            Err(error) => {
+                self.status_message = Some(format!("/tan unavailable: {error}"));
+                self.scroll_to_bottom();
+                return None;
+            }
+        };
+
         let tool = pi::subagents::SubagentTool::new(&self.cwd)
+            .with_workspace(self.workspace.clone())
+            .with_secrets_settings(self.config.secrets.as_ref())
             .with_role_model_selection(pi::app::subagent_role_selection(&self.config))
             .with_model_config(Some(self.config.clone()))
             .with_parent_model(parent_model)
@@ -4257,16 +4636,16 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
         let event_tx = self.event_tx.clone();
         let task_cx = Cx::current().unwrap_or_else(Cx::for_request);
         let display_work = work.clone();
-        runtime.spawn(async move {
+        runtime.spawn(pi::agent_hub::with_registry(Arc::clone(&hub), async move {
             let event = match tool.run_background_tan(&work).await {
-                Ok(completion) => Self::completed_tan_event(owner_session_id, &completion),
+                Ok(completion) => Self::completed_tan_event(owner_session_id, &completion, &hub),
                 Err(err) => PiMsg::SessionSystemNote {
                     owner_session_id,
                     message: format!("(/tan failed)\n{err}"),
                 },
             };
             let _ = crate::interactive::enqueue_pi_event(&event_tx, &task_cx, event).await;
-        });
+        }));
 
         self.messages.push(ConversationMessage {
             role: MessageRole::System,
@@ -4399,6 +4778,7 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
     }
 
     /// Switch the active model to a role-resolved spec when one is configured.
+    #[cfg(test)]
     fn switch_to_role_spec(&mut self, spec: &str, source: &str) -> Result<(), String> {
         let (provider, model_id) = split_provider_model_spec(spec).ok_or_else(|| {
             format!("Invalid model {spec}. Use /model to choose a provider/model pair")
@@ -4418,84 +4798,6 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
         let provider_impl = create_runtime_provider(&entry, self.extensions.as_ref(), &self.cwd)
             .map_err(|error| error.to_string())?;
         self.switch_active_model(&entry, provider_impl, key.as_deref(), source)
-    }
-
-    fn enter_plan_mode(&mut self, plan_state: &crate::plan::PlanState) {
-        if plan_state.mode() != crate::plan::PlanMode::Off {
-            self.status_message = Some(format!(
-                "Already in plan mode ({})",
-                plan_state.mode().as_str()
-            ));
-            return;
-        }
-        plan_state.enter_planning();
-        plan_state
-            .stash_previous_model(&self.model_entry.model.provider, &self.model_entry.model.id);
-        let model_warning = self
-            .config
-            .model_roles
-            .as_ref()
-            .and_then(|roles| crate::app::role_spec_from_settings(roles, ModelRole::Plan))
-            .map(str::to_string)
-            .and_then(|spec| self.switch_to_role_spec(&spec, "plan-role").err());
-        Self::log_plan_transition(&self.session, "planning");
-        self.messages.push(ConversationMessage {
-            role: MessageRole::System,
-            content: "Plan mode: read-only. Inspect with read/grep/find/ls, then call submit_plan with the full plan for review.".to_string(),
-            thinking: None,
-            collapsed: false,
-        });
-        self.status_message = Some(model_warning.map_or_else(
-            || "Plan mode: planning (read-only)".to_string(),
-            |error| {
-                format!(
-                    "Plan mode: planning (read-only). {error}. Continuing with {}",
-                    session_model_line(&self.model_entry)
-                )
-            },
-        ));
-        self.scroll_to_bottom();
-    }
-
-    fn approve_plan_mode(&mut self, plan_state: &crate::plan::PlanState) {
-        match plan_state.approve() {
-            Some(plan) => {
-                // Pin the plan into the agent's system context for the
-                // execution turns (bd-cv653.3.5).
-                if let Ok(mut agent_guard) = self.agent.try_lock() {
-                    let existing = agent_guard
-                        .system_prompt()
-                        .map(str::to_string)
-                        .unwrap_or_default();
-                    agent_guard.set_system_prompt(Some(format!(
-                        "{existing}\n\n## Approved Plan (execute this)\n\n{plan}"
-                    )));
-                }
-                let model_warning =
-                    plan_state
-                        .take_previous_model()
-                        .and_then(|(provider, model_id)| {
-                            self.switch_to_role_spec(
-                                &format!("{provider}/{model_id}"),
-                                "plan-restore",
-                            )
-                            .err()
-                        });
-                Self::log_plan_transition(&self.session, "approved");
-                self.status_message = Some(model_warning.map_or_else(
-                    || "Plan approved — execute it.".to_string(),
-                    |error| {
-                        format!(
-                            "Plan approved. {error}. Continuing with {}",
-                            session_model_line(&self.model_entry)
-                        )
-                    },
-                ));
-            }
-            None => {
-                self.status_message = Some("No submitted plan to approve".to_string());
-            }
-        }
     }
 
     /// `/advisor` (bd-cv653.3.3): status + pause/resume for the turn-review
@@ -4534,14 +4836,22 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
     }
 
     pub(super) fn handle_slash_thinking(&mut self, args: &str) -> Option<Cmd> {
+        let clear_command_input = SlashCommand::parse(self.input.value().trim())
+            .is_some_and(|(parsed, _)| parsed == SlashCommand::Thinking);
         let value = args.trim();
         if value.is_empty() {
-            let current = self
-                .session
-                .try_lock()
-                .ok()
-                .and_then(|guard| guard.header.thinking_level.clone())
-                .unwrap_or_else(|| ThinkingLevel::Off.to_string());
+            let current = if self.model_entry.has_fixed_reasoning() {
+                "fixed (always on)".to_string()
+            } else {
+                self.session
+                    .try_lock()
+                    .ok()
+                    .and_then(|guard| guard.header.thinking_level.clone())
+                    .unwrap_or_else(|| ThinkingLevel::Off.to_string())
+            };
+            if clear_command_input {
+                self.input.reset();
+            }
             self.status_message = Some(format!("Thinking level: {current}"));
             return None;
         }
@@ -4554,28 +4864,16 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
             }
         };
 
-        let effective_level = self.model_entry.clamp_thinking_level(level);
-        let Ok(mut session_guard) = self.session.try_lock() else {
-            self.status_message = Some("Session busy; try again".to_string());
-            return None;
-        };
-        let previous_level = session_thinking_level(&session_guard);
-        session_guard.header.thinking_level = Some(effective_level.to_string());
-        let changed = previous_level != Some(effective_level);
-        if changed {
-            session_guard.append_thinking_level_change(effective_level.to_string());
+        match self.request_manual_thinking_selection(level) {
+            Ok(()) => {
+                if clear_command_input {
+                    self.input.reset();
+                }
+            }
+            Err(error) => {
+                self.status_message = Some(error);
+            }
         }
-        drop(session_guard);
-        if changed {
-            self.spawn_save_session();
-        }
-
-        if let Ok(mut agent_guard) = self.agent.try_lock() {
-            agent_guard.stream_options_mut().thinking_level = Some(effective_level);
-            agent_guard.clear_retry_keyword_effort();
-        }
-
-        self.status_message = Some(format!("Thinking level: {effective_level}"));
         None
     }
 
@@ -5246,7 +5544,8 @@ result in account suspension/ban. Prefer using an Anthropic API key (ANTHROPIC_A
 #[cfg(test)]
 mod tests {
     use super::{
-        AgentState, LoginAttempt, PendingInput, PendingLoginKind, PendingOAuth, PiApp, SlashCommand,
+        AgentState, ForkDraft, LoginAttempt, PendingInput, PendingLoginKind, PendingOAuth, PiApp,
+        SlashCommand,
     };
     use super::{
         BashPersistenceOutcome, PiMsg, parse_bash_command, parse_extension_command,
@@ -5257,7 +5556,10 @@ mod tests {
     use crate::config::Config;
     use crate::extensions::ExtensionManager;
     use crate::keybindings::{AppAction, KeyBindings};
-    use crate::model::{Message as ModelMessage, StreamEvent, Usage, UserContent, UserMessage};
+    use crate::model::{
+        ContentBlock, Message as ModelMessage, StreamEvent, TextContent, ThinkingLevel, Usage,
+        UserContent, UserMessage,
+    };
     use crate::models::{ExtensionProviderBinding, ModelEntry, ModelRole};
     use crate::package_manager::PackageManager;
     use crate::provider::{Context, Provider, StreamOptions};
@@ -5271,7 +5573,7 @@ mod tests {
     use bubbletea::{KeyMsg, KeyType};
     use futures::stream;
     use std::collections::{HashMap, HashSet};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::pin::Pin;
     use std::sync::{Arc, OnceLock};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -5404,6 +5706,13 @@ mod tests {
         ));
         assert!(!wsl_detected(false, Some("6.8.0-45-generic\n")));
         assert!(!wsl_detected(false, None));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_clipboard_refuses_text_that_windows_would_truncate() {
+        let error = super::set_system_clipboard_text("before\0after").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     /// clip.exe gets UTF-16LE with a BOM, so non-ASCII text survives.
@@ -6321,10 +6630,20 @@ mod tests {
             output: output_marker.to_string(),
             error: None,
             is_error: false,
+            workspace_roots: None,
         };
         let expected_card = completion.card_text();
         let expected_follow_up = completion.follow_up_text();
-        let event = PiApp::completed_tan_event(origin_session_id.clone(), &completion);
+        let origin_hub = app
+            .agent
+            .try_lock()
+            .expect("test agent lock")
+            .shared_tools()
+            .snapshot()
+            .job_session_scope()
+            .agent_hub_for_session(&origin_session_id)
+            .expect("origin hub");
+        let event = PiApp::completed_tan_event(origin_session_id.clone(), &completion, &origin_hub);
         assert!(matches!(
             &event,
             PiMsg::SessionSystemNote {
@@ -6365,7 +6684,20 @@ mod tests {
             !message.content.contains(task_marker) && !message.content.contains(output_marker)
         }));
 
-        let origin_notices = pi::jobs::take_completion_notices(&origin_session_id);
+        let foreign_hub = pi::jobs::JobSessionScope::fixed(origin_session_id.clone())
+            .agent_hub_for_session(&origin_session_id)
+            .expect("separate live hub");
+        assert!(
+            runtime()
+                .block_on(pi::agent_hub::with_registry(foreign_hub, async {
+                    pi::jobs::take_completion_notices(&origin_session_id)
+                }))
+                .is_empty(),
+            "another live handle of the saved session must not consume this follow-up"
+        );
+        let origin_notices = runtime().block_on(pi::agent_hub::with_registry(origin_hub, async {
+            pi::jobs::take_completion_notices(&origin_session_id)
+        }));
         assert_eq!(
             origin_notices.len(),
             1,
@@ -6626,7 +6958,12 @@ mod tests {
     #[test]
     fn session_install_preserves_fork_spend_and_rebinds_new_or_resumed_accounts() {
         let temp = TempDir::new().unwrap();
-        let session = Arc::new(Mutex::new(Session::in_memory()));
+        let make_session = || {
+            let mut s = Session::create_with_dir(Some(temp.path().join("sessions")));
+            s.header.cwd = temp.path().display().to_string();
+            s
+        };
+        let session = Arc::new(Mutex::new(make_session()));
         let (app, _events) = build_bash_test_app(Arc::clone(&session), temp.path());
         let original = crate::cost::CostBudget::new(None, Some(2.0), 1.25).unwrap();
         app.agent
@@ -6639,7 +6976,7 @@ mod tests {
                 &session,
                 &app.agent,
                 &app.session_action_admission,
-                Session::in_memory(),
+                make_session(),
                 Vec::new(),
                 None,
                 true,
@@ -6681,7 +7018,7 @@ mod tests {
                 .same_tree(&original)
         );
 
-        let mut resumed = Session::in_memory();
+        let mut resumed = make_session();
         crate::cost::CostBudget::new(None, Some(2.0), 0.5)
             .unwrap()
             .checkpoint(&mut resumed)
@@ -6724,7 +7061,7 @@ mod tests {
                 &session,
                 &app.agent,
                 &app.session_action_admission,
-                Session::in_memory(),
+                make_session(),
                 Vec::new(),
                 None,
                 false,
@@ -7185,13 +7522,19 @@ mod tests {
         drop(records);
         drop(store);
         assert!(!temp.path().join("leaked.txt").exists());
+        let reap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         for name in ["shell.pid", "child.pid"] {
             let pid = std::fs::read_to_string(temp.path().join(name)).expect("started process");
-            let running = std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-                stat.rsplit_once(") ")
-                    .is_none_or(|(_, state)| !state.starts_with('Z') && !state.starts_with('X'))
-            });
-            assert!(!running, "cancelled process is still running: {pid}");
+            let is_running = || {
+                std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                    stat.rsplit_once(") ")
+                        .is_none_or(|(_, state)| !state.starts_with('Z') && !state.starts_with('X'))
+                })
+            };
+            while is_running() && std::time::Instant::now() < reap_deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(!is_running(), "cancelled process is still running: {pid}");
         }
         let _ = app.handle_pi_message(terminal);
         assert!(!app.bash_running);
@@ -7420,6 +7763,1494 @@ mod tests {
             assert!(matches!(event, PiMsg::ModelSelectionFinished { .. }));
             event
         })
+    }
+
+    fn auth_recovery_fixture() -> (
+        TempDir,
+        PiApp,
+        asupersync::channel::mpsc::Receiver<PiMsg>,
+        PathBuf,
+        ModelEntry,
+    ) {
+        let (directory, mut app, events, _target) = manual_selection_fixture();
+        let auth_path = directory.path().join("recovery-auth.json");
+        let mut auth = AuthStorage::empty_at(auth_path.clone());
+        auth.set(
+            "dummy",
+            AuthCredential::ApiKey {
+                key: "revoked-test-key".to_string(),
+            },
+        );
+        auth.save().unwrap();
+        let mut current = app.model_entry.clone();
+        current.api_key = Some("revoked-test-key".to_string());
+        let mut local = test_model_entry("recovery-local", "local-chat");
+        local.api_key = None;
+        local.auth_header = false;
+        local.model.api = "openai-completions".to_string();
+        local.model.base_url = "http://127.0.0.1:1234/v1".to_string();
+        let catalog = vec![current.clone(), local.clone()];
+        app.model_entry = current.clone();
+        *app.model_entry_shared.lock().unwrap() = current;
+        app.available_models = catalog.clone();
+        app.config.enabled_models = Some(Vec::new());
+        {
+            let mut agent = app.agent.try_lock().unwrap();
+            agent.handle.session_mut().set_model_registry(
+                crate::models::ModelRegistry::from_entries_for_tests(catalog),
+            );
+            agent.handle.session_mut().set_auth_storage(auth);
+            agent.stream_options_mut().api_key = Some("revoked-test-key".to_string());
+        }
+        (directory, app, events, auth_path, local)
+    }
+
+    #[test]
+    fn classic_logout_waits_for_durable_recovery_without_reusing_a_revoked_picker_key() {
+        let (_directory, mut app, mut events, auth_path, local) = auth_recovery_fixture();
+        let path = app.session.try_lock().unwrap().path.clone().unwrap();
+        let original_bytes = std::fs::read(&path).unwrap();
+        let provider = app.agent.try_lock().unwrap().provider();
+        let gate = app.session_action_admission.clone();
+        let held = runtime()
+            .block_on(gate.acquire(&Cx::for_testing()))
+            .unwrap();
+        app.input.set_value("unfinished draft");
+        app.pending_inputs
+            .push_back(PendingInput::Text("queued work".to_string()));
+        assert!(
+            app.handle_slash_logout_with_auth_path("dummy", &auth_path)
+                .is_none()
+        );
+        assert!(
+            AuthStorage::load(auth_path.clone())
+                .unwrap()
+                .get("dummy")
+                .is_none()
+        );
+        let request = app
+            .model_selection
+            .as_ref()
+            .expect("durable recovery owner");
+        assert_eq!(request.source, "auth-sync");
+        assert!(super::model_entry_matches(&request.selected, &local));
+        assert!(
+            app.pending_credential_sync.is_none(),
+            "selection now owns admission"
+        );
+        assert_eq!(
+            app.available_models[0].api_key.as_deref(),
+            Some("revoked-test-key"),
+            "the stale picker cache must not be used to admit a recovery model"
+        );
+        assert_eq!(app.model, "dummy/dummy-model");
+        assert_eq!(app.input.value(), "unfinished draft");
+        assert_eq!(app.pending_inputs.len(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
+        assert!(
+            !app.status_message
+                .as_deref()
+                .unwrap()
+                .contains("Switched model:")
+        );
+        assert!(app.submit_message("unfinished draft").is_none());
+        assert_eq!(app.input.value(), "unfinished draft");
+        assert!(app.handle_pi_message(PiMsg::RunPending).is_none());
+        assert_eq!(app.pending_inputs.len(), 1);
+        let auth_bytes = std::fs::read(&auth_path).unwrap();
+        assert!(
+            app.handle_slash_logout_with_auth_path("recovery-local", &auth_path)
+                .is_none()
+        );
+        assert_eq!(std::fs::read(&auth_path).unwrap(), auth_bytes);
+        assert_eq!(app.model_selection.as_ref().unwrap().source, "auth-sync");
+        drop(held);
+        let event = manual_selection_completion(&mut events);
+        assert!(matches!(
+            &event,
+            PiMsg::ModelSelectionFinished { error: None, .. }
+        ));
+        assert!(
+            app.handle_pi_message(event).is_some(),
+            "queued work may resume after save"
+        );
+        assert!(app.model_selection.is_none());
+        assert_eq!(app.input.value(), "unfinished draft");
+        assert_eq!(app.pending_inputs.len(), 1);
+        assert_eq!(app.model, "recovery-local/local-chat");
+        let status = app.status_message.as_deref().unwrap();
+        assert!(
+            status.contains("Removed stored credentials for dummy."),
+            "{status}"
+        );
+        assert!(status.contains("Switched model:"), "{status}");
+        let agent = app.agent.try_lock().unwrap();
+        assert!(!Arc::ptr_eq(&provider, &agent.provider()));
+        assert!(agent.stream_options().api_key.is_none());
+        drop(agent);
+        let reopened = runtime()
+            .block_on(Session::open(&path.display().to_string()))
+            .unwrap();
+        assert_eq!(
+            reopened.effective_model_for_current_path(),
+            Some(("recovery-local".to_string(), "local-chat".to_string()))
+        );
+        assert_eq!(
+            reopened
+                .entries_for_current_path()
+                .into_iter()
+                .filter(|entry| matches!(entry, SessionEntry::ModelChange(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn classic_logout_recovery_save_failure_preserves_runtime_branch_and_draft() {
+        let (directory, mut app, mut events, auth_path, local) = auth_recovery_fixture();
+        runtime().block_on(async {
+            app.agent
+                .try_lock()
+                .unwrap()
+                .handle
+                .arm_prewalk(crate::prewalk::PrewalkTarget {
+                    provider: local.model.provider.clone(),
+                    model: local.model.id.clone(),
+                    thinking: Some(ThinkingLevel::High),
+                })
+                .await
+                .unwrap();
+        });
+        let (provider, thinking, max_tokens, compaction, prewalk) = {
+            let agent = app.agent.try_lock().unwrap();
+            (
+                agent.provider(),
+                agent.handle.thinking_level(),
+                agent.stream_options().max_tokens,
+                agent.handle.compaction_settings().context_window_tokens,
+                agent.handle.prewalk_target().cloned(),
+            )
+        };
+        let before = {
+            let session = app.session.try_lock().unwrap();
+            (
+                session.path.clone().unwrap(),
+                serde_json::to_value(&session.header).unwrap(),
+                serde_json::to_value(&session.entries).unwrap(),
+            )
+        };
+        let bytes = std::fs::read(&before.0).unwrap();
+        let blocked = directory.path().join("blocked-auth-selection.jsonl");
+        std::fs::create_dir(&blocked).unwrap();
+        app.session.try_lock().unwrap().path = Some(blocked);
+        app.input.set_value("preserved draft");
+        app.pending_inputs
+            .push_back(PendingInput::Text("queued work".to_string()));
+        assert!(
+            app.handle_slash_logout_with_auth_path("", &auth_path)
+                .is_none()
+        );
+        let event = manual_selection_completion(&mut events);
+        let error = match &event {
+            PiMsg::ModelSelectionFinished {
+                error: Some(error), ..
+            } => error.clone(),
+            other => panic!("recovery must report its failed save: {other:?}"),
+        };
+        assert!(app.handle_pi_message(event).is_none());
+        assert!(app.model_selection.is_none());
+        assert!(app.pending_inputs_paused_by_model_selection);
+        assert!(app.handle_pi_message(PiMsg::RunPending).is_none());
+        assert_eq!(app.input.value(), "preserved draft");
+        assert_eq!(app.pending_inputs.len(), 1);
+        assert!(app.status_message.as_deref().unwrap().contains(&error));
+        assert!(
+            !app.status_message
+                .as_deref()
+                .unwrap()
+                .contains("Switched model:")
+        );
+        assert!(AuthStorage::load(auth_path).unwrap().get("dummy").is_none());
+        let agent = app.agent.try_lock().unwrap();
+        assert!(Arc::ptr_eq(&provider, &agent.provider()));
+        assert_eq!(
+            agent.handle.model(),
+            ("dummy".to_string(), "dummy-model".to_string())
+        );
+        assert!(
+            agent.stream_options().api_key.is_none(),
+            "revocation still takes effect"
+        );
+        assert_eq!(agent.stream_options().max_tokens, max_tokens);
+        assert_eq!(agent.handle.thinking_level(), thinking);
+        assert_eq!(
+            agent.handle.compaction_settings().context_window_tokens,
+            compaction
+        );
+        assert_eq!(agent.handle.prewalk_target(), prewalk.as_ref());
+        assert!(
+            agent
+                .handle
+                .session()
+                .ensure_provider_reentry_allowed()
+                .as_ref()
+                .is_err_and(crate::error::Error::is_session_persistence)
+        );
+        let session = app.session.try_lock().unwrap();
+        assert_eq!(serde_json::to_value(&session.header).unwrap(), before.1);
+        assert_eq!(serde_json::to_value(&session.entries).unwrap(), before.2);
+        assert_eq!(std::fs::read(&before.0).unwrap(), bytes);
+    }
+
+    #[test]
+    fn classic_auth_recovery_refuses_cancelled_or_quarantined_selection_without_mutation() {
+        for quarantine in [false, true] {
+            let (_directory, mut app, mut events, auth_path, _local) = auth_recovery_fixture();
+            let provider = app.agent.try_lock().unwrap().provider();
+            let before = {
+                let session = app.session.try_lock().unwrap();
+                (
+                    session.path.clone().unwrap(),
+                    serde_json::to_value(&session.header).unwrap(),
+                    serde_json::to_value(&session.entries).unwrap(),
+                )
+            };
+            let bytes = std::fs::read(&before.0).unwrap();
+            app.input.set_value("retained draft");
+            app.pending_inputs.push_back(PendingInput::Continue);
+            {
+                let _ambient = if quarantine {
+                    app.agent
+                        .try_lock()
+                        .unwrap()
+                        .handle
+                        .session()
+                        .provider_admission_gate()
+                        .block("unresolved persistence failure".to_string());
+                    None
+                } else {
+                    let cancelled = Cx::for_testing();
+                    cancelled.set_cancel_requested(true);
+                    Some(Cx::set_current(Some(cancelled)))
+                };
+                assert!(
+                    app.handle_slash_logout_with_auth_path("", &auth_path)
+                        .is_none()
+                );
+            }
+            assert!(app.model_selection.is_none());
+            assert!(
+                app.pending_credential_sync.is_some(),
+                "failed recovery remains admitted"
+            );
+            assert!(
+                !app.pending_inputs_paused_by_model_selection,
+                "auth has its own owner"
+            );
+            assert!(events.try_recv().is_err());
+            let status = app.status_message.as_deref().unwrap();
+            assert!(
+                status.contains(if quarantine {
+                    "quarantined"
+                } else {
+                    "Cancelled"
+                }),
+                "{status}"
+            );
+            assert_eq!(app.pending_inputs.len(), 1);
+            assert_eq!(app.input.value(), "retained draft");
+            let agent = app.agent.try_lock().unwrap();
+            assert!(Arc::ptr_eq(&provider, &agent.provider()));
+            assert!(agent.stream_options().api_key.is_none());
+            let session = app.session.try_lock().unwrap();
+            assert_eq!(serde_json::to_value(&session.header).unwrap(), before.1);
+            assert_eq!(serde_json::to_value(&session.entries).unwrap(), before.2);
+            assert_eq!(std::fs::read(&before.0).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn classic_auth_recovery_stays_inside_effective_scope_and_workspace_provider_policy() {
+        for policy in [
+            "unmatched",
+            "logged-out-only",
+            "global-disabled",
+            "workspace-disabled",
+            "embedder-scope",
+            "explicit-empty",
+        ] {
+            let (directory, mut app, mut events, auth_path, local) = auth_recovery_fixture();
+            match policy {
+                "unmatched" => {
+                    app.config.enabled_models = Some(vec!["missing-provider/missing-model".into()]);
+                }
+                "logged-out-only" => {
+                    app.config.enabled_models = Some(vec!["dummy/dummy-model".into()]);
+                }
+                "global-disabled" => {
+                    app.config.disabled_providers = Some(vec![" RECOVERY-LOCAL ".into()]);
+                }
+                "workspace-disabled" => {
+                    app.config.model_scope_overrides =
+                        Some(vec![crate::config::ModelScopeOverride {
+                            path: directory.path().display().to_string(),
+                            enabled_models: None,
+                            disabled_providers: Some(vec!["recovery-local".into()]),
+                        }]);
+                }
+                "embedder-scope" => {
+                    app.config.enabled_models = None;
+                    app.model_scope = vec![app.model_entry.clone()];
+                }
+                "explicit-empty" => {
+                    app.model_scope = vec![app.model_entry.clone()];
+                    app.config.model_scope_overrides =
+                        Some(vec![crate::config::ModelScopeOverride {
+                            path: directory.path().display().to_string(),
+                            enabled_models: Some(vec!["dummy/dummy-model".into()]),
+                            disabled_providers: None,
+                        }]);
+                }
+                _ => unreachable!(),
+            }
+            app.input.set_value("draft");
+            app.pending_inputs.push_back(PendingInput::Continue);
+            assert!(
+                app.handle_slash_logout_with_auth_path("", &auth_path)
+                    .is_none()
+            );
+            if policy == "explicit-empty" {
+                assert!(super::model_entry_matches(
+                    &app.model_selection.as_ref().unwrap().selected,
+                    &local
+                ));
+                let completion = manual_selection_completion(&mut events);
+                assert!(matches!(
+                    &completion,
+                    PiMsg::ModelSelectionFinished { error: None, .. }
+                ));
+                let _ = app.handle_pi_message(completion);
+                assert!(app.pending_credential_sync.is_none());
+            } else {
+                assert!(app.model_selection.is_none(), "{policy}");
+                assert!(app.pending_credential_sync.is_some(), "{policy}");
+                assert!(events.try_recv().is_err(), "{policy}");
+                assert!(
+                    app.status_message
+                        .as_deref()
+                        .unwrap()
+                        .contains("scope and provider")
+                );
+                assert!(app.handle_pi_message(PiMsg::RunPending).is_none());
+                assert!(app.submit_message("draft").is_none());
+                assert_eq!(app.model, "dummy/dummy-model");
+            }
+            assert_eq!(app.input.value(), "draft");
+            assert_eq!(app.pending_inputs.len(), 1);
+        }
+    }
+
+    #[test]
+    fn classic_auth_recovery_uses_native_scope_aliases_and_declared_pattern_order() {
+        let (_directory, mut app, _events, _auth_path, local) = auth_recovery_fixture();
+        let router = test_model_entry("openrouter", "ordered-model");
+        let registry = crate::models::ModelRegistry::from_entries_for_tests(vec![
+            local.clone(),
+            router.clone(),
+        ]);
+        app.config.enabled_models = Some(vec![
+            "open-router/ordered-model:high".to_string(),
+            "recovery-local/local-chat".to_string(),
+        ]);
+        let choices = app.auth_recovery_model_choices(&registry);
+        assert_eq!(choices.len(), 2);
+        assert!(super::model_entry_matches(&choices[0], &router));
+        assert!(super::model_entry_matches(&choices[1], &local));
+        app.config.disabled_providers = Some(vec![" OPEN-ROUTER ".to_string()]);
+        let choices = app.auth_recovery_model_choices(&registry);
+        assert_eq!(choices.len(), 1);
+        assert!(super::model_entry_matches(&choices[0], &local));
+    }
+
+    #[test]
+    fn classic_login_to_another_provider_recovers_only_an_unready_active_model() {
+        for current_ready in [false, true] {
+            let (_directory, mut app, mut events, auth_path, local) = auth_recovery_fixture();
+            let mut target = test_model_entry("new-auth-provider", "new-chat");
+            target.api_key = None;
+            let mut auth = AuthStorage::load(auth_path.clone()).unwrap();
+            if !current_ready {
+                let _ = auth.remove("dummy");
+                auth.save().unwrap();
+            }
+            {
+                let mut agent = app.agent.try_lock().unwrap();
+                agent.handle.session_mut().set_model_registry(
+                    crate::models::ModelRegistry::from_entries_for_tests(vec![
+                        app.model_entry.clone(),
+                        local.clone(),
+                        target.clone(),
+                    ]),
+                );
+                agent.handle.adopt_auth_storage(auth.clone());
+            }
+            auth.set(
+                "new-auth-provider",
+                AuthCredential::ApiKey {
+                    key: "new-provider-test-key".to_string(),
+                },
+            );
+            auth.save().unwrap();
+            let path = app.session.try_lock().unwrap().path.clone().unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let id = app.begin_login_attempt(&auth_path).unwrap();
+            app.pending_oauth = Some(PendingOAuth {
+                provider: "new-auth-provider".to_string(),
+                kind: PendingLoginKind::ApiKey,
+                verifier: String::new(),
+                oauth_config: None,
+                device_code: None,
+                redirect_uri: None,
+            });
+            assert!(
+                app.handle_pi_message(PiMsg::LoginFinished {
+                    attempt_id: id,
+                    error: None,
+                    retry: false,
+                })
+                .is_none()
+            );
+            assert!(app.login_attempt.is_none());
+            if current_ready {
+                assert!(app.model_selection.is_none());
+                assert!(app.pending_credential_sync.is_none());
+                assert!(events.try_recv().is_err());
+                assert_eq!(app.model, "dummy/dummy-model");
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+                app.refresh_runtime_model_choices().unwrap();
+                assert!(
+                    app.available_models.iter().any(|entry| {
+                        super::model_entry_matches(entry, &target)
+                            && entry.api_key.as_deref() == Some("new-provider-test-key")
+                    }),
+                    "native selectors must discover newly authenticated models"
+                );
+            } else {
+                assert!(
+                    super::model_entry_matches(
+                        &app.model_selection.as_ref().unwrap().selected,
+                        &target
+                    ),
+                    "the just-authenticated provider precedes the already-ready local fallback"
+                );
+                assert!(
+                    runtime()
+                        .block_on(app.settle_model_selection_for_test(&mut events))
+                        .is_none()
+                );
+                assert_eq!(app.model, "new-auth-provider/new-chat");
+                let reopened = runtime()
+                    .block_on(Session::open(&path.display().to_string()))
+                    .unwrap();
+                assert_eq!(
+                    reopened.effective_model_for_current_path(),
+                    Some(("new-auth-provider".to_string(), "new-chat".to_string()))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn classic_credential_refresh_survives_retry_exhaustion_and_keeps_other_pause_owners() {
+        for model_paused in [false, true] {
+            let (_directory, mut app, mut events, auth_path, _local) = auth_recovery_fixture();
+            app.pending_inputs_paused_by_model_selection = model_paused;
+            app.pending_inputs_paused_by_time_cap = true;
+            app.pending_inputs_paused_by_plan_control = true;
+            app.pending_inputs.push_back(PendingInput::Continue);
+            app.input.set_value("retained foreground draft");
+            let owner = Arc::clone(&app.agent);
+            let held = owner.try_lock().unwrap();
+            assert!(
+                app.handle_slash_logout_with_auth_path("", &auth_path)
+                    .is_some()
+            );
+            let request_id = app.pending_credential_sync.as_ref().unwrap().id.clone();
+            assert!(
+                app.handle_pi_message(PiMsg::SessionEventRetry {
+                    event: Box::new(PiMsg::CredentialUpdated {
+                        request_id: request_id.clone()
+                    }),
+                    attempts_remaining: 0,
+                })
+                .is_none()
+            );
+            assert!(
+                app.pending_credential_sync.is_some(),
+                "retry exhaustion retains admission"
+            );
+            assert!(app.submit_message("retained foreground draft").is_none());
+            assert!(app.handle_pi_message(PiMsg::RunPending).is_none());
+            assert_eq!(app.pending_inputs.len(), 1);
+            assert_eq!(app.input.value(), "retained foreground draft");
+            assert_eq!(
+                held.stream_options().api_key.as_deref(),
+                Some("revoked-test-key")
+            );
+            // A newer file revision arrives while the owner is still busy.
+            let mut latest = AuthStorage::load(auth_path.clone()).unwrap();
+            latest.set(
+                "dummy",
+                AuthCredential::ApiKey {
+                    key: "newest-test-key".to_string(),
+                },
+            );
+            latest.save().unwrap();
+            drop(held);
+            assert!(
+                app.handle_pi_message(PiMsg::CredentialUpdated {
+                    request_id: request_id.clone(),
+                })
+                .is_some()
+            );
+            assert!(app.pending_credential_sync.is_none());
+            assert!(app.model_selection.is_none());
+            assert_eq!(app.pending_inputs_paused_by_model_selection, model_paused);
+            assert!(app.pending_inputs_paused_by_time_cap);
+            assert!(app.pending_inputs_paused_by_plan_control);
+            assert!(app.handle_pi_message(PiMsg::RunPending).is_none());
+            assert_eq!(app.pending_inputs.len(), 1);
+            assert_eq!(
+                app.agent
+                    .try_lock()
+                    .unwrap()
+                    .stream_options()
+                    .api_key
+                    .as_deref(),
+                Some("newest-test-key")
+            );
+            assert!(
+                !app.status_message
+                    .as_deref()
+                    .unwrap()
+                    .contains("still busy")
+            );
+            assert!(events.try_recv().is_err());
+            let status = app.status_message.clone();
+            assert!(
+                app.handle_pi_message(PiMsg::CredentialUpdated { request_id })
+                    .is_none()
+            );
+            assert_eq!(
+                app.status_message, status,
+                "a retired timer has no authority"
+            );
+            assert_eq!(app.input.value(), "retained foreground draft");
+        }
+    }
+
+    #[test]
+    fn classic_pending_auth_blocks_owned_inputs_until_the_latest_file_can_be_adopted() {
+        let (_directory, mut app, mut events, auth_path, _local) = auth_recovery_fixture();
+        let owner = Arc::clone(&app.agent);
+        let held = owner.try_lock().unwrap();
+        assert!(
+            app.handle_slash_logout_with_auth_path("", &auth_path)
+                .is_some()
+        );
+        let request_id = app.pending_credential_sync.as_ref().unwrap().id.clone();
+        assert!(
+            app.handle_pi_message(PiMsg::SessionEventRetry {
+                event: Box::new(PiMsg::CredentialUpdated { request_id }),
+                attempts_remaining: 0,
+            })
+            .is_none()
+        );
+        std::fs::write(&auth_path, "{invalid auth").unwrap();
+        drop(held);
+        let content = vec![
+            ContentBlock::Text(TextContent::new("attached prompt")),
+            ContentBlock::Image(crate::model::ImageContent {
+                data: "aGVsbG8=".to_string(),
+                mime_type: "image/png".to_string(),
+            }),
+        ];
+        app.input.set_value("retained draft");
+        let history = app.history.entries().len();
+        let messages = app.messages.len();
+        assert!(app.submit_message("retained draft").is_none());
+        assert!(app.pending_credential_sync.is_some());
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap()
+                .contains("Could not refresh credentials")
+        );
+        assert_eq!(app.input.value(), "retained draft");
+        assert_eq!(app.history.entries().len(), history);
+        assert_eq!(app.messages.len(), messages);
+        assert!(
+            app.submit_content_with_display_and_keyword_source(
+                content.clone(),
+                "attached prompt",
+                Some("original keyword source".to_string()),
+            )
+            .is_none()
+        );
+        assert!(matches!(app.pending_inputs.back(),
+            Some(PendingInput::ContentWithKeywordSource { content: queued, keyword_scan_source })
+                if serde_json::to_value(queued).unwrap() == serde_json::to_value(&content).unwrap()
+                    && keyword_scan_source == "original keyword source"
+        ));
+        let queue = format!("{:?}", app.pending_inputs);
+        assert!(app.handle_pi_message(PiMsg::RunPending).is_none());
+        assert_eq!(format!("{:?}", app.pending_inputs), queue);
+        let session_id = app.session.try_lock().unwrap().header.id.clone();
+        app.fork_draft = Some(ForkDraft {
+            owner_session_id: session_id,
+            branch_anchor: None,
+            text: "retained draft".to_string(),
+            content,
+        });
+        assert!(app.submit_message("edited fork draft").is_none());
+        assert!(app.fork_draft.is_some());
+        assert_eq!(app.history.entries().len(), history);
+        assert_eq!(app.messages.len(), messages);
+        assert_eq!(format!("{:?}", app.pending_inputs), queue);
+        app.fork_draft = None;
+        // Repairing the auth file does not require another /logout. The next
+        // typed prompt adopts the revocation before selecting a replacement.
+        AuthStorage::empty_at(auth_path).save().unwrap();
+        assert!(app.submit_message("retained draft").is_none());
+        assert!(app.pending_credential_sync.is_none());
+        assert!(app.model_selection.is_some());
+        assert_eq!(app.input.value(), "retained draft");
+        assert_eq!(app.history.entries().len(), history);
+        assert_eq!(app.messages.len(), messages);
+        let completion = manual_selection_completion(&mut events);
+        assert!(matches!(
+            &completion,
+            PiMsg::ModelSelectionFinished { error: None, .. }
+        ));
+        let _ = app.handle_pi_message(completion);
+        assert_eq!(app.model, "recovery-local/local-chat");
+        assert!(
+            app.agent
+                .try_lock()
+                .unwrap()
+                .stream_options()
+                .api_key
+                .is_none()
+        );
+        assert_eq!(format!("{:?}", app.pending_inputs), queue);
+    }
+
+    #[test]
+    fn classic_stale_credential_revision_and_session_cannot_claim_newer_ui() {
+        let (_directory, mut app, mut events, auth_path, _local) = auth_recovery_fixture();
+        let owner = Arc::clone(&app.agent);
+        let held = owner.try_lock().unwrap();
+        assert!(
+            app.handle_slash_logout_with_auth_path("", &auth_path)
+                .is_some()
+        );
+        let retired_id = app.pending_credential_sync.as_ref().unwrap().id.clone();
+        assert!(
+            app.schedule_credential_sync(
+                "dummy".to_string(),
+                auth_path.clone(),
+                "Newest credential update.".to_string(),
+            )
+            .is_some()
+        );
+        let current_id = app.pending_credential_sync.as_ref().unwrap().id.clone();
+        assert_ne!(retired_id, current_id);
+        app.session_action_admission.advance_generation();
+        app.status_message = Some("new session owns the display".to_string());
+        app.input.set_value("new session draft");
+        app.pending_inputs
+            .push_back(PendingInput::Text("new session work".to_string()));
+        app.pending_inputs_paused_by_model_selection = true;
+        assert!(
+            app.handle_pi_message(PiMsg::SessionEventRetry {
+                event: Box::new(PiMsg::CredentialUpdated {
+                    request_id: retired_id
+                }),
+                attempts_remaining: 0,
+            })
+            .is_none()
+        );
+        assert_eq!(app.pending_credential_sync.as_ref().unwrap().id, current_id);
+        std::fs::write(&auth_path, "{invalid auth").unwrap();
+        drop(held);
+        assert!(
+            app.handle_pi_message(PiMsg::CredentialUpdated {
+                request_id: current_id.clone(),
+            })
+            .is_none()
+        );
+        assert!(app.pending_credential_sync.is_some());
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("new session owns the display")
+        );
+        AuthStorage::empty_at(auth_path).save().unwrap();
+        assert!(
+            app.handle_pi_message(PiMsg::CredentialUpdated {
+                request_id: current_id,
+            })
+            .is_none()
+        );
+        assert!(
+            app.pending_credential_sync.is_none(),
+            "revocation still reaches the new owner"
+        );
+        assert!(
+            app.model_selection.is_none(),
+            "old auth intent cannot select its model"
+        );
+        assert_eq!(app.model, "dummy/dummy-model");
+        assert!(
+            app.agent
+                .try_lock()
+                .unwrap()
+                .stream_options()
+                .api_key
+                .is_none()
+        );
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("new session owns the display")
+        );
+        assert_eq!(app.input.value(), "new session draft");
+        assert_eq!(app.pending_inputs.len(), 1);
+        assert!(app.pending_inputs_paused_by_model_selection);
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn classic_login_can_release_its_auth_block_without_releasing_other_queue_pauses() {
+        let (_directory, mut app, mut events, auth_path, _local) = auth_recovery_fixture();
+        app.config.enabled_models = Some(vec!["dummy/dummy-model".to_string()]);
+        app.pending_inputs_paused_by_time_cap = true;
+        app.pending_inputs.push_back(PendingInput::Continue);
+        assert!(
+            app.handle_slash_logout_with_auth_path("", &auth_path)
+                .is_none()
+        );
+        assert!(app.pending_credential_sync.is_some());
+        assert!(!app.pending_inputs_paused_by_model_selection);
+        let mut auth = AuthStorage::load(auth_path.clone()).unwrap();
+        auth.set(
+            "dummy",
+            AuthCredential::ApiKey {
+                key: "restored-test-key".to_string(),
+            },
+        );
+        auth.save().unwrap();
+        assert!(
+            app.schedule_credential_sync(
+                "dummy".to_string(),
+                auth_path,
+                "Restored credentials for dummy.".to_string(),
+            )
+            .is_some()
+        );
+        assert!(app.pending_credential_sync.is_none());
+        assert!(app.model_selection.is_none());
+        assert!(!app.pending_inputs_paused_by_model_selection);
+        assert!(app.pending_inputs_paused_by_time_cap);
+        assert!(app.handle_pi_message(PiMsg::RunPending).is_none());
+        assert_eq!(app.pending_inputs.len(), 1);
+        assert_eq!(
+            app.agent
+                .try_lock()
+                .unwrap()
+                .stream_options()
+                .api_key
+                .as_deref(),
+            Some("restored-test-key")
+        );
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("Restored credentials for dummy.")
+        );
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn classic_auth_picker_and_failed_manual_choice_do_not_release_turn_admission() {
+        let (_directory, mut app, mut events, auth_path, _local) = auth_recovery_fixture();
+        app.config.enabled_models = Some(vec!["dummy/dummy-model".to_string()]);
+        app.input.set_value("retained draft");
+        app.pending_inputs.push_back(PendingInput::Continue);
+        assert!(
+            app.handle_slash_logout_with_auth_path("", &auth_path)
+                .is_none()
+        );
+        assert!(app.pending_credential_sync.is_some());
+        assert!(app.handle_slash_model("").is_none());
+        assert!(app.model_selector.is_some());
+        assert!(
+            app.pending_credential_sync.is_some(),
+            "opening a picker is not a handoff"
+        );
+        assert!(
+            app.available_models
+                .iter()
+                .find(|entry| entry.model.provider == "dummy")
+                .unwrap()
+                .api_key
+                .is_none(),
+            "picker metadata must lose its cached stored key"
+        );
+        assert!(
+            app.handle_model_selector_key(&KeyMsg::from_type(KeyType::Esc))
+                .is_none()
+        );
+        assert!(app.model_selector.is_none());
+        assert!(app.pending_credential_sync.is_some());
+        assert!(app.handle_slash_model("dummy/dummy-model").is_none());
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap()
+                .contains("Missing credentials")
+        );
+        assert!(app.pending_credential_sync.is_some());
+        assert!(app.model_selection.is_none());
+        assert!(app.handle_pi_message(PiMsg::RunPending).is_none());
+        assert!(app.submit_message("retained draft").is_none());
+        assert_eq!(app.input.value(), "retained draft");
+        assert_eq!(app.pending_inputs.len(), 1);
+        assert!(app.history.entries().is_empty());
+        assert!(events.try_recv().is_err());
+        // An explicit choice may repair the session outside automatic scope.
+        assert!(
+            app.handle_slash_model("recovery-local/local-chat")
+                .is_none()
+        );
+        assert!(app.pending_credential_sync.is_none());
+        assert!(app.model_selection.is_some());
+        let completion = manual_selection_completion(&mut events);
+        assert!(matches!(
+            &completion,
+            PiMsg::ModelSelectionFinished { error: None, .. }
+        ));
+        let _ = app.handle_pi_message(completion);
+        assert_eq!(app.model, "recovery-local/local-chat");
+        assert_eq!(app.input.value(), "retained draft");
+        assert_eq!(app.pending_inputs.len(), 1);
+    }
+
+    #[test]
+    fn classic_logout_keeps_valid_inline_cli_and_credential_free_active_models() {
+        for kind in ["inline", "cli", "credential-free"] {
+            let (_directory, mut app, mut events, auth_path, local) = auth_recovery_fixture();
+            let mut current = app.model_entry.clone();
+            current.api_key = (kind == "inline").then(|| "inline-test-key".to_string());
+            current.auth_header = kind != "credential-free";
+            app.model_entry = current.clone();
+            *app.model_entry_shared.lock().unwrap() = current.clone();
+            app.available_models = vec![current.clone(), local.clone()];
+            {
+                let mut agent = app.agent.try_lock().unwrap();
+                agent.handle.session_mut().set_model_registry(
+                    crate::models::ModelRegistry::from_entries_for_tests(vec![current, local]),
+                );
+                if kind == "cli" {
+                    agent
+                        .handle
+                        .session_mut()
+                        .set_recovery_cli_api_key(Some("cli-test-key".to_string()));
+                }
+            }
+            let path = app.session.try_lock().unwrap().path.clone().unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(
+                app.handle_slash_logout_with_auth_path("", &auth_path)
+                    .is_none()
+            );
+            assert!(app.pending_credential_sync.is_none(), "{kind}");
+            assert!(app.model_selection.is_none(), "{kind}");
+            assert!(events.try_recv().is_err());
+            assert_eq!(app.model, "dummy/dummy-model");
+            let expected = match kind {
+                "inline" => Some("inline-test-key"),
+                "cli" => Some("cli-test-key"),
+                "credential-free" => None,
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                app.agent
+                    .try_lock()
+                    .unwrap()
+                    .stream_options()
+                    .api_key
+                    .as_deref(),
+                expected
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn classic_thinking_command_commits_without_credentials_or_retiring_fallback() {
+        use crate::model::ThinkingLevel;
+
+        let (_directory, mut app, mut events, target) = manual_selection_fixture();
+        let mut current = app.model_entry.clone();
+        current.api_key = None;
+        current.auth_header = true;
+        app.model_entry = current.clone();
+        *app.model_entry_shared.lock().unwrap() = current.clone();
+        {
+            let mut agent = app.agent.try_lock().unwrap();
+            agent.handle.session_mut().set_model_registry(
+                crate::models::ModelRegistry::from_entries_for_tests(vec![
+                    current.clone(),
+                    target.clone(),
+                ]),
+            );
+            agent.stream_options_mut().api_key = None;
+            assert!(
+                agent
+                    .handle
+                    .session()
+                    .ensure_manual_model_credentials(&current)
+                    .is_err(),
+                "the fixture must reject a model selection without credentials"
+            );
+        }
+        {
+            let mut session = app.session.try_lock().unwrap();
+            session.append_model_change_with_role_and_failover(
+                "dummy".to_string(),
+                "dummy-model".to_string(),
+                Some("failover".to_string()),
+                Some(crate::session::ModelChangeFailover {
+                    primary_provider: target.model.provider.clone(),
+                    primary_model_id: target.model.id.clone(),
+                    primary_thinking_level: Some("off".to_string()),
+                    fallback_provider: "dummy".to_string(),
+                    fallback_model_id: "dummy-model".to_string(),
+                    chain_position: Some(1),
+                    cooldown_deadline: Some(chrono::Utc::now().to_rfc3339()),
+                    cooldown_secs: Some(0),
+                    lifecycle_id: Some("classic-thinking-choice".to_string()),
+                }),
+            );
+        }
+        runtime().block_on(async {
+            let mut agent = app.agent.try_lock().unwrap();
+            agent.handle.session_mut().persist_session().await.unwrap();
+            assert!(
+                agent
+                    .handle
+                    .arm_prewalk(crate::prewalk::PrewalkTarget {
+                        provider: target.model.provider.clone(),
+                        model: target.model.id.clone(),
+                        thinking: Some(ThinkingLevel::High),
+                    })
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        });
+        let provider = app.agent.try_lock().unwrap().provider();
+        let (path, provenance) = {
+            let session = app.session.try_lock().unwrap();
+            (
+                session.path.clone().unwrap(),
+                serde_json::to_value(session.active_failover_provenance_for_current_path())
+                    .unwrap(),
+            )
+        };
+        let mut committed_entries = None;
+        let mut committed_bytes = None;
+        for _ in 0..2 {
+            assert!(
+                app.handle_slash_command(SlashCommand::Thinking, "high")
+                    .is_none()
+            );
+            assert!(
+                app.model_selection.is_some(),
+                "reasoning must use the durable selection owner"
+            );
+            assert!(
+                runtime()
+                    .block_on(app.settle_model_selection_for_test(&mut events))
+                    .is_none()
+            );
+            let reopened = runtime()
+                .block_on(Session::open(&path.display().to_string()))
+                .unwrap();
+            assert_eq!(
+                reopened
+                    .effective_thinking_level_for_current_path()
+                    .as_deref(),
+                Some("high")
+            );
+            assert_eq!(
+                serde_json::to_value(reopened.active_failover_provenance_for_current_path())
+                    .unwrap(),
+                provenance
+            );
+            assert_eq!(
+                reopened
+                    .entries_for_current_path()
+                    .into_iter()
+                    .filter(|entry| matches!(entry, SessionEntry::ModelChange(_)))
+                    .count(),
+                1,
+                "changing effort must not append a manual model choice"
+            );
+            assert_eq!(
+                reopened
+                    .entries_for_current_path()
+                    .into_iter()
+                    .filter(|entry| matches!(entry, SessionEntry::ThinkingLevelChange(_)))
+                    .count(),
+                1,
+                "repeating the effective level must not duplicate history"
+            );
+            let entries = serde_json::to_value(&reopened.entries).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            if let Some(previous) = &committed_entries {
+                assert_eq!(&entries, previous);
+            }
+            if let Some(previous) = &committed_bytes {
+                assert_eq!(&bytes, previous);
+            }
+            committed_entries = Some(entries);
+            committed_bytes = Some(bytes);
+            let agent = app.agent.try_lock().unwrap();
+            assert_eq!(agent.handle.thinking_level(), Some(ThinkingLevel::High));
+            assert!(agent.handle.prewalk_target().is_none());
+            assert!(Arc::ptr_eq(&provider, &agent.provider()));
+            assert_eq!(app.model, "dummy/dummy-model");
+            assert_eq!(app.status_message.as_deref(), Some("Thinking level: high"));
+        }
+    }
+
+    #[test]
+    fn classic_thinking_save_failure_preserves_state_and_reports_the_real_error() {
+        use crate::model::ThinkingLevel;
+
+        for seed_thinking in [false, true] {
+            let (directory, mut app, mut events, target) = manual_selection_fixture();
+            if !seed_thinking {
+                app.session.try_lock().unwrap().header.thinking_level = None;
+            }
+            runtime().block_on(async {
+                let mut agent = app.agent.try_lock().unwrap();
+                agent.stream_options_mut().thinking_level =
+                    seed_thinking.then_some(ThinkingLevel::Off);
+                agent.handle.session_mut().persist_session().await.unwrap();
+                agent
+                    .handle
+                    .arm_prewalk(crate::prewalk::PrewalkTarget {
+                        provider: target.model.provider.clone(),
+                        model: target.model.id.clone(),
+                        thinking: Some(ThinkingLevel::High),
+                    })
+                    .await
+                    .unwrap();
+            });
+            let (provider, before_thinking, before_prewalk) = {
+                let agent = app.agent.try_lock().unwrap();
+                (
+                    agent.provider(),
+                    agent.handle.thinking_level(),
+                    agent.handle.prewalk_target().cloned(),
+                )
+            };
+            assert!(before_prewalk.is_some());
+            let before = {
+                let session = app.session.try_lock().unwrap();
+                (
+                    session.path.clone().unwrap(),
+                    serde_json::to_value(&session.header).unwrap(),
+                    serde_json::to_value(&session.entries).unwrap(),
+                )
+            };
+            let original_bytes = std::fs::read(&before.0).unwrap();
+            let blocked = directory.path().join("blocked-thinking-selection.jsonl");
+            std::fs::create_dir(&blocked).unwrap();
+            app.session.try_lock().unwrap().path = Some(blocked);
+            app.input.set_value("retained draft");
+            app.pending_inputs
+                .push_back(PendingInput::Text("queued work".to_string()));
+            assert!(
+                app.handle_slash_command(SlashCommand::Thinking, "high")
+                    .is_none()
+            );
+            let event = manual_selection_completion(&mut events);
+            let failure = match &event {
+                PiMsg::ModelSelectionFinished {
+                    error: Some(error), ..
+                } => error.clone(),
+                other => panic!("expected a failed thinking save: {other:?}"),
+            };
+            assert!(app.handle_pi_message(event).is_none());
+            let status = app.status_message.as_deref().unwrap();
+            assert!(status.starts_with("Thinking change failed:"), "{status}");
+            assert!(status.contains(&failure), "{status}");
+            assert!(!status.contains("superseded"), "{status}");
+            assert!(app.model_selection.is_none());
+            assert_eq!(app.agent_state, AgentState::Idle);
+            assert!(app.pending_inputs_paused_by_model_selection);
+            assert!(app.handle_pi_message(PiMsg::RunPending).is_none());
+            assert_eq!(app.pending_inputs.len(), 1);
+            assert_eq!(app.input.value(), "retained draft");
+            let agent = app.agent.try_lock().unwrap();
+            assert_eq!(agent.handle.thinking_level(), before_thinking);
+            assert_eq!(agent.handle.prewalk_target(), before_prewalk.as_ref());
+            assert!(Arc::ptr_eq(&provider, &agent.provider()));
+            assert!(
+                agent
+                    .handle
+                    .session()
+                    .ensure_provider_reentry_allowed()
+                    .as_ref()
+                    .is_err_and(crate::error::Error::is_session_persistence)
+            );
+            let session = app.session.try_lock().unwrap();
+            assert_eq!(serde_json::to_value(&session.header).unwrap(), before.1);
+            assert_eq!(serde_json::to_value(&session.entries).unwrap(), before.2);
+            assert_eq!(std::fs::read(&before.0).unwrap(), original_bytes);
+        }
+    }
+
+    #[test]
+    fn classic_thinking_save_owns_the_draft_and_queue_until_commit() {
+        for keep_time_cap_pause in [false, true] {
+            let (_directory, mut app, mut events, _target) = manual_selection_fixture();
+            let native = vec![
+                crate::model::ContentBlock::Text(crate::model::TextContent::new("native input")),
+                crate::model::ContentBlock::Image(crate::model::ImageContent {
+                    data: "aGVsbG8=".to_string(),
+                    mime_type: "image/png".to_string(),
+                }),
+            ];
+            app.pending_inputs.extend([
+                PendingInput::Text("typed input".to_string()),
+                PendingInput::GeneratedText("generated input".to_string()),
+                PendingInput::Content(native.clone()),
+                PendingInput::Continue,
+            ]);
+            let path = app.session.try_lock().unwrap().path.clone().unwrap();
+            let original_bytes = std::fs::read(&path).unwrap();
+            let gate = app.session_action_admission.clone();
+            let held = runtime()
+                .block_on(gate.acquire(&Cx::for_testing()))
+                .unwrap();
+            assert!(
+                app.handle_slash_command(SlashCommand::Thinking, "high")
+                    .is_none()
+            );
+            assert!(app.model_selection.is_some());
+            let queued = format!("{:?}", app.pending_inputs);
+            assert!(app.handle_pi_message(PiMsg::RunPending).is_none());
+            assert_eq!(format!("{:?}", app.pending_inputs), queued);
+            assert_eq!(
+                app.session
+                    .try_lock()
+                    .unwrap()
+                    .effective_thinking_level_for_current_path()
+                    .as_deref(),
+                Some("off")
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
+            app.input.set_value("draft retained");
+            assert!(app.submit_message("draft retained").is_none());
+            app.queue_input(crate::interactive::QueuedMessageKind::FollowUp);
+            assert_eq!(app.input.value(), "draft retained");
+            assert_eq!(format!("{:?}", app.pending_inputs), queued);
+            assert!(
+                app.submit_content_with_display_and_keyword_source(
+                    native.clone(),
+                    "native input",
+                    Some("captured source".to_string()),
+                )
+                .is_none()
+            );
+            assert!(matches!(
+                app.pending_inputs.back(),
+                Some(PendingInput::ContentWithKeywordSource {
+                    content,
+                    keyword_scan_source,
+                }) if serde_json::to_value(content).unwrap()
+                    == serde_json::to_value(&native).unwrap()
+                    && keyword_scan_source == "captured source"
+            ));
+            let queued = format!("{:?}", app.pending_inputs);
+            app.pending_inputs_paused_by_time_cap = keep_time_cap_pause;
+            drop(held);
+            let event = manual_selection_completion(&mut events);
+            assert!(matches!(
+                &event,
+                PiMsg::ModelSelectionFinished { error: None, .. }
+            ));
+            let next = app.handle_pi_message(event);
+            assert_eq!(next.is_some(), !keep_time_cap_pause);
+            assert!(!app.pending_inputs_paused_by_model_selection);
+            assert_eq!(app.pending_inputs_paused_by_time_cap, keep_time_cap_pause);
+            assert_eq!(format!("{:?}", app.pending_inputs), queued);
+            assert_eq!(app.input.value(), "draft retained");
+            assert_eq!(app.agent_state, AgentState::Idle);
+            assert_eq!(app.model, "dummy/dummy-model");
+            assert_eq!(app.status_message.as_deref(), Some("Thinking level: high"));
+            let reopened = runtime()
+                .block_on(Session::open(&path.display().to_string()))
+                .unwrap();
+            assert_eq!(
+                reopened
+                    .effective_thinking_level_for_current_path()
+                    .as_deref(),
+                Some("high")
+            );
+        }
+    }
+
+    #[test]
+    fn classic_thinking_refuses_cancelled_and_quarantined_admission_without_mutation() {
+        use crate::model::ThinkingLevel;
+
+        for quarantine in [false, true] {
+            let (_directory, mut app, mut events, target) = manual_selection_fixture();
+            runtime().block_on(async {
+                app.agent
+                    .try_lock()
+                    .unwrap()
+                    .handle
+                    .arm_prewalk(crate::prewalk::PrewalkTarget {
+                        provider: target.model.provider.clone(),
+                        model: target.model.id.clone(),
+                        thinking: Some(ThinkingLevel::High),
+                    })
+                    .await
+                    .unwrap();
+            });
+            let (before_thinking, before_prewalk) = {
+                let agent = app.agent.try_lock().unwrap();
+                (
+                    agent.handle.thinking_level(),
+                    agent.handle.prewalk_target().cloned(),
+                )
+            };
+            let before = {
+                let session = app.session.try_lock().unwrap();
+                (
+                    session.path.clone().unwrap(),
+                    serde_json::to_value(&session.header).unwrap(),
+                    serde_json::to_value(&session.entries).unwrap(),
+                )
+            };
+            let original_bytes = std::fs::read(&before.0).unwrap();
+            app.input.set_value("unsubmitted draft");
+            app.pending_inputs
+                .push_back(PendingInput::Text("retained input".to_string()));
+            {
+                let _ambient = if quarantine {
+                    app.agent
+                        .try_lock()
+                        .unwrap()
+                        .handle
+                        .session()
+                        .provider_admission_gate()
+                        .block("prior persistence remains uncertain".to_string());
+                    None
+                } else {
+                    let cancelled = Cx::for_testing();
+                    cancelled.set_cancel_requested(true);
+                    Some(Cx::set_current(Some(cancelled)))
+                };
+                assert!(
+                    app.handle_slash_command(SlashCommand::Thinking, "high")
+                        .is_none()
+                );
+            }
+            assert!(app.model_selection.is_none());
+            assert!(events.try_recv().is_err());
+            assert!(
+                app.status_message
+                    .as_deref()
+                    .unwrap()
+                    .contains(if quarantine {
+                        "quarantined"
+                    } else {
+                        "Cancelled"
+                    })
+            );
+            assert_eq!(app.pending_inputs.len(), 1);
+            assert_eq!(app.input.value(), "unsubmitted draft");
+            assert_eq!(app.agent_state, AgentState::Idle);
+            let agent = app.agent.try_lock().unwrap();
+            assert_eq!(agent.handle.thinking_level(), before_thinking);
+            assert_eq!(agent.handle.prewalk_target(), before_prewalk.as_ref());
+            let session = app.session.try_lock().unwrap();
+            assert_eq!(serde_json::to_value(&session.header).unwrap(), before.1);
+            assert_eq!(serde_json::to_value(&session.entries).unwrap(), before.2);
+            assert_eq!(std::fs::read(&before.0).unwrap(), original_bytes);
+        }
+    }
+
+    #[test]
+    fn classic_thinking_origin_rejection_cannot_overwrite_a_newer_foreground_owner() {
+        let (_directory, mut app, mut events, _target) = manual_selection_fixture();
+        let before_thinking = app.agent.try_lock().unwrap().handle.thinking_level();
+        let gate = app.session_action_admission.clone();
+        let held = runtime()
+            .block_on(gate.acquire(&Cx::for_testing()))
+            .unwrap();
+        let before = {
+            let session = app.session.try_lock().unwrap();
+            (
+                session.path.clone().unwrap(),
+                serde_json::to_value(&session.header).unwrap(),
+                serde_json::to_value(&session.entries).unwrap(),
+            )
+        };
+        let original_bytes = std::fs::read(&before.0).unwrap();
+        assert!(
+            app.handle_slash_command(SlashCommand::Thinking, "high")
+                .is_none()
+        );
+        assert!(app.model_selection.is_some());
+        gate.advance_generation();
+        app.model = "replacement/retained".to_string();
+        app.status_message = Some("new session owns the display".to_string());
+        app.input.set_value("new owner's draft");
+        app.pending_inputs
+            .push_back(PendingInput::Text("new owner's input".to_string()));
+        app.pending_inputs_paused_by_model_selection = true;
+        let (abort, signal) = crate::agent::AbortHandle::new();
+        app.abort_handle = Some(abort);
+        app.agent_state = AgentState::Processing;
+        app.extension_streaming
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(held);
+        let event = manual_selection_completion(&mut events);
+        assert!(matches!(
+            &event,
+            PiMsg::ModelSelectionFinished { error: Some(_), .. }
+        ));
+        let agent_owner = Arc::clone(&app.agent);
+        let newer_owner = agent_owner.try_lock().unwrap();
+        assert!(app.handle_pi_message(event).is_none());
+        drop(newer_owner);
+        assert!(app.model_selection.is_none());
+        assert_eq!(app.model, "replacement/retained");
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("new session owns the display")
+        );
+        assert_eq!(app.input.value(), "new owner's draft");
+        assert_eq!(app.pending_inputs.len(), 1);
+        assert!(app.pending_inputs_paused_by_model_selection);
+        assert_eq!(app.agent_state, AgentState::Processing);
+        assert!(app.abort_handle.is_some());
+        assert!(!signal.is_aborted());
+        assert!(
+            app.extension_streaming
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert_eq!(
+            app.agent.try_lock().unwrap().handle.thinking_level(),
+            before_thinking
+        );
+        let session = app.session.try_lock().unwrap();
+        assert_eq!(serde_json::to_value(&session.header).unwrap(), before.1);
+        assert_eq!(serde_json::to_value(&session.entries).unwrap(), before.2);
+        assert_eq!(std::fs::read(&before.0).unwrap(), original_bytes);
+    }
+
+    #[test]
+    fn classic_thinking_completion_cannot_override_newer_extension_effort() {
+        use crate::model::ThinkingLevel;
+
+        let (_directory, mut app, mut events, _target) = manual_selection_fixture();
+        assert!(
+            app.handle_slash_command(SlashCommand::Thinking, "high")
+                .is_none()
+        );
+        let event = manual_selection_completion(&mut events);
+        assert!(matches!(
+            &event,
+            PiMsg::ModelSelectionFinished { error: None, .. }
+        ));
+        let (model_catalog, provider_admission) = {
+            let agent = app.agent.try_lock().unwrap();
+            (
+                agent.handle.session().extension_model_catalog(),
+                agent.handle.session().provider_admission_gate(),
+            )
+        };
+        let extension = crate::interactive::ext_session::InteractiveExtensionSession {
+            session: Arc::clone(&app.session),
+            model_entry: Arc::clone(&app.model_entry_shared),
+            model_catalog,
+            is_streaming: Arc::clone(&app.extension_streaming),
+            is_compacting: Arc::clone(&app.extension_compacting),
+            config: app.config.clone(),
+            save_enabled: true,
+            provider_admission,
+            session_action_admission: app.session_action_admission.clone(),
+        };
+        runtime()
+            .block_on(crate::extensions::ExtensionSession::set_thinking_level(
+                &extension,
+                "low".to_string(),
+                Some(app.session_action_admission.capture_origin()),
+            ))
+            .unwrap();
+        assert_eq!(
+            app.agent.try_lock().unwrap().handle.thinking_level(),
+            Some(ThinkingLevel::High),
+            "the extension commits intent before the native runtime refreshes"
+        );
+        let path = app.session.try_lock().unwrap().path.clone().unwrap();
+        let reopened = runtime()
+            .block_on(Session::open(&path.display().to_string()))
+            .unwrap();
+        assert_eq!(
+            reopened
+                .effective_thinking_level_for_current_path()
+                .as_deref(),
+            Some("low")
+        );
+        app.pending_inputs
+            .push_back(PendingInput::Text("queued input".to_string()));
+        app.input.set_value("new foreground draft");
+        let displayed = app.model.clone();
+        let messages = app.messages.len();
+        let (abort, signal) = crate::agent::AbortHandle::new();
+        app.abort_handle = Some(abort);
+        app.agent_state = AgentState::Processing;
+        app.extension_streaming
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(app.handle_pi_message(event).is_none());
+        assert!(app.model_selection.is_none());
+        assert_eq!(app.model, displayed);
+        assert_eq!(app.messages.len(), messages);
+        assert_eq!(app.pending_inputs.len(), 1);
+        assert_eq!(app.input.value(), "new foreground draft");
+        assert!(app.pending_inputs_paused_by_model_selection);
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap()
+                .contains("superseded")
+        );
+        assert_eq!(app.agent_state, AgentState::Processing);
+        assert!(app.abort_handle.is_some());
+        assert!(!signal.is_aborted());
+        assert!(
+            app.extension_streaming
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
     }
 
     #[test]
@@ -8397,12 +10228,11 @@ mod tests {
     }
 
     #[test]
-    fn parse_ext_cmd_builtin_filtered() {
-        assert!(parse_extension_command("/help").is_none());
-        assert!(parse_extension_command("/clear").is_none());
-        assert!(parse_extension_command("/model").is_none());
-        assert!(parse_extension_command("/exit").is_none());
-        assert!(parse_extension_command("/compact").is_none());
+    fn extension_command_tokens_can_overlap_native_commands() {
+        assert_eq!(
+            parse_extension_command("/compact my notes"),
+            Some(("compact".to_string(), "my notes"))
+        );
         assert!(matches!(
             super::SlashCommand::parse("/undo 3 force"),
             Some((super::SlashCommand::Undo, "3 force"))
@@ -8415,7 +10245,6 @@ mod tests {
             super::SlashCommand::parse("/tan update the changelog"),
             Some((super::SlashCommand::Tan, "update the changelog"))
         ));
-        assert!(parse_extension_command("/tan inspect this").is_none());
     }
 
     #[test]

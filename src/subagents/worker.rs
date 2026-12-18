@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 pub(super) mod isolation;
 pub(super) mod output_contract;
 mod pool;
+pub(super) mod yield_tool;
 
 const SCHEMA: &str = "pi.subagent.worker.v1";
 const MAX_WORKERS: usize = 32;
@@ -39,6 +40,12 @@ pub(super) struct PendingTurn {
     pub(super) task: String,
 }
 
+pub(super) struct PendingBatch {
+    pub(super) turns: Vec<PendingTurn>,
+    pub(super) keyed: bool,
+    pub(super) yield_results: bool,
+}
+
 struct Turn {
     status: &'static str,
     result: Option<ToolOutput>,
@@ -49,6 +56,7 @@ struct Turn {
 #[allow(clippy::struct_excessive_bools)] // Independent lifecycle flags read under one lock.
 pub(super) struct WorkerState {
     owner: String,
+    hub: crate::agent_hub::SharedHub,
     id: String,
     job_id: String,
     hub_id: Option<String>,
@@ -61,6 +69,11 @@ pub(super) struct WorkerState {
     closed: bool,
     failed: bool,
     latest: u64,
+    max_batch_size: usize,
+    yield_results: bool,
+    // Logical items may settle before their shared RPC turn reaches idle.
+    // Keep that physical conversation leased until its correlated barrier.
+    active_batch: bool,
     queue: VecDeque<PendingTurn>,
     turns: BTreeMap<u64, Turn>,
     result_bytes: usize,
@@ -72,6 +85,7 @@ pub(super) struct WorkerState {
     // Recovery identity survives process retirement, including a cancelled turn
     // that never produced a complete cumulative patch.
     workspace: Option<Value>,
+    workspace_roots: Option<Value>,
 }
 
 fn registry() -> &'static Mutex<VecDeque<Shared>> {
@@ -96,6 +110,13 @@ fn error_output(message: &str) -> ToolOutput {
 }
 
 pub(super) fn requested(input: &Value) -> Result<bool> {
+    for field in ["maxBatchSize", "yieldResults"] {
+        if input.get(field).is_some()
+            && input.get("operation").and_then(Value::as_str) != Some("pool_start")
+        {
+            return Err(invalid(&format!("{field} is only accepted by pool_start")));
+        }
+    }
     match input.get("operation") {
         None => Ok(false),
         Some(Value::String(operation))
@@ -175,7 +196,28 @@ fn check_owner(owner: &AgentCx) -> Result<()> {
     Ok(())
 }
 
-fn register(state: Shared) -> Result<()> {
+/// Keep an unpublished worker out of retained history if its caller is dropped
+/// while native admission or the final ownership check is pending.
+struct Registration(Option<Shared>);
+
+impl Registration {
+    fn commit(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Some(state) = self.0.take() {
+            registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|worker| !Arc::ptr_eq(worker, &state));
+        }
+    }
+}
+
+fn register(state: Shared) -> Result<Registration> {
     let mut workers = registry().lock().map_err(|_| stopped())?;
     if workers.len() == MAX_WORKERS {
         // Never evict a live process. Closed handles expire oldest-first;
@@ -191,18 +233,20 @@ fn register(state: Shared) -> Result<()> {
             })?;
         workers.remove(oldest_closed);
     }
-    workers.push_back(state);
+    workers.push_back(Arc::clone(&state));
     drop(workers);
-    Ok(())
+    Ok(Registration(Some(state)))
 }
 
 fn lookup(owner: &str, id: &str) -> Result<Shared> {
+    let hub = crate::agent_hub::current_registry();
     let workers = registry().lock().map_err(|_| stopped())?;
     workers
         .iter()
         .find_map(|worker| {
             let state = worker.lock().ok()?;
-            (state.id == id && state.owner == owner).then(|| Arc::clone(worker))
+            (state.id == id && state.owner == owner && Arc::ptr_eq(&state.hub, &hub))
+                .then(|| Arc::clone(worker))
         })
         .ok_or_else(|| {
             Error::tool(
@@ -220,8 +264,9 @@ fn identity(state: &Shared) -> Result<(String, String)> {
 /// Called after native hub admission and before the actor launches its process.
 /// Already-admitted waits observe this binding through their own turn tokens.
 pub(super) fn bind_hub(state: &Shared, id: &str) -> Result<()> {
+    let hub = crate::agent_hub::current_registry();
     let mut state = state.lock().map_err(|_| stopped())?;
-    if state.hub_id.is_some() {
+    if !Arc::ptr_eq(&state.hub, &hub) || state.hub_id.is_some() {
         return Err(stopped());
     }
     for turn in state.turns.values() {
@@ -242,6 +287,15 @@ pub(super) fn bind_workspace(state: &Shared, descriptor: Value) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn bind_workspace_roots(state: &Shared, descriptor: Value) -> Result<()> {
+    let mut state = state.lock().map_err(|_| stopped())?;
+    if state.workspace_roots.is_some() {
+        return Err(stopped());
+    }
+    state.workspace_roots = Some(descriptor);
+    Ok(())
+}
+
 fn hold_results(
     results: Arc<crate::agent_hub::ResultDependencies>,
     acknowledged: Vec<u64>,
@@ -253,10 +307,11 @@ fn hold_results(
         // answering. Do not invent a foreground dependency for that caller.
         return Ok(None);
     }
-    crate::agent_hub::registry()
+    let registry = crate::agent_hub::current_registry();
+    let mut hub = registry
         .lock()
-        .map_err(|_| Error::tool("subagent", "PI_SUBAGENT_HUB: registry is poisoned"))?
-        .hold_turn_results(results, acknowledged, all, remaining)
+        .map_err(|_| Error::tool("subagent", "PI_SUBAGENT_HUB: registry is poisoned"))?;
+    hub.hold_turn_results(results, acknowledged, all, remaining)
         .map(Some)
 }
 
@@ -266,6 +321,14 @@ struct FinishGuard(Shared);
 
 impl Drop for FinishGuard {
     fn drop(&mut self) {
+        let hub = Arc::clone(
+            &self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .hub,
+        );
+        let _hub_scope = crate::agent_hub::enter_registry(hub);
         finish(&self.0, None);
     }
 }
@@ -320,11 +383,14 @@ async fn start(
     if current_subagent_depth() >= MAX_SUBAGENT_DEPTH {
         return Err(invalid("maximum nested subagent depth reached"));
     }
-    let deadline = Deadline::for_request(tool.timeout, timeout)?;
-    let owner_id = background::resolve_session(&tool.job_session_scope, &owner, deadline).await?;
-    let admission = crate::jobs::admit_owned_task(&owner_id)?;
+    let deadline = tool.request_deadline(timeout)?;
+    let job_deadline = Instant::now() + deadline.remaining();
+    let owner_id =
+        background::resolve_invocation_session(&tool.job_session_scope, &owner, deadline).await?;
+    let admission = crate::jobs::admit_owned_task(&owner_id)?.with_deadline(job_deadline);
     let parent_model = tool.capture_parent_model();
     let cost_budget = tool.cost_scope.current();
+    let workspace_roots = workspace::CapturedRoots::capture(&tool.workspace, privacy.clone())?;
     let mut definitions = tool.discover(scope)?;
     let mut agent = definitions
         .remove(&name)
@@ -372,6 +438,7 @@ async fn start(
     let id = format!("worker-{}", uuid::Uuid::new_v4().simple());
     let state = Arc::new(Mutex::new(WorkerState {
         owner: owner_id.clone(),
+        hub: crate::agent_hub::current_registry(),
         id: id.clone(),
         job_id: String::new(),
         hub_id: None,
@@ -384,6 +451,9 @@ async fn start(
         closed: false,
         failed: false,
         latest: 1,
+        max_batch_size: 1,
+        yield_results: false,
+        active_batch: false,
         queue: VecDeque::from([PendingTurn { id: 1, task }]),
         turns: BTreeMap::from([(
             1,
@@ -398,8 +468,9 @@ async fn start(
         context_tokens: None,
         context_window: None,
         workspace: None,
+        workspace_roots: None,
     }));
-    register(Arc::clone(&state))?;
+    let registration = register(Arc::clone(&state))?;
     let runner = ChildRunner::new(
         cwd,
         tool.global_dir.clone(),
@@ -410,13 +481,14 @@ async fn start(
     )
     .with_parent_model(parent_model)
     .with_cost_budget(cost_budget)
+    .with_workspace_roots(workspace_roots)
     .with_worker_model_selection(model_selection)
     .with_worker_fallback_policy(fallback_policy)
     .with_worker_isolation(isolation);
     let cleanup = FinishGuard(Arc::clone(&state));
     let actor_state = Arc::clone(&state);
     let artifacts = tool.global_dir.join("tool-output-artifacts");
-    let job = crate::jobs::spawn_owned_task(
+    let launch = crate::jobs::spawn_owned_task_async(
         admission,
         "reusable subagent worker",
         owner.clone(),
@@ -427,54 +499,34 @@ async fn start(
             let _cleanup = cleanup;
             execution::worker::run(runner, agent, actor_state).await
         },
-    );
-    match job {
-        Ok(job) => {
-            state.lock().map_err(|_| stopped())?.job_id = job.id;
-            // A privacy refusal must not admit an invisible task. The actor
-            // may establish RPC readiness, but cannot dequeue until this
-            // complete acknowledgment has passed projection and identity checks.
-            let acknowledgment = async {
-                let output = snapshot(&state, Some(1), &privacy)?;
-                if background::resolve_session(&tool.job_session_scope, &owner, deadline).await?
-                    != owner_id
-                {
-                    return Err(Error::tool(
-                        "subagent",
-                        "PI_SUBAGENT_SESSION_CHANGED: worker owner changed before acknowledgment",
-                    ));
-                }
-                check_owner(&owner)?;
-                let (_, job_id) = identity(&state)?;
-                crate::jobs::with_owned_task_progress(&owner_id, &job_id, || {
-                    let mut state = state.lock().map_err(|_| stopped())?;
-                    if state.closed || state.closing || state.deadline.check().is_err() {
-                        return Err(stopped());
-                    }
-                    state.acknowledged = true;
-                    drop(state);
-                    Ok(((), None))
-                })?;
-                Ok(output)
-            }
-            .await;
-            match acknowledgment {
-                Ok(output) => Ok(output),
-                Err(error) => {
-                    close(&state).await?;
-                    Err(error)
-                }
-            }
-        }
-        Err(error) => {
-            // The rejected task has already dropped its owned cleanup guard.
-            registry()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .retain(|worker| !Arc::ptr_eq(worker, &state));
-            Err(error)
-        }
+    )
+    .await?;
+    let job = launch.snapshot()?;
+    state.lock().map_err(|_| stopped())?.job_id = job.id;
+    // Native work remains unpolled until the complete acknowledgment passes
+    // projection and identity checks. Dropping this future also drops the
+    // armed launch and registration, without starting an invisible RPC child.
+    let output = snapshot(&state, Some(1), &privacy)?;
+    if background::resolve_session(&tool.job_session_scope, &owner, deadline).await? != owner_id {
+        return Err(Error::tool(
+            "subagent",
+            "PI_SUBAGENT_SESSION_CHANGED: worker owner changed before acknowledgment",
+        ));
     }
+    check_owner(&owner)?;
+    let (_, job_id) = identity(&state)?;
+    crate::jobs::with_owned_task_progress(&owner_id, &job_id, || {
+        let mut state = state.lock().map_err(|_| stopped())?;
+        if state.closed || state.closing || state.deadline.check().is_err() {
+            return Err(stopped());
+        }
+        state.acknowledged = true;
+        drop(state);
+        Ok(((), None))
+    })?;
+    launch.publish()?;
+    registration.commit();
+    Ok(output)
 }
 
 #[allow(clippy::too_many_lines)] // One dispatcher: send admission, close and the wait loop.
@@ -511,8 +563,12 @@ pub(super) async fn execute(
     };
     let owner = AgentCx::for_current_or_request();
     check_owner(&owner)?;
-    let budget = Deadline::for_request(Some(Duration::from_millis(timeout_ms + 30_000)), None)?;
-    let owner_id = background::resolve_session(&tool.job_session_scope, &owner, budget).await?;
+    let budget = tool.cap_deadline(Deadline::for_request(
+        Some(Duration::from_millis(timeout_ms + 30_000)),
+        None,
+    )?);
+    let owner_id =
+        background::resolve_invocation_session(&tool.job_session_scope, &owner, budget).await?;
     let state = lookup(&owner_id, id)?;
     let (_, job_id) = identity(&state)?;
     if let Some(task) = prompt {
@@ -645,6 +701,11 @@ pub(super) async fn execute(
 }
 
 async fn close(state: &Shared) -> Result<()> {
+    let hub = Arc::clone(&state.lock().map_err(|_| stopped())?.hub);
+    crate::agent_hub::with_registry(hub, close_in_registry(state)).await
+}
+
+async fn close_in_registry(state: &Shared) -> Result<()> {
     let (owner_id, job_id) = {
         let mut state = state.lock().map_err(|_| stopped())?;
         state.closing = true;
@@ -684,10 +745,11 @@ fn snapshot(
             if state.failed { "failed" } else { "closed" }
         } else if !state.started {
             "starting"
-        } else if state
-            .turns
-            .values()
-            .any(|turn| matches!(turn.status, "queued" | "running"))
+        } else if state.active_batch
+            || state
+                .turns
+                .values()
+                .any(|turn| matches!(turn.status, "queued" | "running"))
         {
             "running"
         } else {
@@ -698,8 +760,10 @@ fn snapshot(
             "status": status, "turnId": turn_id,
             "turn": {"id": turn_id, "status": turn.status, "result": turn.result},
             "admittedTurns": state.latest, "queuedTurns": state.queue.len(),
+            "yieldResults": state.yield_results,
             "contextTokens": state.context_tokens, "contextWindow": state.context_window,
             "workspace": state.workspace,
+            "workspaceRoots": state.workspace_roots,
             "remainingMs": u64::try_from(state.deadline.remaining().as_millis()).unwrap_or(u64::MAX),
         })
     };
@@ -734,6 +798,7 @@ fn projected_snapshot(value: Value, privacy: &AuxiliaryPrivacySnapshot) -> Resul
         "/turnId",
         "/turn/id",
         "/turn/status",
+        "/yieldResults",
         "/contextTokens",
         "/contextWindow",
         "/workspace",
@@ -779,21 +844,72 @@ fn projected_snapshot(value: Value, privacy: &AuxiliaryPrivacySnapshot) -> Resul
     })
 }
 
-pub(super) fn next_turn(shared: &Shared) -> Option<PendingTurn> {
+/// Select one bounded FIFO group without changing the logical item identities.
+/// A grouped worker retains its keyed contract even for a singleton group.
+pub(super) fn next_batch(shared: &Shared) -> Option<PendingBatch> {
     let mut state = shared.lock().ok()?;
     if state.closed
         || state.closing
+        || state.active_batch
         || !state.acknowledged
         || state.job_id.is_empty()
         || state.deadline.check().is_err()
+        || state.turns.values().any(|turn| turn.status == "running")
     {
         return None;
     }
+    let mut bytes = 0usize;
+    let mut count = 0usize;
+    for turn in state.queue.iter().take(state.max_batch_size) {
+        if bytes.saturating_add(turn.task.len()) > MAX_PROMPT_BYTES {
+            break;
+        }
+        if state.turns.get(&turn.id)?.status != "queued" {
+            return None;
+        }
+        bytes += turn.task.len();
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    let turns: Vec<_> = state.queue.drain(..count).collect();
+    for turn in &turns {
+        // Every record was checked under this same lock before dequeueing.
+        if let Some(record) = state.turns.get_mut(&turn.id) {
+            record.status = "running";
+        }
+    }
     state.started = true;
-    let turn = state.queue.pop_front()?;
-    state.turns.get_mut(&turn.id)?.status = "running";
+    state.active_batch = true;
+    let keyed = state.max_batch_size > 1;
+    let yield_results = state.yield_results;
     drop(state);
-    Some(turn)
+    Some(PendingBatch {
+        turns,
+        keyed,
+        yield_results,
+    })
+}
+
+pub(super) fn yield_results(shared: &Shared) -> bool {
+    shared.lock().is_ok_and(|state| state.yield_results)
+}
+
+/// Release the physical turn only after the actor observes its correlated idle
+/// barrier and checks its owner. Early item publication cannot release it.
+pub(super) fn finish_batch(shared: &Shared) -> Result<()> {
+    let mut state = shared.lock().map_err(|_| stopped())?;
+    if state.closed
+        || state.closing
+        || !state.active_batch
+        || state.deadline.check().is_err()
+        || state.turns.values().any(|turn| turn.status == "running")
+    {
+        return Err(stopped());
+    }
+    state.active_batch = false;
+    Ok(())
 }
 
 pub(super) fn should_close(shared: &Shared) -> bool {
@@ -833,16 +949,27 @@ fn protected_result(result: Result<ToolOutput>, privacy: &AuxiliaryPrivacySnapsh
     projected.unwrap_or_else(|| error_output(WITHHELD))
 }
 
-pub(super) fn complete_turn(shared: &Shared, id: u64, result: Result<ToolOutput>) {
+pub(super) fn complete_turn(
+    shared: &Shared,
+    id: u64,
+    result: Result<ToolOutput>,
+    workspace_roots: Option<&workspace::CapturedRoots>,
+) -> bool {
     let admission = {
         let mut state = shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed || state.closing || !state.active_batch || state.deadline.check().is_err() {
+            return false;
+        }
         let Some(turn) = state.turns.get_mut(&id) else {
-            return;
+            return false;
         };
+        if turn.status != "running" {
+            return false;
+        }
         let Some(privacy) = turn.privacy.take() else {
-            return;
+            return false;
         };
         (state.owner.clone(), state.job_id.clone(), privacy)
     };
@@ -868,6 +995,12 @@ pub(super) fn complete_turn(shared: &Shared, id: u64, result: Result<ToolOutput>
         let mut state = shared.lock().map_err(|_| stopped())?;
         if state.closed || state.closing || state.deadline.check().is_err() {
             return Err(stopped());
+        }
+        // Recheck after schema/privacy work, at the same acceptance boundary
+        // as cancellation. Root mutations hold only their own short lock and
+        // never enter jobs or worker state, so this lock order cannot reverse.
+        if let Some(roots) = workspace_roots {
+            roots.check()?;
         }
         let over_budget =
             state.result_bytes.saturating_add(size) > MAX_WORKER_RESULT_BYTES - ERROR_RESERVE_BYTES;
@@ -908,6 +1041,7 @@ pub(super) fn complete_turn(shared: &Shared, id: u64, result: Result<ToolOutput>
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .closing = true;
     }
+    accepted.is_ok()
 }
 
 /// Called only after the actor's process and pipes have been retired. The
@@ -921,6 +1055,7 @@ pub(super) fn finish(shared: &Shared, error: Option<&str>) {
         return;
     }
     state.closed = true;
+    state.active_batch = false;
     state.failed = error.is_some() && !state.closing;
     let status = if state.failed { "failed" } else { "cancelled" };
     state.queue.clear();
@@ -939,6 +1074,454 @@ mod tests {
     use super::*;
     use crate::text_completion::AuxiliaryPrivacy;
 
+    fn queued_worker(max_batch_size: usize, assignments: &[&str]) -> Shared {
+        let privacy = AuxiliaryPrivacySnapshot::from_privacy(AuxiliaryPrivacy::from_settings(None));
+        let mut queue = VecDeque::new();
+        let mut turns = BTreeMap::new();
+        for (index, task) in assignments.iter().enumerate() {
+            let id = u64::try_from(index + 1).expect("bounded test item id");
+            queue.push_back(PendingTurn {
+                id,
+                task: (*task).to_string(),
+            });
+            turns.insert(
+                id,
+                Turn {
+                    status: "queued",
+                    result: None,
+                    privacy: Some(privacy.clone()),
+                    dependency: crate::agent_hub::ResultDependency::new(None),
+                },
+            );
+        }
+        Arc::new(Mutex::new(WorkerState {
+            owner: "batch-owner".to_string(),
+            hub: crate::agent_hub::current_registry(),
+            id: "batch-worker".to_string(),
+            job_id: "batch-job".to_string(),
+            hub_id: None,
+            agent: "reviewer".to_string(),
+            deadline: Deadline::for_request(Some(Duration::from_secs(60)), None)
+                .expect("bounded test deadline"),
+            emit_notices: false,
+            acknowledged: true,
+            started: false,
+            closing: false,
+            closed: false,
+            failed: false,
+            latest: u64::try_from(assignments.len()).expect("bounded test item count"),
+            max_batch_size,
+            yield_results: false,
+            active_batch: false,
+            queue,
+            turns,
+            result_bytes: 0,
+            context_tokens: Some(321),
+            context_window: Some(4096),
+            workspace: None,
+            workspace_roots: None,
+        }))
+    }
+
+    fn settle_selected(shared: &Shared, batch: &PendingBatch) {
+        {
+            let mut state = shared.lock().expect("worker fixture");
+            for turn in &batch.turns {
+                state.turns.get_mut(&turn.id).expect("selected item").status = "completed";
+            }
+        }
+        finish_batch(shared).expect("simulated post-turn idle barrier");
+    }
+
+    #[test]
+    fn worker_handle_control_requires_the_same_live_hub_even_with_a_matching_session_id() {
+        let own = Arc::new(Mutex::new(crate::agent_hub::AgentHubRegistry::default()));
+        let foreign = Arc::new(Mutex::new(crate::agent_hub::AgentHubRegistry::default()));
+        let owner_id = format!("same-saved-session-{}", uuid::Uuid::new_v4().simple());
+        let worker_id = format!("worker-{}", uuid::Uuid::new_v4().simple());
+        let (state, _registration) = {
+            let _scope = crate::agent_hub::enter_registry(Arc::clone(&own));
+            let state = queued_worker(1, &["owned assignment"]);
+            {
+                let mut worker = state.lock().unwrap();
+                worker.owner.clone_from(&owner_id);
+                worker.id.clone_from(&worker_id);
+            }
+            let registration = register(Arc::clone(&state)).unwrap();
+            assert!(Arc::ptr_eq(&lookup(&owner_id, &worker_id).unwrap(), &state));
+            (state, registration)
+        };
+        {
+            let _scope = crate::agent_hub::enter_registry(Arc::clone(&foreign));
+            let error = lookup(&owner_id, &worker_id)
+                .err()
+                .expect("another live session must not borrow the saved-session identity");
+            assert!(error.to_string().contains("PI_SUBAGENT_WORKER_UNKNOWN"));
+            assert!(bind_hub(&state, "foreign-child-1").is_err());
+            assert!(state.lock().unwrap().hub_id.is_none());
+            assert!(!state.lock().unwrap().closing);
+        }
+        let _scope = crate::agent_hub::enter_registry(own);
+        assert!(Arc::ptr_eq(&lookup(&owner_id, &worker_id).unwrap(), &state));
+    }
+
+    #[test]
+    fn grouped_dispatch_keeps_fifo_identities_privacy_and_dependencies() {
+        let shared = queued_worker(2, &["first", "second", "third"]);
+        let secrets = ["first-private-group-marker", "second-private-group-marker"];
+        {
+            let mut state = shared.lock().expect("worker fixture");
+            for (id, secret) in [1_u64, 2].into_iter().zip(secrets) {
+                state.turns.get_mut(&id).expect("queued item").privacy =
+                    Some(private_projection(secret));
+            }
+        }
+        let dependencies: Vec<_> = shared
+            .lock()
+            .expect("worker fixture")
+            .turns
+            .values()
+            .map(|turn| Arc::clone(&turn.dependency))
+            .collect();
+        let batch = next_batch(&shared).expect("first group");
+        assert!(batch.keyed);
+        assert_eq!(
+            batch.turns.iter().map(|turn| turn.id).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            batch
+                .turns
+                .iter()
+                .map(|turn| turn.task.as_str())
+                .collect::<Vec<_>>(),
+            vec!["first", "second"]
+        );
+        {
+            let state = shared.lock().expect("worker fixture");
+            assert_eq!(state.queue.front().expect("remaining item").id, 3);
+            assert_eq!(state.queue.len(), 1);
+            assert_eq!(state.latest, 3);
+            assert_eq!(state.context_tokens, Some(321));
+            assert_eq!(state.context_window, Some(4096));
+            for (index, turn) in state.turns.values().enumerate() {
+                assert_eq!(turn.status, if index < 2 { "running" } else { "queued" });
+                assert!(turn.privacy.is_some());
+                assert!(Arc::ptr_eq(&turn.dependency, &dependencies[index]));
+                if let Some(secret) = secrets.get(index) {
+                    let projected = turn
+                        .privacy
+                        .as_ref()
+                        .expect("captured item privacy")
+                        .project_json(&json!({"value":secret}))
+                        .expect("privacy projection");
+                    assert_ne!(projected["value"], json!(secret));
+                }
+            }
+        }
+        // A second dispatcher cannot overlap the group's borrowed conversation.
+        assert!(next_batch(&shared).is_none());
+        settle_selected(&shared, &batch);
+        let singleton = next_batch(&shared).expect("remaining singleton");
+        assert!(singleton.keyed);
+        assert_eq!(singleton.turns.len(), 1);
+        assert_eq!(singleton.turns[0].id, 3);
+        assert_eq!(singleton.turns[0].task, "third");
+    }
+
+    #[test]
+    fn default_dispatch_retains_one_plain_assignment_per_turn() {
+        let shared = queued_worker(1, &["first", "second"]);
+        let first = next_batch(&shared).expect("first ordinary turn");
+        assert!(!first.keyed);
+        assert!(!first.yield_results);
+        assert_eq!(first.turns.len(), 1);
+        assert_eq!(first.turns[0].id, 1);
+        settle_selected(&shared, &first);
+        let second = next_batch(&shared).expect("second ordinary turn");
+        assert!(!second.keyed);
+        assert_eq!(second.turns.len(), 1);
+        assert_eq!(second.turns[0].id, 2);
+        settle_selected(&shared, &second);
+        assert!(next_batch(&shared).is_none());
+    }
+
+    #[test]
+    fn early_results_keep_the_physical_batch_running_until_its_idle_barrier() {
+        let shared = queued_worker(2, &["first", "second"]);
+        shared.lock().expect("worker fixture").yield_results = true;
+        assert!(yield_results(&shared));
+        let batch = next_batch(&shared).expect("yield-enabled batch");
+        assert!(batch.yield_results && batch.keyed);
+        assert!(finish_batch(&shared).is_err());
+        {
+            let mut state = shared.lock().expect("worker fixture");
+            for turn in state.turns.values_mut() {
+                turn.status = "completed";
+                turn.privacy = None;
+            }
+        }
+        let privacy = AuxiliaryPrivacySnapshot::from_privacy(AuxiliaryPrivacy::from_settings(None));
+        let observed = snapshot(&shared, Some(1), &privacy)
+            .expect("early result observation")
+            .details
+            .expect("native worker receipt");
+        assert_eq!(observed["status"], "running");
+        assert_eq!(observed["turn"]["status"], "completed");
+        assert_eq!(observed["yieldResults"], true);
+        assert!(shared.lock().expect("worker fixture").active_batch);
+
+        // Newly admitted work cannot reuse the conversation while the child
+        // is still producing its terminal response or compacting history.
+        {
+            let mut state = shared.lock().expect("worker fixture");
+            state.latest = 3;
+            state.queue.push_back(PendingTurn {
+                id: 3,
+                task: "later".to_string(),
+            });
+            state.turns.insert(
+                3,
+                Turn {
+                    status: "queued",
+                    result: None,
+                    privacy: Some(privacy),
+                    dependency: crate::agent_hub::ResultDependency::new(None),
+                },
+            );
+        }
+        assert!(next_batch(&shared).is_none());
+        finish_batch(&shared).expect("correlated idle barrier");
+        assert!(finish_batch(&shared).is_err());
+        let later = next_batch(&shared).expect("dispatch after idle");
+        assert_eq!(later.turns.len(), 1);
+        assert_eq!(later.turns[0].id, 3);
+        assert!(later.yield_results && later.keyed);
+    }
+
+    #[test]
+    fn yielded_result_commits_are_immutable_and_obey_owner_cancellation() {
+        let _guard = crate::jobs::process_test_guard();
+        let artifacts = tempfile::tempdir().expect("owned result fixture artifacts");
+        let owner = format!("yield-result-fixture-{}", uuid::Uuid::new_v4().simple());
+        let privacy = AuxiliaryPrivacySnapshot::from_privacy(AuxiliaryPrivacy::from_settings(None));
+        let job = crate::jobs::spawn_owned_task(
+            crate::jobs::admit_owned_task(&owner).expect("native task admission"),
+            "yield result publication fixture",
+            AgentCx::for_request(),
+            Duration::from_secs(30),
+            Some(artifacts.path()),
+            privacy,
+            futures::future::pending(),
+        )
+        .expect("live publication owner");
+        let shared = queued_worker(4, &["first", "large", "invalid", "cancelled", "queued"]);
+        {
+            let mut state = shared.lock().expect("worker fixture");
+            state.owner.clone_from(&owner);
+            state.job_id.clone_from(&job.id);
+            state.yield_results = true;
+        }
+        next_batch(&shared).expect("active native batch");
+        let accepted = ToolOutput {
+            content: vec![ContentBlock::Text(TextContent::new("accepted answer"))],
+            details: Some(json!({"value":"first"})),
+            is_error: false,
+        };
+        assert!(complete_turn(&shared, 1, Ok(accepted.clone()), None));
+        assert!(!complete_turn(&shared, 1, Err(stopped()), None));
+        assert!(!complete_turn(&shared, 5, Err(stopped()), None));
+        assert!(!complete_turn(&shared, 99, Err(stopped()), None));
+        {
+            let state = shared.lock().expect("worker fixture");
+            assert!(!state.closing);
+            assert!(state.turns[&5].privacy.is_some());
+        }
+        assert!(complete_turn(
+            &shared,
+            2,
+            Ok(ToolOutput {
+                content: vec![ContentBlock::Text(TextContent::new(
+                    "oversized-yield-marker".repeat(MAX_TURN_RESULT_BYTES / 8),
+                ))],
+                details: None,
+                is_error: false,
+            }),
+            None,
+        ));
+        assert!(complete_turn(
+            &shared,
+            3,
+            Err(Error::tool("subagent", "invalid typed answer")),
+            None,
+        ));
+        {
+            let state = shared.lock().expect("worker fixture");
+            assert_eq!(state.turns[&2].status, "failed");
+            assert_eq!(state.turns[&3].status, "failed");
+            let withheld =
+                serde_json::to_string(&state.turns[&2].result).expect("withheld yield result");
+            assert!(withheld.contains(WITHHELD));
+            assert!(!withheld.contains("oversized-yield-marker"));
+        }
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("native cancellation runtime");
+        runtime
+            .block_on(crate::jobs::cancel_async(&owner, &job.id))
+            .expect("cancel publication owner");
+        assert!(!complete_turn(&shared, 4, Ok(accepted.clone()), None));
+        assert!(finish_batch(&shared).is_err());
+        finish(&shared, None);
+        let state = shared.lock().expect("worker fixture");
+        assert!(state.closed && !state.active_batch);
+        assert_eq!(state.turns[&1].status, "completed");
+        assert_eq!(
+            serde_json::to_value(&state.turns[&1].result).expect("retained accepted answer"),
+            serde_json::to_value(Some(accepted)).expect("original accepted answer"),
+        );
+        assert_eq!(state.turns[&4].status, "cancelled");
+        assert_eq!(state.turns[&5].status, "cancelled");
+        assert!(state.turns.values().all(|turn| turn.privacy.is_none()));
+    }
+
+    #[test]
+    fn result_publication_rechecks_root_grants_and_preserves_accepted_prefix() {
+        let _guard = crate::jobs::process_test_guard();
+        let artifacts = tempfile::tempdir().expect("root lease publication artifacts");
+        let delegated = tempfile::tempdir().expect("delegated workspace root");
+        let mut workspace = crate::workspace::WorkspaceHandle::single(artifacts.path());
+        workspace.add_root(delegated.path());
+        let privacy = AuxiliaryPrivacySnapshot::from_privacy(AuxiliaryPrivacy::from_settings(None));
+        let roots = workspace::CapturedRoots::capture(&workspace, privacy.clone())
+            .expect("capture live workspace grants")
+            .expect("one delegated grant");
+        let owner = format!("yield-roots-fixture-{}", uuid::Uuid::new_v4().simple());
+        let job = crate::jobs::spawn_owned_task(
+            crate::jobs::admit_owned_task(&owner).expect("native task admission"),
+            "yield workspace publication fixture",
+            AgentCx::for_request(),
+            Duration::from_secs(30),
+            Some(artifacts.path()),
+            privacy,
+            futures::future::pending(),
+        )
+        .expect("live publication owner");
+        let shared = queued_worker(2, &["accepted", "revoked"]);
+        {
+            let mut state = shared.lock().expect("worker fixture");
+            state.owner.clone_from(&owner);
+            state.job_id.clone_from(&job.id);
+            state.yield_results = true;
+        }
+        next_batch(&shared).expect("active native batch");
+        let output = ToolOutput {
+            content: vec![ContentBlock::Text(TextContent::new(
+                "accepted before revocation",
+            ))],
+            details: Some(json!({"value":"retained"})),
+            is_error: false,
+        };
+        assert!(complete_turn(&shared, 1, Ok(output.clone()), Some(&roots)));
+        assert!(workspace.remove_root(delegated.path()));
+        workspace.add_root(delegated.path());
+        assert_eq!(workspace.additional_roots().len(), 1);
+        assert!(!complete_turn(&shared, 2, Ok(output.clone()), Some(&roots)));
+        // This owner is still live. Refusal comes from the old captured grant,
+        // even though the same path was granted again before publication.
+        crate::jobs::with_owned_task_progress(&owner, &job.id, || Ok(((), None)))
+            .expect("owner remains live after root revocation");
+        {
+            let state = shared.lock().expect("worker fixture");
+            assert!(state.closing);
+            assert_eq!(state.turns[&1].status, "completed");
+            assert_eq!(state.turns[&2].status, "running");
+            assert!(state.turns[&2].result.is_none());
+            assert_eq!(
+                serde_json::to_value(&state.turns[&1].result).expect("accepted prefix"),
+                serde_json::to_value(Some(output)).expect("original accepted result"),
+            );
+        }
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("native cancellation runtime");
+        runtime
+            .block_on(crate::jobs::cancel_async(&owner, &job.id))
+            .expect("retire fixture owner");
+        finish(&shared, None);
+        let state = shared.lock().expect("worker fixture");
+        assert!(state.closed && !state.active_batch);
+        assert_eq!(state.turns[&1].status, "completed");
+        assert_eq!(state.turns[&2].status, "cancelled");
+    }
+
+    #[test]
+    fn grouped_dispatch_bounds_combined_utf8_bytes_without_skipping_fifo_items() {
+        let near_limit = "雪".repeat((MAX_PROMPT_BYTES - 1) / 3);
+        let shared = queued_worker(8, &[&near_limit, "ab", "x"]);
+        let first = next_batch(&shared).expect("bounded first group");
+        assert_eq!(first.turns.len(), 1);
+        assert_eq!(first.turns[0].task.len(), MAX_PROMPT_BYTES - 1);
+        assert_eq!(shared.lock().expect("worker fixture").queue.len(), 2);
+        settle_selected(&shared, &first);
+        let tail = next_batch(&shared).expect("remaining group");
+        assert_eq!(
+            tail.turns.iter().map(|turn| turn.id).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+
+        let full = "x".repeat(MAX_PROMPT_BYTES);
+        let shared = queued_worker(8, &[&full, "tail"]);
+        assert_eq!(next_batch(&shared).expect("full first item").turns.len(), 1);
+        assert_eq!(shared.lock().expect("worker fixture").queue.len(), 1);
+
+        let half = "x".repeat(MAX_PROMPT_BYTES / 2);
+        let shared = queued_worker(8, &[&half, &half, "tail"]);
+        assert_eq!(
+            next_batch(&shared)
+                .expect("exact byte boundary")
+                .turns
+                .len(),
+            2
+        );
+        assert_eq!(shared.lock().expect("worker fixture").queue.len(), 1);
+    }
+
+    #[test]
+    fn grouped_dispatch_obeys_lifecycle_and_validates_the_complete_prefix() {
+        for boundary in [
+            "unacknowledged",
+            "unowned",
+            "closing",
+            "closed",
+            "missing",
+            "settled",
+        ] {
+            let shared = queued_worker(2, &["first", "second"]);
+            {
+                let mut state = shared.lock().expect("worker fixture");
+                match boundary {
+                    "unacknowledged" => state.acknowledged = false,
+                    "unowned" => state.job_id.clear(),
+                    "closing" => state.closing = true,
+                    "closed" => state.closed = true,
+                    "missing" => {
+                        state.turns.remove(&2);
+                    }
+                    "settled" => {
+                        state.turns.get_mut(&2).expect("second item").status = "completed";
+                    }
+                    _ => unreachable!("controlled fixture boundary"),
+                }
+            }
+            assert!(next_batch(&shared).is_none(), "{boundary}");
+            let state = shared.lock().expect("worker fixture");
+            assert_eq!(state.queue.len(), 2, "{boundary}");
+            assert_eq!(state.turns[&1].status, "queued", "{boundary}");
+            assert!(!state.started, "{boundary}");
+        }
+    }
+
     fn private_projection(secret: &str) -> AuxiliaryPrivacySnapshot {
         let mut vault = crate::secrets::SecretVault::default();
         let pattern =
@@ -949,6 +1532,25 @@ mod tests {
 
     #[test]
     fn malformed_controls_never_downgrade_to_ordinary_delegation() {
+        for operation in [
+            None,
+            Some("worker_start"),
+            Some("worker_send"),
+            Some("pool_push"),
+            Some("pool_exchange"),
+            Some("pool_status"),
+        ] {
+            for (field, value) in [("maxBatchSize", json!(2)), ("yieldResults", json!(true))] {
+                let mut input = json!({});
+                input[field] = value;
+                if let Some(operation) = operation {
+                    input["operation"] = json!(operation);
+                }
+                assert!(requested(&input).is_err());
+            }
+        }
+        assert!(requested(&json!({"operation":"pool_start","maxBatchSize":2})).unwrap());
+        assert!(requested(&json!({"operation":"pool_start","yieldResults":true})).unwrap());
         for operation in [Value::Null, json!(true), json!("worker_restart"), json!({})] {
             assert!(requested(&json!({"operation":operation})).is_err()); // ubs:ignore[rust.panic.assert-macros] -- Explicit malformed control must not launch an unrelated one-shot task.
         }

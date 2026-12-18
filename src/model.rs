@@ -86,7 +86,7 @@ pub enum UserContent {
 }
 
 /// An assistant message.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistantMessage {
     pub content: Vec<ContentBlock>,
@@ -106,6 +106,164 @@ pub struct AssistantMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
     pub timestamp: i64,
+}
+
+/// Displayable additions to an authoritative assistant snapshot.
+///
+/// Text borrows only its newly visible suffix. Media is a whole block emitted
+/// once; surfaces apply their existing media rendering and disclosure policy.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AssistantContentDelta<'a> {
+    Text(&'a str),
+    Thinking(&'a str),
+    Media(&'a ContentBlock),
+}
+
+#[derive(Debug)]
+enum DisplayedAssistantBlock {
+    Text(String),
+    Thinking(String),
+    Image(ImageContent),
+    Media(MediaContent),
+    RedactedThinking,
+    ToolCall,
+}
+
+const ASSISTANT_CONTENT_REVISED: &str =
+    "Assistant response changed content that was already streamed; content delivery stopped";
+
+/// Incremental display state for one assistant message.
+///
+/// Own only the content already shown, growing strings by their actual suffix.
+/// Retaining the incoming message's `Arc` would force the agent's next mutable
+/// update to copy the entire partial. Signatures, tool arguments and redacted
+/// reasoning are never display content and are not retained here.
+#[derive(Debug, Default)]
+pub(crate) struct AssistantContentCursor {
+    blocks: Vec<DisplayedAssistantBlock>,
+    failed: bool,
+}
+
+impl AssistantContentCursor {
+    pub(crate) fn reset(&mut self) {
+        self.blocks.clear();
+        self.failed = false;
+    }
+
+    /// Project a cumulative snapshot into append-only display updates.
+    ///
+    /// Repeated snapshots produce no updates. A rewrite cannot be represented
+    /// as an append: reject the entire batch and fence later snapshots until
+    /// the caller resets at the next message boundary.
+    pub(crate) fn project<'a>(
+        &mut self,
+        message: &'a AssistantMessage,
+    ) -> Result<Vec<AssistantContentDelta<'a>>, &'static str> {
+        if self.failed {
+            return Err(ASSISTANT_CONTENT_REVISED);
+        }
+        let result = self.project_inner(message);
+        if result.is_err() {
+            self.blocks.clear();
+            self.failed = true;
+        }
+        result
+    }
+
+    /// Flush a finished response without treating native dialect repair as a
+    /// broken provider stream. Finalization can strip XML-like tool syntax out
+    /// of already displayed text and splice in structured tool calls, retaining
+    /// Stop or ToolUse. Append-only surfaces cannot retract that preview.
+    ///
+    /// This exception only reconciles presentation; it grants no permission to
+    /// execute tools. A non-monotonic tool terminal contributes no further
+    /// chunks, including any unstreamed prose in that rewritten snapshot.
+    pub(crate) fn project_terminal<'a>(
+        &mut self,
+        message: &'a AssistantMessage,
+    ) -> Result<Vec<AssistantContentDelta<'a>>, &'static str> {
+        let result = self.project(message);
+        if result.is_err()
+            && matches!(message.stop_reason, StopReason::Stop | StopReason::ToolUse)
+            && message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolCall(_)))
+        {
+            return Ok(Vec::new());
+        }
+        result
+    }
+
+    fn project_inner<'a>(
+        &mut self,
+        message: &'a AssistantMessage,
+    ) -> Result<Vec<AssistantContentDelta<'a>>, &'static str> {
+        if message.content.len() < self.blocks.len() {
+            return Err(ASSISTANT_CONTENT_REVISED);
+        }
+        let mut updates = Vec::new();
+        for (index, block) in message.content.iter().enumerate() {
+            if index == self.blocks.len() {
+                let displayed = match block {
+                    ContentBlock::Text(text) => {
+                        if !text.text.is_empty() {
+                            updates.push(AssistantContentDelta::Text(&text.text));
+                        }
+                        DisplayedAssistantBlock::Text(text.text.clone())
+                    }
+                    ContentBlock::Thinking(thinking) => {
+                        if !thinking.thinking.is_empty() {
+                            updates.push(AssistantContentDelta::Thinking(&thinking.thinking));
+                        }
+                        DisplayedAssistantBlock::Thinking(thinking.thinking.clone())
+                    }
+                    ContentBlock::Image(image) => {
+                        updates.push(AssistantContentDelta::Media(block));
+                        DisplayedAssistantBlock::Image(image.clone())
+                    }
+                    ContentBlock::Media(media) => {
+                        updates.push(AssistantContentDelta::Media(block));
+                        DisplayedAssistantBlock::Media(media.clone())
+                    }
+                    ContentBlock::RedactedThinking(_) => DisplayedAssistantBlock::RedactedThinking,
+                    ContentBlock::ToolCall(_) => DisplayedAssistantBlock::ToolCall,
+                };
+                self.blocks.push(displayed);
+                continue;
+            }
+            match (&mut self.blocks[index], block) {
+                (DisplayedAssistantBlock::Text(seen), ContentBlock::Text(text)) => {
+                    let suffix = text
+                        .text
+                        .strip_prefix(seen.as_str())
+                        .ok_or(ASSISTANT_CONTENT_REVISED)?;
+                    if !suffix.is_empty() {
+                        seen.push_str(suffix);
+                        updates.push(AssistantContentDelta::Text(suffix));
+                    }
+                }
+                (DisplayedAssistantBlock::Thinking(seen), ContentBlock::Thinking(thinking)) => {
+                    let suffix = thinking
+                        .thinking
+                        .strip_prefix(seen.as_str())
+                        .ok_or(ASSISTANT_CONTENT_REVISED)?;
+                    if !suffix.is_empty() {
+                        seen.push_str(suffix);
+                        updates.push(AssistantContentDelta::Thinking(suffix));
+                    }
+                }
+                (DisplayedAssistantBlock::Image(seen), ContentBlock::Image(image))
+                    if *seen == *image => {}
+                (DisplayedAssistantBlock::Media(seen), ContentBlock::Media(media))
+                    if *seen == *media => {}
+                (DisplayedAssistantBlock::RedactedThinking, ContentBlock::RedactedThinking(_))
+                | (DisplayedAssistantBlock::ToolCall, ContentBlock::ToolCall(_)) => {}
+                _ => return Err(ASSISTANT_CONTENT_REVISED),
+            }
+        }
+        Ok(updates)
+    }
 }
 
 /// A tool result message.
@@ -194,7 +352,7 @@ pub struct StopDetails {
 // ============================================================================
 
 /// A content block in a message.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ContentBlock {
     /// Plain text content.
@@ -220,7 +378,7 @@ pub enum ContentBlock {
 }
 
 /// Text content block.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TextContent {
     pub text: String,
@@ -238,7 +396,7 @@ impl TextContent {
 }
 
 /// Thinking/reasoning content block.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThinkingContent {
     pub thinking: String,
@@ -247,7 +405,7 @@ pub struct ThinkingContent {
 }
 
 /// Image content block.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageContent {
     pub data: String, // Base64 encoded
@@ -262,7 +420,7 @@ pub struct ImageContent {
 /// (usually the file name) that survives into the text placeholder providers
 /// without a media path receive. Providers serialize supported media natively;
 /// see [`MediaContent::placeholder`] for the unsupported-media representation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaContent {
     pub data: String, // Base64 encoded
@@ -373,14 +531,14 @@ pub fn format_media_size(bytes: u64) -> String {
 ///
 /// The `data` field is provider-controlled and not intended for user display;
 /// it is preserved on round-trip so cross-provider replays stay faithful.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RedactedThinkingContent {
     pub data: String,
 }
 
 /// Tool call content block.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCall {
     pub id: String,
@@ -395,7 +553,7 @@ pub struct ToolCall {
 // ============================================================================
 
 /// Token usage and cost tracking.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Usage {
     pub input: u64,
@@ -459,7 +617,7 @@ pub enum BillingUsage {
 }
 
 /// Cost breakdown in dollars.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Cost {
     pub input: f64,
@@ -480,6 +638,19 @@ pub struct Cost {
 pub enum StreamEvent {
     Start {
         partial: AssistantMessage,
+    },
+
+    /// An indexed update with the provider's authoritative cumulative preview.
+    ///
+    /// Sparse extension streams can omit intervening deltas and block starts.
+    /// Keep that complete snapshot instead of fabricating missing events or
+    /// rebuilding it from the latest delta. Replace the previous preview and
+    /// discard any raw tool-argument fragments accumulated before the snapshot.
+    /// Only Done/Error end a response; even a complete tool call in this
+    /// preview is not executable yet.
+    Snapshot {
+        partial: Arc<AssistantMessage>,
+        update: StreamUpdate,
     },
 
     TextStart {
@@ -534,6 +705,184 @@ pub enum StreamEvent {
         reason: StopReason,
         error: AssistantMessage,
     },
+}
+
+/// The indexed, nonterminal part of a cumulative provider preview.
+///
+/// Start, Done and Error are deliberately absent: wrapping an update cannot
+/// finish a response, restart its lifecycle, or authorize a tool batch.
+#[derive(Debug, Clone)]
+pub enum StreamUpdate {
+    TextStart {
+        content_index: usize,
+    },
+    TextDelta {
+        content_index: usize,
+        delta: String,
+    },
+    TextEnd {
+        content_index: usize,
+        content: String,
+    },
+    ThinkingStart {
+        content_index: usize,
+    },
+    ThinkingDelta {
+        content_index: usize,
+        delta: String,
+    },
+    ThinkingEnd {
+        content_index: usize,
+        content: String,
+    },
+    ToolCallStart {
+        content_index: usize,
+    },
+    ToolCallDelta {
+        content_index: usize,
+        delta: String,
+    },
+    ToolCallEnd {
+        content_index: usize,
+        tool_call: ToolCall,
+    },
+}
+
+impl StreamUpdate {
+    /// Project an indexed assistant event without permitting lifecycle or
+    /// terminal events inside a snapshot.
+    #[must_use]
+    pub fn from_assistant_event(event: &AssistantMessageEvent) -> Option<Self> {
+        use AssistantMessageEvent as E;
+        Some(match event {
+            E::TextStart { content_index, .. } => Self::TextStart {
+                content_index: *content_index,
+            },
+            E::TextDelta {
+                content_index,
+                delta,
+                ..
+            } => Self::TextDelta {
+                content_index: *content_index,
+                delta: delta.clone(),
+            },
+            E::TextEnd {
+                content_index,
+                content,
+                ..
+            } => Self::TextEnd {
+                content_index: *content_index,
+                content: content.clone(),
+            },
+            E::ThinkingStart { content_index, .. } => Self::ThinkingStart {
+                content_index: *content_index,
+            },
+            E::ThinkingDelta {
+                content_index,
+                delta,
+                ..
+            } => Self::ThinkingDelta {
+                content_index: *content_index,
+                delta: delta.clone(),
+            },
+            E::ThinkingEnd {
+                content_index,
+                content,
+                ..
+            } => Self::ThinkingEnd {
+                content_index: *content_index,
+                content: content.clone(),
+            },
+            E::ToolCallStart { content_index, .. } => Self::ToolCallStart {
+                content_index: *content_index,
+            },
+            E::ToolCallDelta {
+                content_index,
+                delta,
+                ..
+            } => Self::ToolCallDelta {
+                content_index: *content_index,
+                delta: delta.clone(),
+            },
+            E::ToolCallEnd {
+                content_index,
+                tool_call,
+                ..
+            } => Self::ToolCallEnd {
+                content_index: *content_index,
+                tool_call: tool_call.clone(),
+            },
+            E::Start { .. } | E::Done { .. } | E::Error { .. } => return None,
+        })
+    }
+
+    /// Restore the original typed update with its complete cumulative preview.
+    #[must_use]
+    pub fn into_assistant_event(self, partial: Arc<AssistantMessage>) -> AssistantMessageEvent {
+        use AssistantMessageEvent as E;
+        match self {
+            Self::TextStart { content_index } => E::TextStart {
+                content_index,
+                partial,
+            },
+            Self::TextDelta {
+                content_index,
+                delta,
+            } => E::TextDelta {
+                content_index,
+                delta,
+                partial,
+            },
+            Self::TextEnd {
+                content_index,
+                content,
+            } => E::TextEnd {
+                content_index,
+                content,
+                partial,
+            },
+            Self::ThinkingStart { content_index } => E::ThinkingStart {
+                content_index,
+                partial,
+            },
+            Self::ThinkingDelta {
+                content_index,
+                delta,
+            } => E::ThinkingDelta {
+                content_index,
+                delta,
+                partial,
+            },
+            Self::ThinkingEnd {
+                content_index,
+                content,
+            } => E::ThinkingEnd {
+                content_index,
+                content,
+                partial,
+            },
+            Self::ToolCallStart { content_index } => E::ToolCallStart {
+                content_index,
+                partial,
+            },
+            Self::ToolCallDelta {
+                content_index,
+                delta,
+            } => E::ToolCallDelta {
+                content_index,
+                delta,
+                partial,
+            },
+            Self::ToolCallEnd {
+                content_index,
+                tool_call,
+            } => E::ToolCallEnd {
+                content_index,
+                tool_call,
+                partial,
+            },
+        }
+    }
 }
 
 // ============================================================================
@@ -620,6 +969,25 @@ pub enum AssistantMessageEvent {
 }
 
 impl AssistantMessageEvent {
+    /// Authoritative assistant state carried by this event.
+    #[must_use]
+    pub(crate) fn message(&self) -> &AssistantMessage {
+        match self {
+            Self::Start { partial }
+            | Self::TextStart { partial, .. }
+            | Self::TextDelta { partial, .. }
+            | Self::TextEnd { partial, .. }
+            | Self::ThinkingStart { partial, .. }
+            | Self::ThinkingDelta { partial, .. }
+            | Self::ThinkingEnd { partial, .. }
+            | Self::ToolCallStart { partial, .. }
+            | Self::ToolCallDelta { partial, .. }
+            | Self::ToolCallEnd { partial, .. } => partial,
+            Self::Done { message, .. } => message,
+            Self::Error { error, .. } => error,
+        }
+    }
+
     /// Delta-only projection for line-delimited JSON streams (gh #222).
     ///
     /// Every streaming variant carries `partial`, the whole accumulated
@@ -868,6 +1236,182 @@ mod tests {
                 total: 0.0033,
             },
         }
+    }
+
+    #[test]
+    fn assistant_content_cursor_projects_sparse_additions_without_retaining_message_arcs() {
+        let initial = Arc::new(AssistantMessage {
+            content: vec![
+                ContentBlock::Text(TextContent {
+                    text: "prefix α".into(),
+                    text_signature: Some("private-text-signature".into()),
+                }),
+                ContentBlock::Thinking(ThinkingContent {
+                    thinking: "reason β".into(),
+                    thinking_signature: Some("private-thinking-signature".into()),
+                }),
+                ContentBlock::Image(ImageContent {
+                    data: "cGljdHVyZQ==".into(),
+                    mime_type: "image/png".into(),
+                }),
+                ContentBlock::RedactedThinking(RedactedThinkingContent {
+                    data: "private-redaction".into(),
+                }),
+                ContentBlock::ToolCall(ToolCall {
+                    id: "call".into(),
+                    name: "read".into(),
+                    arguments: serde_json::Value::Null,
+                    thought_signature: None,
+                }),
+            ],
+            ..AssistantMessage::default()
+        });
+        let mut cursor = AssistantContentCursor::default();
+        assert_eq!(
+            cursor.project(&initial).unwrap(),
+            vec![
+                AssistantContentDelta::Text("prefix α"),
+                AssistantContentDelta::Thinking("reason β"),
+                AssistantContentDelta::Media(&initial.content[2]),
+            ]
+        );
+        assert_eq!(Arc::strong_count(&initial), 1);
+        assert!(cursor.project(&initial).unwrap().is_empty());
+
+        let mut next = (*initial).clone();
+        next.content[0] = ContentBlock::Text(TextContent::new("prefix α tail🦀"));
+        next.content[1] = ContentBlock::Thinking(ThinkingContent {
+            thinking: "reason β more".into(),
+            thinking_signature: Some("rotated-private-signature".into()),
+        });
+        next.content[3] = ContentBlock::RedactedThinking(RedactedThinkingContent {
+            data: "new-private-redaction".into(),
+        });
+        next.content[4] = ContentBlock::ToolCall(ToolCall {
+            id: "call".into(),
+            name: "read".into(),
+            arguments: json!({"path": "private-path"}),
+            thought_signature: Some("private-tool-signature".into()),
+        });
+        assert_eq!(
+            cursor.project(&next).unwrap(),
+            vec![
+                AssistantContentDelta::Text(" tail🦀"),
+                AssistantContentDelta::Thinking(" more"),
+            ]
+        );
+        assert!(cursor.project_terminal(&next).unwrap().is_empty());
+        cursor.reset();
+        assert_eq!(cursor.project(&next).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn assistant_content_cursor_rejects_a_whole_revised_batch_and_fences_later_updates() {
+        let initial = AssistantMessage {
+            content: vec![
+                ContentBlock::Text(TextContent::new("first")),
+                ContentBlock::Thinking(ThinkingContent {
+                    thinking: "reason".into(),
+                    thinking_signature: None,
+                }),
+                ContentBlock::Image(ImageContent {
+                    data: "cGljdHVyZQ==".into(),
+                    mime_type: "image/png".into(),
+                }),
+            ],
+            ..AssistantMessage::default()
+        };
+        for changed in ["text", "kind", "media", "removed"] {
+            let mut cursor = AssistantContentCursor::default();
+            assert_eq!(cursor.project(&initial).unwrap().len(), 3);
+            let mut revised = initial.clone();
+            // A valid earlier suffix must not escape a rejected later block.
+            revised.content[0] = ContentBlock::Text(TextContent::new("first-safe-suffix"));
+            match changed {
+                "text" => {
+                    revised.content[1] = ContentBlock::Thinking(ThinkingContent {
+                        thinking: "replacement".into(),
+                        thinking_signature: None,
+                    });
+                }
+                "kind" => {
+                    revised.content[1] = ContentBlock::Text(TextContent::new("reason"));
+                }
+                "media" => {
+                    revised.content[2] = ContentBlock::Image(ImageContent {
+                        data: "Y2hhbmdlZA==".into(),
+                        mime_type: "image/png".into(),
+                    });
+                }
+                "removed" => {
+                    revised.content.pop();
+                }
+                _ => unreachable!(),
+            }
+            assert!(cursor.project(&revised).is_err(), "{changed}");
+            assert!(
+                cursor.project(&initial).is_err(),
+                "a rejected batch must remain fenced: {changed}"
+            );
+            cursor.reset();
+            assert_eq!(cursor.project(&initial).unwrap().len(), 3, "{changed}");
+        }
+    }
+
+    #[test]
+    fn assistant_content_cursor_keeps_native_dialect_repair_presentation_only() {
+        let preview = AssistantMessage {
+            content: vec![
+                ContentBlock::Text(TextContent::new(
+                    r#"Before <tool_call name="read">{"path":"a.rs"}</tool_call> after"#,
+                )),
+                ContentBlock::Thinking(ThinkingContent {
+                    thinking: "retained reasoning".into(),
+                    thinking_signature: None,
+                }),
+            ],
+            ..AssistantMessage::default()
+        };
+        let mut repaired = AssistantMessage {
+            content: vec![
+                ContentBlock::Text(TextContent::new("Before  after")),
+                ContentBlock::ToolCall(ToolCall {
+                    id: "ordinary-id-with-no-magic-prefix".into(),
+                    name: "read".into(),
+                    arguments: json!({"path": "a.rs"}),
+                    thought_signature: None,
+                }),
+                preview.content[1].clone(),
+            ],
+            ..AssistantMessage::default()
+        };
+        for reason in [StopReason::Stop, StopReason::ToolUse] {
+            repaired.stop_reason = reason;
+            let mut cursor = AssistantContentCursor::default();
+            assert_eq!(cursor.project(&preview).unwrap().len(), 2);
+            assert!(cursor.project_terminal(&repaired).unwrap().is_empty());
+            assert!(cursor.project_terminal(&repaired).unwrap().is_empty());
+            cursor.reset();
+            assert_eq!(
+                cursor
+                    .project_terminal(&AssistantMessage {
+                        content: vec![ContentBlock::Text(TextContent::new("next reply"))],
+                        ..AssistantMessage::default()
+                    })
+                    .unwrap(),
+                vec![AssistantContentDelta::Text("next reply")]
+            );
+        }
+        // A failure envelope cannot use the successful tool-finalization exception.
+        repaired.stop_reason = StopReason::Error;
+        let mut cursor = AssistantContentCursor::default();
+        assert_eq!(cursor.project(&preview).unwrap().len(), 2);
+        assert!(cursor.project_terminal(&repaired).is_err());
+        // The same mutation during streaming is a real revision, not finalization.
+        repaired.stop_reason = StopReason::Stop;
+        cursor.reset();
+        assert_eq!(cursor.project(&preview).unwrap().len(), 2);
+        assert!(cursor.project(&repaired).is_err());
     }
 
     #[test]

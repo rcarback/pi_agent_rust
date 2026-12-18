@@ -23,6 +23,7 @@ mod exchange;
 const SCHEMA: &str = "pi.subagent.pool.v1";
 const MAX_POOLS: usize = 16;
 const MAX_CHILDREN: u64 = 8;
+const MAX_BATCH_SIZE: u64 = 8;
 const MAX_ITEMS: usize = 32;
 const SUMMARY_BYTES: usize = 2048;
 const MAX_SNAPSHOT_BYTES: usize = 768 * 1024;
@@ -41,10 +42,13 @@ struct Item {
 #[allow(clippy::struct_excessive_bools)] // Independent lifecycle flags read under one lock.
 struct PoolState {
     owner: String,
+    hub: crate::agent_hub::SharedHub,
     id: String,
     job_id: String,
     agent: String,
     deadline: Deadline,
+    max_batch_size: usize,
+    yield_results: bool,
     acknowledged: bool,
     sealed: bool,
     closing: bool,
@@ -74,7 +78,28 @@ fn registry() -> &'static Mutex<VecDeque<Pool>> {
     POOLS.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
-fn register(pool: Pool) -> Result<()> {
+/// A pool becomes retained history only after its complete initial admission.
+/// Cancellation before that boundary must not consume a retained pool slot.
+struct Registration(Option<Pool>);
+
+impl Registration {
+    fn commit(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Some(pool) = self.0.take() {
+            registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|candidate| !Arc::ptr_eq(candidate, &pool));
+        }
+    }
+}
+
+fn register(pool: Pool) -> Result<Registration> {
     let mut pools = registry().lock().map_err(|_| stopped())?;
     if pools.len() == MAX_POOLS {
         let retired = pools
@@ -90,19 +115,21 @@ fn register(pool: Pool) -> Result<()> {
         // may be evicted; 16 retained pools therefore bound result storage.
         pools.remove(retired);
     }
-    pools.push_back(pool);
+    pools.push_back(Arc::clone(&pool));
     drop(pools);
-    Ok(())
+    Ok(Registration(Some(pool)))
 }
 
 fn lookup(owner: &str, id: &str) -> Result<Pool> {
+    let hub = crate::agent_hub::current_registry();
     registry()
         .lock()
         .map_err(|_| stopped())?
         .iter()
         .find_map(|pool| {
             let state = pool.lock().ok()?;
-            (state.owner == owner && state.id == id).then(|| Arc::clone(pool))
+            (state.owner == owner && state.id == id && Arc::ptr_eq(&state.hub, &hub))
+                .then(|| Arc::clone(pool))
         })
         .ok_or_else(|| {
             Error::tool(
@@ -141,9 +168,16 @@ fn tasks(input: &Value, allow_empty: bool) -> Result<Vec<String>> {
         .collect()
 }
 
-fn worker(owner: &str, agent: &str, deadline: Deadline) -> Shared {
+fn worker(
+    owner: &str,
+    agent: &str,
+    deadline: Deadline,
+    max_batch_size: usize,
+    yield_results: bool,
+) -> Shared {
     Arc::new(Mutex::new(WorkerState {
         owner: owner.to_string(),
+        hub: crate::agent_hub::current_registry(),
         id: format!("pool-member-{}", uuid::Uuid::new_v4().simple()),
         job_id: String::new(),
         hub_id: None,
@@ -156,12 +190,16 @@ fn worker(owner: &str, agent: &str, deadline: Deadline) -> Shared {
         closed: false,
         failed: false,
         latest: 0,
+        max_batch_size,
+        yield_results,
+        active_batch: false,
         queue: VecDeque::new(),
         turns: BTreeMap::new(),
         result_bytes: 0,
         context_tokens: None,
         context_window: None,
         workspace: None,
+        workspace_roots: None,
     }))
 }
 
@@ -179,6 +217,8 @@ async fn start(
             "tasks",
             "model",
             "concurrency",
+            "maxBatchSize",
+            "yieldResults",
             "cwd",
             "scope",
             "timeoutSeconds",
@@ -213,6 +253,22 @@ async fn start(
     let concurrency =
         usize::try_from(optional_integer(&input, "concurrency", 1, MAX_CHILDREN)?.unwrap_or(4))
             .map_err(|_| invalid("concurrency must be from 1 to 8"))?;
+    let max_batch_size =
+        usize::try_from(optional_integer(&input, "maxBatchSize", 1, MAX_BATCH_SIZE)?.unwrap_or(1))
+            .map_err(|_| invalid("maxBatchSize must be from 1 to 8"))?;
+    let yield_results = match input.get("yieldResults") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(invalid("yieldResults must be a boolean")),
+    };
+    if yield_results
+        && (max_batch_size == 1
+            || input.get("isolation").and_then(Value::as_str) == Some("worktree"))
+    {
+        return Err(invalid(
+            "yieldResults requires maxBatchSize greater than 1 and no worktree isolation",
+        ));
+    }
     let timeout = optional_integer(&input, "timeoutSeconds", 1, 86_400)?;
     let scope: AgentScope = input.get("scope").map_or_else(
         || Ok(AgentScope::default()),
@@ -226,11 +282,14 @@ async fn start(
     if current_subagent_depth() >= MAX_SUBAGENT_DEPTH {
         return Err(invalid("maximum nested subagent depth reached"));
     }
-    let deadline = Deadline::for_request(tool.timeout, timeout)?;
-    let owner_id = background::resolve_session(&tool.job_session_scope, &owner, deadline).await?;
-    let admission = crate::jobs::admit_owned_task(&owner_id)?;
+    let deadline = tool.request_deadline(timeout)?;
+    let job_deadline = Instant::now() + deadline.remaining();
+    let owner_id =
+        background::resolve_invocation_session(&tool.job_session_scope, &owner, deadline).await?;
+    let admission = crate::jobs::admit_owned_task(&owner_id)?.with_deadline(job_deadline);
     let parent_model = tool.capture_parent_model();
     let cost_budget = tool.cost_scope.current();
+    let workspace_roots = workspace::CapturedRoots::capture(&tool.workspace, privacy.clone())?;
     let mut agent = tool
         .discover(scope)?
         .remove(&name)
@@ -270,15 +329,18 @@ async fn start(
     let isolation = super::isolation::Capture::prepare(&input, &cwd, &privacy)?;
     recheck_owner(tool, &owner, &owner_id, deadline).await?;
     let workers: Vec<_> = (0..concurrency)
-        .map(|_| worker(&owner_id, &name, deadline))
+        .map(|_| worker(&owner_id, &name, deadline, max_batch_size, yield_results))
         .collect();
     let id = format!("pool-{}", uuid::Uuid::new_v4().simple());
     let pool = Arc::new(Mutex::new(PoolState {
         owner: owner_id.clone(),
+        hub: crate::agent_hub::current_registry(),
         id: id.clone(),
         job_id: String::new(),
         agent: name,
         deadline,
+        max_batch_size,
+        yield_results,
         acknowledged: false,
         sealed: false,
         closing: false,
@@ -289,7 +351,7 @@ async fn start(
         dependencies: crate::agent_hub::ResultDependencies::new(Vec::new()),
         privacy: Vec::new(),
     }));
-    register(Arc::clone(&pool))?;
+    let registration = register(Arc::clone(&pool))?;
     let children = (0..concurrency)
         .map(|_| {
             (
@@ -303,6 +365,7 @@ async fn start(
                 )
                 .with_parent_model(parent_model.clone())
                 .with_cost_budget(cost_budget.clone())
+                .with_workspace_roots(workspace_roots.clone())
                 .with_worker_model_selection(model_selection.clone())
                 .with_worker_fallback_policy(fallback_policy.clone())
                 .with_worker_isolation(isolation.clone()),
@@ -314,7 +377,7 @@ async fn start(
     // jobs list remains available after a guest reset or lost initial ACK.
     // Its owner-scoped label carries the recoverable native pool identity.
     let label = format!("reusable subagent pool {id}");
-    let job = crate::jobs::spawn_owned_task(
+    let launch = crate::jobs::spawn_owned_task_async(
         admission,
         &label,
         owner.clone(),
@@ -322,17 +385,9 @@ async fn start(
         Some(&artifacts),
         privacy.clone(),
         run(Arc::clone(&pool), children, privacy.clone()),
-    );
-    let job = match job {
-        Ok(job) => job,
-        Err(error) => {
-            registry()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .retain(|candidate| !Arc::ptr_eq(candidate, &pool));
-            return Err(error);
-        }
-    };
+    )
+    .await?;
+    let job = launch.snapshot()?;
     {
         let mut state = pool.lock().map_err(|_| stopped())?;
         state.job_id.clone_from(&job.id);
@@ -346,7 +401,7 @@ async fn start(
     }
     // The controller cannot even start its RPC children until this complete
     // identity acknowledgment is screened and initial admission is committed.
-    match admit(
+    let output = admit(
         tool,
         &pool,
         &assignments,
@@ -356,14 +411,10 @@ async fn start(
         deadline,
         true,
     )
-    .await
-    {
-        Ok(output) => Ok(output),
-        Err(error) => {
-            close(&pool).await?;
-            Err(error)
-        }
-    }
+    .await?;
+    launch.publish()?;
+    registration.commit();
+    Ok(output)
 }
 
 async fn recheck_owner(
@@ -435,7 +486,8 @@ fn prepare_batch(
                     .turns
                     .values()
                     .filter(|turn| pending(turn.status))
-                    .count();
+                    .count()
+                    .max(usize::from(worker.active_batch));
                 Ok(WorkerLoad {
                     index,
                     active,
@@ -659,8 +711,12 @@ pub(super) async fn execute(
         .unwrap_or_else(|| if drain.is_some() { 0 } else { 30_000 });
     let owner = AgentCx::for_current_or_request();
     check_owner(&owner)?;
-    let budget = Deadline::for_request(Some(Duration::from_millis(timeout_ms + 30_000)), None)?;
-    let owner_id = background::resolve_session(&tool.job_session_scope, &owner, budget).await?;
+    let budget = tool.cap_deadline(Deadline::for_request(
+        Some(Duration::from_millis(timeout_ms + 30_000)),
+        None,
+    )?);
+    let owner_id =
+        background::resolve_invocation_session(&tool.job_session_scope, &owner, budget).await?;
     let pool = lookup(&owner_id, id)?;
     if let Some(assignments) = assignments {
         return admit(
@@ -904,6 +960,8 @@ fn drain_snapshot(
         let value = json!({
             "schema":DRAIN_SCHEMA,"poolId":state.id,"jobId":state.job_id,"agent":state.agent,
             "status":status(&state,false),"sealed":state.sealed,
+            "maxBatchSize":state.max_batch_size,
+            "yieldResults":state.yield_results,
             "admittedItems":state.items.len(),"settledItems":settled,
             "pendingItems":state.items.len() - settled,
             "cursor":drain_cursor(&state.id,&request.acknowledged),
@@ -912,6 +970,8 @@ fn drain_snapshot(
             "timedOut":expired && items.is_empty() && !done,"items":items,
             "workerWorkspaces":workers.iter().enumerate().map(|(index, worker)| json!({
                 "workerIndex":index + 1, "workspace":worker.workspace, "closed":worker.closed,
+                "yieldResults":worker.yield_results,
+                "workspaceRoots":worker.workspace_roots,
             })).collect::<Vec<_>>(),
         });
         (value, state.privacy.clone())
@@ -935,6 +995,8 @@ fn project_drain_snapshot(
         "agent",
         "status",
         "sealed",
+        "maxBatchSize",
+        "yieldResults",
         "admittedItems",
         "settledItems",
         "pendingItems",
@@ -1064,6 +1126,11 @@ async fn seal(
 }
 
 async fn close(pool: &Pool) -> Result<()> {
+    let hub = Arc::clone(&pool.lock().map_err(|_| stopped())?.hub);
+    crate::agent_hub::with_registry(hub, close_in_registry(pool)).await
+}
+
+async fn close_in_registry(pool: &Pool) -> Result<()> {
     let (owner, job_id) = {
         let mut state = pool.lock().map_err(|_| stopped())?;
         if state.closed {
@@ -1162,6 +1229,8 @@ fn manifest(state: &PoolState, selected: Option<u64>, terminal: bool) -> Result<
     let mut value = json!({
         "schema":SCHEMA, "poolId":state.id, "jobId":state.job_id, "agent":state.agent,
         "status":status(state, terminal), "sealed":state.sealed, "concurrency":state.workers.len(),
+        "maxBatchSize":state.max_batch_size,
+        "yieldResults":state.yield_results,
         "admittedItems":state.items.len(), "queuedItems":queued, "runningItems":running,
         "completedItems":completed, "failedItems":failed, "items":items,
         "remainingMs":u64::try_from(state.deadline.remaining().as_millis()).unwrap_or(u64::MAX),
@@ -1170,6 +1239,8 @@ fn manifest(state: &PoolState, selected: Option<u64>, terminal: bool) -> Result<
         })).collect::<Vec<_>>(),
         "workerWorkspaces":workers.iter().enumerate().map(|(index, worker)| json!({
             "workerIndex":index + 1, "workspace":worker.workspace, "closed":worker.closed,
+            "yieldResults":worker.yield_results,
+            "workspaceRoots":worker.workspace_roots,
         })).collect::<Vec<_>>(),
     });
     if let Some(id) = selected {
@@ -1210,6 +1281,8 @@ fn projected_snapshot_with(
         "status",
         "sealed",
         "concurrency",
+        "maxBatchSize",
+        "yieldResults",
         "admittedItems",
         "queuedItems",
         "runningItems",
@@ -1317,12 +1390,21 @@ fn run(
     children: Vec<(ChildRunner, AgentDefinition)>,
     privacy: AuxiliaryPrivacySnapshot,
 ) -> impl Future<Output = Result<ToolOutput>> + Send {
+    let hub = Arc::clone(
+        &pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hub,
+    );
     let mut controller = PoolRun {
         pool,
         actors: Some(FuturesUnordered::new()),
         settled: false,
     };
-    async move { controller.execute(children, &privacy).await }
+    crate::agent_hub::with_registry(
+        hub,
+        async move { controller.execute(children, &privacy).await },
+    )
 }
 
 impl PoolRun {
@@ -1387,7 +1469,7 @@ impl PoolRun {
                     .turns
                     .values()
                     .any(|turn| matches!(turn.status, "failed" | "cancelled"));
-            if state.sealed && !pending {
+            if state.sealed && !pending && !worker.active_batch {
                 worker.closing = true;
             }
             all_closed &= worker.closed;
@@ -1436,6 +1518,14 @@ impl Drop for PoolRun {
         if self.settled {
             return;
         }
+        let hub = Arc::clone(
+            &self
+                .pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .hub,
+        );
+        let _hub_scope = crate::agent_hub::enter_registry(hub);
         let workers = {
             let mut state = self
                 .pool
@@ -1503,6 +1593,36 @@ mod tests {
                 .expect("native pool operation") // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- Each observed handle must come from the public tool path.
                 .details
                 .expect("pool details") // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- Structured native identity and result metadata are the tested contract.
+        }
+
+        pub(super) async fn execute_with_privacy(
+            &self,
+            input: Value,
+            privacy: AuxiliaryPrivacySnapshot,
+        ) -> Result<ToolOutput> {
+            let protect = |parts: &[&str]| privacy.project_inputs(parts);
+            let snapshot = || privacy.clone();
+            self.tool
+                .execute_with_invocation(
+                    "pool-fixture-privacy",
+                    input,
+                    None,
+                    crate::tools::ToolInvocationContext {
+                        protect: &protect,
+                        host: None,
+                        snapshot_privacy: &snapshot,
+                    },
+                )
+                .await
+        }
+
+        fn lookup_pool(&self, id: &str) -> Result<Pool> {
+            let hub = self
+                .tool
+                .job_session_scope
+                .agent_hub_for_session(&self.owner)?;
+            let _hub_scope = crate::agent_hub::enter_registry(hub);
+            lookup(&self.owner, id)
         }
 
         pub(super) async fn await_file(&self, name: &str) {
@@ -1847,25 +1967,25 @@ done
             assert_eq!(page["workerWorkspaces"], completed["workerWorkspaces"]);
             assert_eq!(page["items"][2]["workerIndex"], 1);
             assert_eq!(page["items"][3]["workerIndex"], 2);
-            let hidden_identity = execute(
-                &fixture.tool,
-                json!({"operation":"pool_status","poolId":pool}),
-                private_projection("pi-iso-"),
-            )
-            .await
-            .expect_err("redacted workspace paths cannot remain actionable identities");
+            let hidden_identity = fixture
+                .execute_with_privacy(
+                    json!({"operation":"pool_status","poolId":pool}),
+                    private_projection("pi-iso-"),
+                )
+                .await
+                .expect_err("redacted workspace paths cannot remain actionable identities");
             assert!(
                 hidden_identity
                     .to_string()
                     .contains("PI_SUBAGENT_POOL_PRIVACY")
             );
-            let hidden_patch = execute(
-                &fixture.tool,
-                json!({"operation":"pool_drain","poolId":pool}),
-                private_projection("worker.txt"),
-            )
-            .await
-            .expect_err("redacted bytes cannot retain an actionable patch contract");
+            let hidden_patch = fixture
+                .execute_with_privacy(
+                    json!({"operation":"pool_drain","poolId":pool}),
+                    private_projection("worker.txt"),
+                )
+                .await
+                .expect_err("redacted bytes cannot retain an actionable patch contract");
             assert!(
                 hidden_patch
                     .to_string()
@@ -2062,6 +2182,546 @@ done
     }
 
     #[test]
+    fn pool_batch_size_is_validated_frozen_and_retained_in_every_observation() {
+        let _guard = crate::jobs::process_test_guard();
+        let fixture = Fixture::new(RPC_CHILD);
+        runtime().block_on(async {
+            for value in [
+                Value::Null,
+                json!(false),
+                json!("2"),
+                json!(1.5),
+                json!(0),
+                json!(9),
+            ] {
+                let error = fixture
+                    .tool
+                    .execute(
+                        "invalid-batch-size",
+                        json!({"operation":"pool_start","agent":"worker","maxBatchSize":value}),
+                        None,
+                    )
+                    .await
+                    .expect_err("invalid frozen batch size");
+                assert!(error.to_string().contains("maxBatchSize"));
+            }
+            assert!(
+                crate::jobs::list(&fixture.owner)
+                    .expect("owned jobs")
+                    .is_empty()
+            );
+            assert!(!fixture.root.path().join("launches").exists());
+
+            let started = fixture
+                .call(json!({"operation":"pool_start","agent":"worker","concurrency":2,"maxBatchSize":8}))
+                .await;
+            let pool = field(&started, "poolId");
+            assert_eq!(started["maxBatchSize"], 8);
+            assert_eq!(started["yieldResults"], false);
+            let shared = fixture.lookup_pool(&pool).expect("owned native pool");
+            {
+                let state = shared.lock().expect("pool state");
+                assert_eq!(state.max_batch_size, 8);
+                for worker in &state.workers {
+                    assert_eq!(worker.lock().expect("pool member").max_batch_size, 8);
+                }
+            }
+            for operation in ["pool_push", "pool_exchange", "pool_finish", "pool_status"] {
+                let error = fixture
+                    .tool
+                    .execute(
+                        "frozen-batch-size",
+                        json!({"operation":operation,"poolId":pool,"tasks":["must not execute"],"maxBatchSize":2}),
+                        None,
+                    )
+                    .await
+                    .expect_err("a control cannot change the frozen batch size");
+                assert!(error.to_string().contains("maxBatchSize"));
+            }
+            for operation in ["pool_status", "pool_drain", "pool_exchange"] {
+                let observed = fixture
+                    .call(json!({"operation":operation,"poolId":pool}))
+                    .await;
+                assert_eq!(observed["maxBatchSize"], 8);
+                assert_eq!(observed["yieldResults"], false);
+                assert_eq!(observed["admittedItems"], 0);
+                if operation == "pool_exchange" {
+                    assert_eq!(observed["snapshot"]["maxBatchSize"], 8);
+                }
+            }
+            let closed = fixture
+                .call(json!({"operation":"pool_close","poolId":pool}))
+                .await;
+            assert_eq!(closed["maxBatchSize"], 8);
+            let page = fixture
+                .call(json!({"operation":"pool_drain","poolId":pool}))
+                .await;
+            assert_eq!(page["maxBatchSize"], 8);
+            assert_eq!(page["done"], true);
+            assert_eq!(page["nextCursor"]["itemIds"], json!([]));
+            if fixture.root.path().join("launches").exists() {
+                fixture.assert_reaped();
+            }
+        });
+    }
+
+    #[test]
+    fn yield_results_is_validated_before_admission_and_frozen_in_recovery() {
+        let _guard = crate::jobs::process_test_guard();
+        let fixture = Fixture::new(RPC_CHILD);
+        runtime().block_on(async {
+            for value in [Value::Null, json!(1), json!("true"), json!([]), json!({})] {
+                let error = fixture
+                    .tool
+                    .execute(
+                        "invalid-yield-control",
+                        json!({"operation":"pool_start","agent":"unknown-before-discovery",
+                            "maxBatchSize":2,"yieldResults":value}),
+                        None,
+                    )
+                    .await
+                    .expect_err("yieldResults requires an exact boolean");
+                assert!(error.to_string().contains("yieldResults"));
+            }
+            for controls in [
+                json!({}),
+                json!({"maxBatchSize":1}),
+                json!({"maxBatchSize":2,"isolation":"worktree"}),
+                json!({"maxBatchSize":8,"isolation":"worktree","isoApply":"keep"}),
+            ] {
+                let mut input = json!({"operation":"pool_start","agent":"unknown-before-discovery",
+                    "yieldResults":true});
+                input
+                    .as_object_mut()
+                    .expect("native start object")
+                    .extend(controls.as_object().expect("controlled option map").clone());
+                let error = fixture
+                    .tool
+                    .execute("unsupported-yield-configuration", input, None)
+                    .await
+                    .expect_err("unsupported yield configuration");
+                assert!(error.to_string().contains("yieldResults"));
+            }
+            assert!(
+                crate::jobs::list(&fixture.owner)
+                    .expect("owned jobs")
+                    .is_empty()
+            );
+            assert!(!fixture.root.path().join("launches").exists());
+
+            let started = fixture
+                .call(json!({"operation":"pool_start","agent":"worker",
+                "concurrency":2,"maxBatchSize":2,"yieldResults":true,"isolation":"none"}))
+                .await;
+            let pool = field(&started, "poolId");
+            assert_eq!(started["yieldResults"], true);
+            let shared = fixture.lookup_pool(&pool).expect("owned native pool");
+            {
+                let state = shared.lock().expect("pool state");
+                assert!(state.yield_results);
+                for member in &state.workers {
+                    assert!(super::super::yield_results(member));
+                }
+            }
+            for operation in ["pool_push", "pool_exchange", "pool_finish", "pool_status"] {
+                let error = fixture
+                    .tool
+                    .execute(
+                        "frozen-yield-configuration",
+                        json!({"operation":operation,"poolId":pool,"yieldResults":false}),
+                        None,
+                    )
+                    .await
+                    .expect_err("a control cannot change the frozen yield mode");
+                assert!(error.to_string().contains("yieldResults"));
+            }
+            for operation in [
+                "pool_status",
+                "pool_drain",
+                "pool_exchange",
+                "pool_finish",
+                "pool_close",
+            ] {
+                let observed = fixture
+                    .call(json!({"operation":operation,"poolId":pool}))
+                    .await;
+                assert_eq!(observed["yieldResults"], true);
+                for member in observed["workerWorkspaces"]
+                    .as_array()
+                    .expect("member receipts")
+                {
+                    assert_eq!(member["yieldResults"], true);
+                }
+                if operation == "pool_exchange" {
+                    assert_eq!(observed["snapshot"]["yieldResults"], true);
+                }
+            }
+            let drained = fixture
+                .call(json!({"operation":"pool_drain","poolId":pool}))
+                .await;
+            assert_eq!(drained["yieldResults"], true);
+            assert_eq!(drained["done"], true);
+            if fixture.root.path().join("launches").exists() {
+                fixture.assert_reaped();
+            }
+        });
+    }
+
+    #[test]
+    fn pool_handle_control_requires_the_same_live_hub_even_with_a_matching_session_id() {
+        let own = Arc::new(Mutex::new(crate::agent_hub::AgentHubRegistry::default()));
+        let foreign = Arc::new(Mutex::new(crate::agent_hub::AgentHubRegistry::default()));
+        let owner_id = format!("same-saved-session-{}", uuid::Uuid::new_v4().simple());
+        let pool_id = format!("pool-{}", uuid::Uuid::new_v4().simple());
+        let (pool, _registration) = {
+            let _scope = crate::agent_hub::enter_registry(Arc::clone(&own));
+            let deadline = Deadline::for_request(Some(Duration::from_secs(60)), None).unwrap();
+            let pool = Arc::new(Mutex::new(PoolState {
+                owner: owner_id.clone(),
+                hub: Arc::clone(&own),
+                id: pool_id.clone(),
+                job_id: "unpublished-owner-fixture".to_string(),
+                agent: "reviewer".to_string(),
+                deadline,
+                max_batch_size: 1,
+                yield_results: false,
+                acknowledged: false,
+                sealed: false,
+                closing: false,
+                closed: false,
+                failed: false,
+                workers: vec![worker(&owner_id, "reviewer", deadline, 1, false)],
+                items: Vec::new(),
+                dependencies: crate::agent_hub::ResultDependencies::new(Vec::new()),
+                privacy: Vec::new(),
+            }));
+            let registration = register(Arc::clone(&pool)).unwrap();
+            assert!(Arc::ptr_eq(&lookup(&owner_id, &pool_id).unwrap(), &pool));
+            (pool, registration)
+        };
+        {
+            let _scope = crate::agent_hub::enter_registry(Arc::clone(&foreign));
+            let error = lookup(&owner_id, &pool_id)
+                .err()
+                .expect("another live session must not borrow the saved-session identity");
+            assert!(error.to_string().contains("PI_SUBAGENT_POOL_UNKNOWN"));
+            assert!(!pool.lock().unwrap().closing);
+        }
+        let _scope = crate::agent_hub::enter_registry(own);
+        assert!(Arc::ptr_eq(&lookup(&owner_id, &pool_id).unwrap(), &pool));
+    }
+
+    #[test]
+    fn all_yielded_worker_remains_busy_for_placement_and_sealed_retirement() {
+        let privacy = AuxiliaryPrivacySnapshot::from_privacy(AuxiliaryPrivacy::from_settings(None));
+        let deadline = Deadline::for_request(Some(Duration::from_secs(60)), None)
+            .expect("bounded pool fixture");
+        let busy = worker("yield-owner", "reviewer", deadline, 2, true);
+        let idle = worker("yield-owner", "reviewer", deadline, 2, true);
+        {
+            let mut state = busy.lock().expect("busy member");
+            state.acknowledged = true;
+            state.started = true;
+            state.active_batch = true;
+            state.latest = 1;
+            state.context_tokens = Some(0);
+            state.context_window = Some(1000);
+            state.turns.insert(
+                1,
+                Turn {
+                    status: "completed",
+                    result: Some(ToolOutput {
+                        content: vec![ContentBlock::Text(TextContent::new("accepted early"))],
+                        details: None,
+                        is_error: false,
+                    }),
+                    privacy: None,
+                    dependency: crate::agent_hub::ResultDependency::new(None),
+                },
+            );
+        }
+        {
+            let mut state = idle.lock().expect("idle member");
+            state.context_tokens = Some(900);
+            state.context_window = Some(1000);
+        }
+        let pool = Arc::new(Mutex::new(PoolState {
+            owner: "yield-owner".to_string(),
+            hub: crate::agent_hub::current_registry(),
+            id: "yield-pool".to_string(),
+            job_id: "yield-job".to_string(),
+            agent: "reviewer".to_string(),
+            deadline,
+            max_batch_size: 2,
+            yield_results: true,
+            acknowledged: true,
+            sealed: false,
+            closing: false,
+            closed: false,
+            failed: false,
+            workers: vec![Arc::clone(&busy), Arc::clone(&idle)],
+            items: vec![Item { worker: 0, turn: 1 }],
+            dependencies: crate::agent_hub::ResultDependencies::new(Vec::new()),
+            privacy: vec![privacy.clone()],
+        }));
+        let prepared = prepare_batch(&pool, 1, &privacy, false).expect("new work placement");
+        // The lower-context member is still physically busy even though its
+        // only logical result is ready. The actually idle member wins.
+        assert_eq!(prepared.placements, vec![(1, 1)]);
+        pool.lock().expect("pool state").sealed = true;
+        let controller = PoolRun {
+            pool,
+            actors: Some(FuturesUnordered::new()),
+            settled: false,
+        };
+        assert!(!controller.monitor().expect("sealed pool monitoring"));
+        assert!(!busy.lock().expect("busy member").closing);
+        assert!(idle.lock().expect("idle member").closing);
+        super::super::finish_batch(&busy).expect("physical turn reached idle");
+        assert!(!controller.monitor().expect("retirement after idle"));
+        assert!(busy.lock().expect("busy member").closing);
+        super::super::finish(&busy, None);
+        super::super::finish(&idle, None);
+        assert!(controller.monitor().expect("all physical children reaped"));
+    }
+
+    #[test]
+    fn grouped_pool_preserves_item_capacity_and_cancellation_cursor_identities() {
+        let _guard = crate::jobs::process_test_guard();
+        let fixture = Fixture::new(
+            r#"
+printf '%s\n' "$$" >> launches
+while IFS= read -r line; do
+    id=${line#*\"id\":\"}
+    id=${id%%\"*}
+    case "$line" in
+        *'"type":"get_state"'*)
+            printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"isStreaming":false,"isCompacting":false}}\n' "$id"
+            ;;
+        *'"type":"prompt"'*)
+            printf '%s\n' "$line" >> prompts
+            printf '{"type":"response","id":"%s","command":"prompt","success":true}\n' "$id"
+            printf '%s\n' '{"type":"agent_start"}'
+            while :; do sleep 0.02; done
+            ;;
+    esac
+done
+"#,
+        );
+        runtime().block_on(async {
+            let started = fixture
+                .call(json!({"operation":"pool_start","agent":"worker","concurrency":2,"maxBatchSize":4,"tasks":vec!["hold";32]}))
+                .await;
+            let pool = field(&started, "poolId");
+            assert_eq!(started["maxBatchSize"], 4);
+            assert_eq!(
+                started["admittedItemIds"]
+                    .as_array()
+                    .expect("item identities")
+                    .len(),
+                32
+            );
+            let since = Instant::now();
+            loop {
+                let observed = fixture
+                    .call(json!({"operation":"pool_status","poolId":pool}))
+                    .await;
+                if observed["runningItems"] == 8 {
+                    assert_eq!(observed["queuedItems"], 24);
+                    break;
+                }
+                assert!(
+                    since.elapsed() < Duration::from_secs(5),
+                    "two grouped turns did not start"
+                );
+                AgentCx::for_request().time().sleep(POLL_INTERVAL).await;
+            }
+            assert!(lookup("another-session", &pool).is_err());
+            assert!(
+                fixture
+                    .tool
+                    .execute(
+                        "grouped-over-capacity",
+                        json!({"operation":"pool_push","poolId":pool,"tasks":["overflow"]}),
+                        None,
+                    )
+                    .await
+                    .is_err()
+            );
+            let closed = fixture
+                .call(json!({"operation":"pool_close","poolId":pool}))
+                .await;
+            fixture.assert_reaped();
+            assert_eq!(closed["admittedItems"], 32);
+            assert_eq!(closed["failedItems"], 32);
+            assert_eq!(closed["maxBatchSize"], 4);
+            let first = fixture
+                .call(json!({"operation":"pool_drain","poolId":pool,"maxItems":4}))
+                .await;
+            assert_eq!(first["nextCursor"]["itemIds"], json!([1, 2, 3, 4]));
+            assert!(
+                first["items"]
+                    .as_array()
+                    .expect("cancelled page")
+                    .iter()
+                    .all(|item| item["status"] == "cancelled")
+            );
+            let replay = fixture
+                .call(json!({"operation":"pool_drain","poolId":pool,"cursor":first["cursor"]}))
+                .await;
+            assert_eq!(replay["items"], first["items"]);
+            let next = fixture
+                .call(json!({"operation":"pool_drain","poolId":pool,"cursor":first["nextCursor"]}))
+                .await;
+            assert_eq!(next["nextCursor"]["itemIds"], json!([1, 2, 3, 4, 5, 6, 7, 8]));
+        });
+    }
+
+    #[test]
+    fn dropping_worker_or_pool_start_during_final_ack_retires_unpublished_state() {
+        let _guard = crate::jobs::process_test_guard();
+        for pooled in [false, true] {
+            let mut fixture = Fixture::new("touch launches\nexec sleep 30");
+            let session = fixture.owner.clone();
+            let (entered, ready) = futures::channel::oneshot::channel();
+            let entered = Arc::new(Mutex::new(Some(entered)));
+            let scope = crate::jobs::JobSessionScope::fixed(&session);
+            scope.bind(Arc::new(move || {
+                let pending_ack = if pooled {
+                    registry()
+                        .lock()
+                        .expect("pool registry")
+                        .iter()
+                        .any(|pool| {
+                            let state = pool.lock().expect("pending pool state");
+                            state.owner == session && !state.job_id.is_empty()
+                        })
+                } else {
+                    super::super::registry()
+                        .lock()
+                        .expect("worker registry")
+                        .iter()
+                        .any(|worker| {
+                            let state = worker.lock().expect("pending worker state");
+                            state.owner == session && !state.job_id.is_empty()
+                        })
+                };
+                let entered = Arc::clone(&entered);
+                let session = session.clone();
+                Box::pin(async move {
+                    if pending_ack {
+                        let ack = entered.lock().expect("ack gate").take();
+                        if let Some(entered) = ack {
+                            let _ = entered.send(());
+                        }
+                        futures::future::pending::<Option<String>>().await
+                    } else {
+                        Some(session)
+                    }
+                })
+            }));
+            fixture.tool.bind_job_session_scope(scope);
+            runtime().block_on(async {
+                let owner = AgentCx::for_request();
+                let request = if pooled {
+                    json!({"operation":"pool_start", "agent":"worker", "concurrency":2,
+                        "tasks":["must not execute"]})
+                } else {
+                    json!({"operation":"worker_start", "agent":"worker",
+                        "task":"must not execute"})
+                };
+                let launch = Box::pin(owner.with_current(fixture.tool.execute(
+                    "abandoned-start",
+                    request,
+                    None,
+                )));
+                let time = owner.time();
+                let gate = Box::pin(futures::future::select(
+                    Box::pin(ready),
+                    Box::pin(time.sleep(Duration::from_secs(5))),
+                ));
+                let pending = match futures::future::select(launch, gate).await {
+                    futures::future::Either::Right((
+                        futures::future::Either::Left((Ok(()), _)),
+                        pending,
+                    )) => pending,
+                    _ => panic!("native start did not reach its final ownership check"),
+                };
+                let pool = pooled.then(|| {
+                    registry()
+                        .lock()
+                        .expect("pool registry")
+                        .iter()
+                        .find(|pool| pool.lock().expect("pool state").owner == fixture.owner)
+                        .cloned()
+                        .expect("pending pool registration")
+                });
+                let workers = if let Some(pool) = &pool {
+                    pool.lock().expect("pending pool").workers.clone()
+                } else {
+                    vec![
+                        super::super::registry()
+                            .lock()
+                            .expect("worker registry")
+                            .iter()
+                            .find(|worker| {
+                                worker.lock().expect("worker state").owner == fixture.owner
+                            })
+                            .cloned()
+                            .expect("pending worker registration"),
+                    ]
+                };
+                assert!(workers.iter().all(|worker| {
+                    let worker = worker.lock().expect("pending worker");
+                    !worker.acknowledged && !worker.started
+                }));
+                drop(pending);
+                let retained = if pooled {
+                    registry()
+                        .lock()
+                        .expect("pool registry")
+                        .iter()
+                        .any(|pool| pool.lock().expect("pool state").owner == fixture.owner)
+                } else {
+                    super::super::registry()
+                        .lock()
+                        .expect("worker registry")
+                        .iter()
+                        .any(|worker| worker.lock().expect("worker state").owner == fixture.owner)
+                };
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let retired = loop {
+                    if workers
+                        .iter()
+                        .all(|worker| worker.lock().expect("worker cleanup").closed)
+                        && pool
+                            .as_ref()
+                            .is_none_or(|pool| pool.lock().expect("pool cleanup").closed)
+                    {
+                        break true;
+                    }
+                    if Instant::now() >= deadline {
+                        break false;
+                    }
+                    time.sleep(POLL_INTERVAL).await;
+                };
+                crate::jobs::kill_session(&fixture.owner)
+                    .await
+                    .expect("retire test session");
+                assert!(!retained, "abandoned admission consumed a retained handle");
+                assert!(retired, "abandoned carrier did not retire its owned work");
+                assert!(!fixture.root.path().join("launches").exists());
+                assert!(
+                    crate::jobs::list(&fixture.owner)
+                        .expect("owned jobs")
+                        .is_empty()
+                );
+                assert!(crate::jobs::take_completion_notices(&fixture.owner).is_empty());
+            });
+        }
+    }
+
+    #[test]
     fn invalid_and_over_capacity_batches_admit_no_prefix() {
         let _guard = crate::jobs::process_test_guard();
         let fixture = Fixture::new(RPC_CHILD);
@@ -2114,7 +2774,7 @@ done
             let job = field(&started, "jobId");
             let before = fixture.call(json!({"operation":"pool_wait","poolId":pool,"itemId":1,"timeoutMs":5000})).await;
             assert_eq!(native_result(&before).get("output").and_then(Value::as_str), Some("silver")); // ubs:ignore[rust.panic.assert-macros] -- The first result predates the later invocation's secret discovery.
-            execute(&fixture.tool, json!({"operation":"pool_push","poolId":pool,"tasks":["recall"]}), private_projection("silver")).await.expect("private batch admitted"); // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- A later accepted batch supplies its own immutable privacy snapshot.
+            fixture.execute_with_privacy(json!({"operation":"pool_push","poolId":pool,"tasks":["recall"]}), private_projection("silver")).await.expect("private batch admitted"); // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- A later accepted batch supplies its own immutable privacy snapshot.
             fixture.call(json!({"operation":"pool_finish","poolId":pool})).await;
             let settled = crate::jobs::wait_async(&fixture.owner, &job, Duration::from_secs(5)).await.expect("screened aggregate"); // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- Aggregate delivery must use all accepted privacy snapshots.
             let encoded = serde_json::to_string(&settled.result).expect("complete aggregate JSON"); // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- Inspect every aggregate field for a bare secret.
@@ -2136,7 +2796,7 @@ done
             let started = fixture.call(json!({"operation":"pool_start","agent":"worker","concurrency":1,"tasks":["remember silver"]})).await;
             let pool_id = field(&started, "poolId");
             fixture.call(json!({"operation":"pool_wait","poolId":pool_id,"itemId":1,"timeoutMs":5000})).await;
-            let pool = lookup(&fixture.owner, &pool_id).expect("native pool"); // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- Use the same admitted native state for the controlled seal race.
+            let pool = fixture.lookup_pool(&pool_id).expect("native pool"); // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- Use the same admitted native state for the controlled seal race.
             let (release, pending) = futures::channel::oneshot::channel::<()>();
             let pending = Arc::new(Mutex::new(Some(pending)));
             let owner_id = fixture.owner.clone();
@@ -2153,7 +2813,7 @@ done
             let privacy = AuxiliaryPrivacySnapshot::from_privacy(AuxiliaryPrivacy::from_settings(None));
             let mut sealing = Box::pin(seal(&fixture.tool, &pool, &privacy, &owner, &fixture.owner, budget));
             assert!(futures::poll!(&mut sealing).is_pending()); // ubs:ignore[rust.panic.assert-macros] -- Seal has prepared its old manifest and is paused before its commit fence.
-            execute(&fixture.tool, json!({"operation":"pool_push","poolId":pool_id,"tasks":["recall"]}), private_projection("silver")).await.expect("concurrent admission"); // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- The new batch and privacy snapshot must win before sealing.
+            fixture.execute_with_privacy(json!({"operation":"pool_push","poolId":pool_id,"tasks":["recall"]}), private_projection("silver")).await.expect("concurrent admission"); // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- The new batch and privacy snapshot must win before sealing.
             release.send(()).expect("resume sealing"); // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- Release the exact owner-resolution boundary after real admission.
             let sealed = sealing.await.expect("reprojected seal").details.expect("seal manifest"); // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- The winning finish must acknowledge the actual accepted membership.
             assert_eq!(sealed.get("admittedItems").and_then(Value::as_u64), Some(2)); // ubs:ignore[rust.panic.assert-macros] -- An older one-item manifest must not seal a larger pool.
@@ -2211,6 +2871,7 @@ done
             let started = fixture
                 .call(json!({"operation":"pool_start","agent":"worker","concurrency":1,"tasks":[]}))
                 .await;
+            assert_eq!(started["maxBatchSize"], 1);
             let pool = field(&started, "poolId");
             let job = field(&started, "jobId");
             assert_eq!(started.get("admittedItemIds"), Some(&json!([]))); // ubs:ignore[rust.panic.assert-macros] -- Empty start creates identity without inventing an accepted assignment.
@@ -2292,7 +2953,7 @@ done
             assert_eq!(later["nextCursor"]["itemIds"], json!([2,3]));
             assert_eq!(later["sealed"], false);
 
-            let protected = execute(&fixture.tool,json!({"operation":"pool_drain","poolId":pool}),private_projection("empty"))
+            let protected = fixture.execute_with_privacy(json!({"operation":"pool_drain","poolId":pool}),private_projection("empty"))
                 .await.expect("current privacy applies to retained results");
             assert!(!serde_json::to_string(&protected).expect("encoded protected page").contains("empty"));
 

@@ -81,6 +81,10 @@ mod keybindings;
 pub(crate) mod login_flow;
 mod model_selector_ui;
 mod perf;
+// Both terminal stacks share the SDK-backed review and model-role lifecycle.
+#[path = "interactive_ftui/plan_commands.rs"]
+pub(crate) mod plan_commands;
+pub(crate) mod program_status;
 pub(crate) mod share;
 mod state;
 mod text_utils;
@@ -95,7 +99,9 @@ pub(crate) use self::agent::extension_commands_for_catalog;
 /// Shared with the ftui stack so `/copy` behaves and reports identically on
 /// both; see the function's own note.
 pub(crate) use self::commands::copy_text_to_clipboard;
-pub(crate) use self::commands::running_under_wsl;
+pub(crate) use self::commands::resolve_model_selector;
+#[cfg(feature = "ftui")]
+pub(crate) use self::commands::windows_clipboard_images_use_powershell;
 pub use self::commands::{
     SlashCommand, model_entry_matches, parse_scoped_model_patterns, resolve_scoped_model_entries,
     strip_thinking_level_suffix,
@@ -107,10 +113,20 @@ use self::commands::{
 // Session→conversation snapshot; re-exported for the ftui migration stack
 // (bd-cv653.9.1) to rebuild its transcript after /resume.
 pub use self::conversation::conversation_from_session;
+use self::program_status::{ProgramResume, ProgramStatus, TerminalStatus};
 pub(crate) use self::tree::{
     branch_candidates, fork_candidates, format_branch_candidates, format_fork_candidates,
     select_branch_candidate, select_fork_candidate,
 };
+
+/// Authorize terminal restoration for the actual Pi CLI launch.
+///
+/// Call once with the original Pi argument vector, before opening an
+/// interactive interface. Library-only hosts remain opted out because their
+/// executable and caller-supplied session policy may not follow Pi's CLI.
+pub fn configure_terminal_resume_for_cli(raw_args: &[String]) {
+    program_status::configure_cli_resume(raw_args);
+}
 
 /// Where `/export` writes when it is given no argument.
 ///
@@ -143,6 +159,8 @@ pub(crate) fn resolve_output_path(cwd: &Path, raw: &str) -> PathBuf {
         cwd.join(path)
     }
 }
+#[cfg(feature = "ftui")]
+pub(crate) use self::ext_session::render_extension_ui_prompt;
 use self::ext_session::{InteractiveExtensionHostActions, InteractiveExtensionSession};
 pub use self::ext_session::{format_extension_ui_prompt, parse_extension_ui_response};
 pub(crate) use self::file_refs::{extract_file_references, names_an_empty_file};
@@ -210,6 +228,7 @@ impl TmuxWheelGuard {
 
         // Get the current pane ID.
         let pane = std::process::Command::new("tmux")
+            .env_remove("OSC7577_TOKEN")
             .args(["display-message", "-p", "#{pane_id}"])
             .output()
             .ok()
@@ -245,6 +264,7 @@ impl TmuxWheelGuard {
     /// Query the current tmux binding for a key in the root table.
     fn get_binding(key: &str) -> Option<String> {
         let output = std::process::Command::new("tmux")
+            .env_remove("OSC7577_TOKEN")
             .args(["list-keys", "-T", "root"])
             .output()
             .ok()?;
@@ -355,7 +375,10 @@ impl TmuxWheelGuard {
             .and_then(|line| Self::binding_command(line, key_name))
             .unwrap_or_default();
         let args = Self::pane_scoped_binding_args(pane, key_name, fallback);
-        let _ = std::process::Command::new("tmux").args(&args).status();
+        let _ = std::process::Command::new("tmux")
+            .env_remove("OSC7577_TOKEN")
+            .args(&args)
+            .status();
     }
 
     fn pane_scoped_binding_args(pane: &str, key_name: &str, fallback: String) -> Vec<String> {
@@ -382,6 +405,7 @@ impl TmuxWheelGuard {
         } else {
             // No previous binding — unbind to revert to tmux default behavior.
             let _ = std::process::Command::new("tmux")
+                .env_remove("OSC7577_TOKEN")
                 .args(["unbind-key", "-T", "root", key_name])
                 .stdin(std::process::Stdio::null())
                 .status();
@@ -391,11 +415,11 @@ impl TmuxWheelGuard {
     fn run_tmux_command_line(command: &str) {
         use std::io::Write as _;
 
-        let Ok(mut child) = std::process::Command::new("tmux")
+        let mut cmd = std::process::Command::new("tmux");
+        cmd.env_remove("OSC7577_TOKEN")
             .args(["source-file", "-"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-        else {
+            .stdin(std::process::Stdio::piped());
+        let Ok(mut child) = crate::tools::guard_process_spawn(|| cmd.spawn()) else {
             return;
         };
 
@@ -653,6 +677,9 @@ impl PiApp {
     }
 
     fn session_transition_blocker(&self) -> Option<&'static str> {
+        if self.plan_request.is_some() {
+            return Some("Plan control is still settling; try again when it finishes");
+        }
         if self.model_selection.is_some() {
             return Some("Model selection is still saving; try again when it finishes");
         }
@@ -714,6 +741,15 @@ impl PiApp {
         let Ok(mut session_guard) = OwnedMutexGuard::try_lock(Arc::clone(session)) else {
             return Err("Session busy; session change was not applied");
         };
+        let target_plan_mode = if agent_guard.shared_tools().snapshot().builtins_disabled() {
+            crate::plan::PlanMode::Off
+        } else {
+            crate::plan::startup_plan_mode(&new_session)
+                .map_err(|_| "Invalid saved plan checkpoint; session change was not applied")?
+        };
+        let replacement_prompt =
+            crate::plan::replacement_system_prompt(&agent_guard, session, &session_guard)
+                .map_err(|_| "Plan context cleanup failed; session change was not applied")?;
 
         let departing_services = (session_guard.header.id != new_session.header.id)
             .then(|| agent_guard.service_owner(session_guard.header.id.clone()));
@@ -817,7 +853,12 @@ impl PiApp {
         if let Some(level) = thinking_level {
             agent_guard.stream_options_mut().thinking_level = Some(level);
         }
-        agent_guard.session_was_replaced(crate::plan::replayed_plan_mode(&session_guard));
+        agent_guard.session_was_replaced(target_plan_mode);
+        agent_guard.set_system_prompt(replacement_prompt);
+        crate::plan::bind_recovered_plan_submission(
+            agent_guard.handle.session_mut(),
+            &session_guard,
+        );
         admission.advance_generation();
         // Commit both views before fencing the departing service owner. A
         // failed candidate must retain its live services; cleanup after this
@@ -2147,6 +2188,9 @@ pub async fn run_interactive(
         if let Some(factory) = btw_factory {
             app.set_btw_factory(factory);
         }
+        app.program_status.start();
+        app.program_resume.start(true, false, disable_mouse_capture);
+        app.refresh_program_resume();
         let mut program = Program::new(app)
             .with_alt_screen()
             .with_input_receiver(ui_rx);
@@ -2214,6 +2258,22 @@ pub(crate) struct ActiveAskCard {
     pub(crate) request: crate::ask::AskUiRequest,
     pub(crate) question_index: usize,
     pub(crate) answers: Vec<crate::ask::AskAnswer>,
+    /// Focused option, distinct from a reply typed into the editor.
+    pub(crate) selected: usize,
+    /// Multi-select choices kept in option order on confirmation.
+    pub(crate) checked: Vec<usize>,
+    /// Transcript entry to update on arrow moves.
+    pub(crate) message_index: usize,
+}
+
+/// The focused row for a generic extension confirmation/selection prompt.
+/// Never share focus across requests: a retired approval may not influence
+/// the next modal promoted by the FIFO input-card queue.
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveExtensionNavigation {
+    pub(crate) request_id: String,
+    pub(crate) selected: usize,
+    pub(crate) message_index: usize,
 }
 
 /// Which kind of input card currently owns the editor (bd-1qol9).
@@ -2224,6 +2284,44 @@ pub(crate) struct ActiveAskCard {
 pub(crate) enum InputCardKind {
     Ask,
     Extension,
+}
+
+impl TerminalStatus {
+    pub(crate) fn for_card(
+        ask: Option<&crate::ask::AskQuestion>,
+        extension: Option<&ExtensionUiRequest>,
+    ) -> Option<Self> {
+        if let Some(question) = ask {
+            // approval_handler_via_ask gives native tool approvals this ID.
+            return Some(
+                if question
+                    .id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("approval:"))
+                {
+                    Self::Permission
+                } else {
+                    Self::Question
+                },
+            );
+        }
+        extension.map(|request| {
+            if request.is_capability_prompt() || request.method == "confirm" {
+                Self::Permission
+            } else {
+                Self::Question
+            }
+        })
+    }
+
+    pub(crate) const fn after_turn(reason: StopReason, has_error: bool) -> Self {
+        match reason {
+            StopReason::Aborted => Self::Idle,
+            StopReason::Error => Self::Error,
+            _ if has_error => Self::Error,
+            _ => Self::Done,
+        }
+    }
 }
 
 /// Custom message types for async agent events.
@@ -2273,6 +2371,14 @@ pub enum PiMsg {
     /// charmed stack ignores it because its header re-emits the title every
     /// frame.
     TerminalTitle(String),
+    /// Exact accepted persistence metadata for the foreground terminal.
+    /// The classic UI reads its shared session directly.
+    TerminalResume {
+        session_id: String,
+        path: Option<PathBuf>,
+        cwd: PathBuf,
+        approval_mode: Option<crate::approval::ApprovalMode>,
+    },
     /// FTUI `/login` state (the charmed stack keeps its own pending login and
     /// ignores this). `Some(provider)` routes the next submitted line to the
     /// login as a code or key, never echoed into the transcript; `None` ends
@@ -2375,8 +2481,8 @@ pub enum PiMsg {
     },
     /// Agent error.
     AgentError(String),
-    /// Credentials changed for a provider; refresh in-memory provider auth state.
-    CredentialUpdated { provider: String },
+    /// Drain one retained credential revision; stale retry events are inert.
+    CredentialUpdated { request_id: String },
     /// Non-error system message.
     System(String),
     /// System note that does not mutate agent state (safe during streaming).
@@ -2398,6 +2504,12 @@ pub enum PiMsg {
     ModelSelectionFinished {
         request_id: String,
         error: Option<String>,
+    },
+    /// Only the classic plan request that owns this session may settle its UI.
+    PlanCommandFinished {
+        owner_session_id: String,
+        request_id: String,
+        message: String,
     },
     /// Classic terminal review completion, scoped to its session and request.
     ReviewFinished {
@@ -2471,6 +2583,15 @@ pub enum PiMsg {
         text: String,
         status: Option<String>,
     },
+    /// The classic UI owns resubmission, so it receives the exact retry
+    /// payload. The FTUI driver owns its payload and sends a display projection.
+    RetryContentCommitted {
+        session_id: String,
+        messages: Vec<ConversationMessage>,
+        usage: Usage,
+        content: UserContent,
+        status: Option<String>,
+    },
     /// Set the editor contents (used by /tree selection of user/custom messages).
     SetEditorText {
         owner_session_id: String,
@@ -2517,6 +2638,13 @@ pub enum PiMsg {
     },
     /// Extension UI request (select/confirm/input/editor/custom/notify).
     ExtensionUiRequest(ExtensionUiRequest),
+    /// A driver-owned request with an authority token checked before input.
+    ExtensionUiRequestTracked {
+        request: ExtensionUiRequest,
+        pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
+    /// A response-bearing extension request no longer has a live waiter.
+    ExtensionUiRequestRetired { id: String },
     /// Periodic redraw or final deadline wake for one capability prompt.
     ///
     /// Carries request, prompt, and timer generations so late or duplicated
@@ -2605,6 +2733,7 @@ fn read_jj_change(cwd: &Path) -> Option<String> {
     }
 
     let output = std::process::Command::new("jj")
+        .env_remove("OSC7577_TOKEN")
         .args([
             "log",
             "-r",
@@ -3120,14 +3249,30 @@ fn apply_editor_keybinding_overrides(keybindings: &KeyBindings, input: &mut Text
 }
 
 #[derive(Clone)]
+struct PendingCredentialSync {
+    id: String,
+    provider: String,
+    auth_path: PathBuf,
+    origin: crate::extensions::SessionActionOrigin,
+    status_prefix: String,
+}
+
+#[derive(Clone)]
 struct ManualModelSelection {
     id: String,
     owner_session_id: String,
     origin: crate::extensions::SessionActionOrigin,
     previous: ModelEntry,
     selected: ModelEntry,
+    thinking_only: Option<ThinkingLevel>,
     source: String,
     status_prefix: Option<String>,
+}
+
+struct PlanCommandRequest {
+    id: String,
+    owner_session_id: String,
+    origin: crate::extensions::SessionActionOrigin,
 }
 
 /// The classic UI's live agent and its durable Session have one owner.
@@ -3137,12 +3282,19 @@ struct ManualModelSelection {
 /// admission authority and state for the lifetime of the UI.
 pub struct InteractiveAgent {
     handle: crate::sdk::AgentSessionHandle,
+    plans: plan_commands::PlanController,
 }
 
 impl InteractiveAgent {
+    async fn execute_plan_command(&mut self, args: &str) -> crate::error::Result<String> {
+        self.plans.execute(&mut self.handle, args).await
+    }
+
     /// Called only after a new, loaded, or durably forked Session and its
     /// matching transcript have been installed together under both locks.
     fn session_was_replaced(&mut self, plan_mode: crate::plan::PlanMode) {
+        self.plans.clear_review();
+        self.plans.forget_model_restore();
         self.handle.session_mut().invalidate_background_compaction();
         self.handle
             .session_mut()
@@ -3185,6 +3337,7 @@ pub struct PiApp {
     pending_inputs: VecDeque<PendingInput>,
     pending_inputs_paused_by_time_cap: bool,
     pending_inputs_paused_by_model_selection: bool,
+    pending_inputs_paused_by_plan_control: bool,
     message_queue: Arc<StdMutex<InteractiveMessageQueue>>,
     injected_queue: Arc<StdMutex<InjectedMessageQueue>>,
 
@@ -3208,6 +3361,8 @@ pub struct PiApp {
     btw_factory: Option<pi::btw::BtwClientFactory>,
     spinner: SpinnerModel,
     agent_state: AgentState,
+    program_status: ProgramStatus,
+    program_resume: ProgramResume,
 
     // Terminal dimensions
     term_width: usize,
@@ -3267,13 +3422,23 @@ pub struct PiApp {
     model_entry_shared: Arc<StdMutex<ModelEntry>>,
     model_scope: Vec<ModelEntry>,
     available_models: Vec<ModelEntry>,
+    /// Snapshot of the route-only fallback registry synthesized by
+    /// `PiApp::new_with_agent_session` when the caller supplied no registry and
+    /// an explicitly empty `available_models` list. While the live snapshot is
+    /// still this exact `Arc`, `refresh_runtime_model_choices` keeps
+    /// `available_models` empty instead of leaking the synthetic fallback entry
+    /// into model pickers; any subsequent `/login`, `set_model_registry`, or
+    /// extension registration replaces the `Arc` and activates live discovery.
+    synthetic_empty_model_registry: Option<Arc<crate::models::ModelRegistry>>,
     model: String,
     agent: Arc<Mutex<InteractiveAgent>>,
     save_enabled: bool,
     abort_handle: Option<AbortHandle>,
     goal_invocation: Option<GoalInvocation>,
     review_request_id: Option<String>,
+    plan_request: Option<PlanCommandRequest>,
     model_selection: Option<ManualModelSelection>,
+    pending_credential_sync: Option<PendingCredentialSync>,
     handoff_request_id: Option<String>,
     mcp_auth_request_id: Option<String>,
     bash_running: bool,
@@ -3290,6 +3455,7 @@ pub struct PiApp {
     extension_compacting: Arc<AtomicBool>,
     extension_ui_queue: VecDeque<ExtensionUiRequest>,
     active_extension_ui: Option<ExtensionUiRequest>,
+    active_extension_ui_navigation: Option<ActiveExtensionNavigation>,
     /// Ask-tool picker state (bd-cv653.3.8): the shared tool handle for
     /// answering, queued requests, and the in-flight card.
     ask_tool: Option<crate::ask::AskTool>,
@@ -3569,10 +3735,17 @@ impl PiApp {
         let session = Arc::clone(&agent_session.session);
         // Keep the authoritative routes, including unready models, and admit
         // entries supplied by embedders before extensions receive this catalog.
+        let seeded_empty_catalog =
+            agent_session.model_registry().is_none() && available_models.is_empty();
         let mut registry = agent_session.model_registry().cloned().unwrap_or_default();
         registry.merge_missing_entries(available_models.clone());
         registry.merge_missing_entries(vec![model_entry.clone()]);
         agent_session.set_model_registry(registry);
+        let synthetic_empty_model_registry = if seeded_empty_catalog {
+            agent_session.model_registry_snapshot().ok().flatten()
+        } else {
+            None
+        };
         let extensions = agent_session
             .extensions
             .as_ref()
@@ -3743,6 +3916,10 @@ impl PiApp {
             )
             .with_retry(crate::failover::RetryPolicy::from_config(&config))
             .with_failover(failover),
+            plans: plan_commands::PlanController::new(None).with_provider_policy(
+                config.disabled_providers.clone().unwrap_or_default(),
+                config.model_scope_overrides.clone().unwrap_or_default(),
+            ),
         };
         let mut app = Self {
             input,
@@ -3756,6 +3933,7 @@ impl PiApp {
             pending_inputs: VecDeque::from(pending_inputs),
             pending_inputs_paused_by_time_cap: false,
             pending_inputs_paused_by_model_selection: false,
+            pending_inputs_paused_by_plan_control: false,
             message_queue,
             injected_queue: Arc::clone(&injected_queue),
             conversation_viewport,
@@ -3765,6 +3943,8 @@ impl PiApp {
             btw_factory: None,
             spinner,
             agent_state: AgentState::Idle,
+            program_status: ProgramStatus::default(),
+            program_resume: ProgramResume::default(),
             term_width,
             term_height,
             editor_padding_x,
@@ -3797,6 +3977,7 @@ impl PiApp {
             model_entry_shared: model_entry_shared.clone(),
             model_scope,
             available_models,
+            synthetic_empty_model_registry,
             model,
             agent: Arc::new(Mutex::new(agent)),
             total_usage,
@@ -3806,6 +3987,7 @@ impl PiApp {
             extension_compacting: extension_compacting.clone(),
             extension_ui_queue: VecDeque::new(),
             active_extension_ui: None,
+            active_extension_ui_navigation: None,
             ask_tool: None,
             ask_ui_queue: VecDeque::new(),
             active_ask_ui: None,
@@ -3820,7 +4002,9 @@ impl PiApp {
             abort_handle: None,
             goal_invocation: None,
             review_request_id: None,
+            plan_request: None,
             model_selection: None,
+            pending_credential_sync: None,
             handoff_request_id: None,
             mcp_auth_request_id: None,
             bash_running: false,
@@ -4026,6 +4210,27 @@ impl PiApp {
         }
     }
 
+    fn refresh_program_resume(&mut self) {
+        let approval_mode = self.agent.try_lock().ok().map(|agent| {
+            agent
+                .approval_state()
+                .as_ref()
+                .map(crate::approval::ApprovalState::mode)
+        });
+        if let Some(mode) = approval_mode {
+            self.program_resume.set_approval_mode(mode);
+        }
+        if let Ok(session) = self.session.try_lock() {
+            let path = if self.save_enabled {
+                session.persisted_resume_path()
+            } else {
+                None
+            };
+            self.program_resume
+                .refresh(&session.header.id, path, &self.cwd);
+        }
+    }
+
     /// Handle messages (keyboard input, async events, etc.).
     #[allow(clippy::too_many_lines)]
     fn update(&mut self, msg: Message) -> Option<Cmd> {
@@ -4036,8 +4241,33 @@ impl PiApp {
         };
         let was_busy = !matches!(self.agent_state, AgentState::Idle);
         let was_spinner_visible = self.spinner_visible();
+        if msg.is::<KeyMsg>() {
+            self.program_status.resting = TerminalStatus::Idle;
+        }
         let result = self.update_inner(msg);
         self.apply_parked_fork_draft();
+        let foreground = if self.capability_prompt.is_some() {
+            Some(TerminalStatus::Permission)
+        } else if self.pending_oauth.is_some()
+            && self
+                .login_attempt
+                .as_ref()
+                .is_none_or(|attempt| !attempt.submitting)
+        {
+            Some(TerminalStatus::Auth)
+        } else {
+            TerminalStatus::for_card(
+                self.active_ask_ui
+                    .as_ref()
+                    .and_then(|card| card.request.request.questions.get(card.question_index)),
+                self.active_extension_ui.as_ref(),
+            )
+            .or_else(|| {
+                (!matches!(self.agent_state, AgentState::Idle)).then_some(TerminalStatus::Working)
+            })
+        };
+        self.program_status.refresh(foreground);
+        self.refresh_program_resume();
         let became_busy = !was_busy && !matches!(self.agent_state, AgentState::Idle);
         let spinner_became_visible = !was_spinner_visible && self.spinner_visible();
         let result = if became_busy || spinner_became_visible {
@@ -4387,6 +4617,13 @@ impl PiApp {
                         return None;
                     }
                 }
+            }
+
+            // Prompt navigation follows modal pickers so an arrow or Enter
+            // cannot answer a card hidden behind a selector. It still takes
+            // priority over editor bindings and completion acceptance.
+            if self.handle_ask_card_navigation(key) || self.handle_extension_card_navigation(key) {
+                return None;
             }
 
             // Handle autocomplete navigation when dropdown is open.

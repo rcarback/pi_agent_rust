@@ -803,6 +803,9 @@ impl Stream for CostMeteredStream {
                     StreamEvent::Start { partial } => {
                         self.accounting.observe(&mut partial.usage, false)
                     }
+                    StreamEvent::Snapshot { partial, .. } => self
+                        .accounting
+                        .observe(&mut Arc::make_mut(partial).usage, false),
                     StreamEvent::Done { message, .. } => {
                         self.accounting.observe(&mut message.usage, true)
                     }
@@ -929,6 +932,21 @@ pub struct ToolDef {
 pub(crate) const PI_TOOL_CALL_OPEN: &str = "<pi_tool_call>";
 pub(crate) const PI_TOOL_CALL_CLOSE: &str = "</pi_tool_call>";
 
+const PROMPT_TOOL_INSTRUCTIONS_PREFIX: &str =
+    "You have access to the following local tools (JSON Schema):\n";
+const PROMPT_TOOL_INSTRUCTIONS_BEFORE_CALL: &str =
+    "\n\nWhen you need to invoke one or more tools, emit each invocation inside an exact `";
+const PROMPT_TOOL_INSTRUCTIONS_EXAMPLE: &str =
+    "{\"id\":\"call_1\",\"name\":\"<tool_name>\",\"arguments\":{...}}";
+const PROMPT_TOOL_INSTRUCTIONS_AFTER_CALL: &str = "` tag with valid JSON matching the tool's `parameters` schema, then stop and wait for the tool result.";
+pub(crate) const PROMPT_TOOL_INSTRUCTIONS_OVERHEAD_BYTES: usize = PROMPT_TOOL_INSTRUCTIONS_PREFIX
+    .len()
+    + PROMPT_TOOL_INSTRUCTIONS_BEFORE_CALL.len()
+    + PI_TOOL_CALL_OPEN.len()
+    + PROMPT_TOOL_INSTRUCTIONS_EXAMPLE.len()
+    + PI_TOOL_CALL_CLOSE.len()
+    + PROMPT_TOOL_INSTRUCTIONS_AFTER_CALL.len();
+
 pub(crate) fn format_prompt_tool_instructions(tools: &[ToolDef]) -> String {
     if tools.is_empty() {
         return String::new();
@@ -947,10 +965,9 @@ pub(crate) fn format_prompt_tool_instructions(tools: &[ToolDef]) -> String {
     )
     .unwrap_or_else(|_| "[]".to_string());
     format!(
-        "You have access to the following local tools (JSON Schema):\n{catalog}\n\n\
-         When you need to invoke one or more tools, emit each invocation inside an exact \
-         `{PI_TOOL_CALL_OPEN}{{\"id\":\"call_1\",\"name\":\"<tool_name>\",\"arguments\":{{...}}}}{PI_TOOL_CALL_CLOSE}` \
-         tag with valid JSON matching the tool's `parameters` schema, then stop and wait for the tool result."
+        "{PROMPT_TOOL_INSTRUCTIONS_PREFIX}{catalog}{PROMPT_TOOL_INSTRUCTIONS_BEFORE_CALL}\
+         {PI_TOOL_CALL_OPEN}{PROMPT_TOOL_INSTRUCTIONS_EXAMPLE}{PI_TOOL_CALL_CLOSE}\
+         {PROMPT_TOOL_INSTRUCTIONS_AFTER_CALL}"
     )
 }
 
@@ -959,7 +976,9 @@ pub(crate) fn parse_prompt_tool_call_json(
     allowed_tools: &std::collections::HashSet<String>,
     fallback_index: usize,
 ) -> Option<crate::model::ToolCall> {
-    let parsed = serde_json::from_str::<serde_json::Value>(raw_json.trim()).ok()?;
+    use crate::providers::openai::parse_unique_json_value;
+
+    let parsed = parse_unique_json_value(raw_json.trim()).ok()?;
     let obj = parsed.as_object()?;
     let name = obj.get("name")?.as_str()?.trim();
     if name.is_empty() || !allowed_tools.contains(name) {
@@ -967,7 +986,7 @@ pub(crate) fn parse_prompt_tool_call_json(
     }
     let arguments = match obj.get("arguments") {
         Some(val @ serde_json::Value::Object(_)) => val.clone(),
-        Some(serde_json::Value::String(raw_args)) => serde_json::from_str(raw_args)
+        Some(serde_json::Value::String(raw_args)) => parse_unique_json_value(raw_args)
             .ok()
             .filter(serde_json::Value::is_object)?,
         None => serde_json::json!({}),
@@ -1929,6 +1948,31 @@ mod tests {
                 assert_eq!(call.arguments, arguments, "split {split}");
             }
         }
+    }
+
+    #[test]
+    fn ambiguous_prompt_tool_fields_stay_text() {
+        let allowed = std::collections::HashSet::from(["echo".to_string()]);
+        for payload in [
+            r#"{"name":"other","name":"echo","arguments":{}}"#,
+            r#"{"name":"echo","arguments":{"items":[{"text":1,"te\u0078t":2}]}}"#,
+            r#"{"name":"echo","arguments":"{\"text\":1,\"text\":2}"}"#,
+        ] {
+            let text = format!("{PI_TOOL_CALL_OPEN}{payload}{PI_TOOL_CALL_CLOSE}");
+            let valid = r#"{"name":"echo","arguments":{"text":"ok"}}"#;
+            let mixed = format!("{text} {PI_TOOL_CALL_OPEN}{valid}{PI_TOOL_CALL_CLOSE}");
+            let (prose, calls) = extract_prompt_tool_calls(&mixed, &allowed);
+            assert_eq!(prose, format!("{text} "));
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].id, "pi_call_1");
+            assert_eq!(calls[0].arguments, serde_json::json!({"text": "ok"}));
+        }
+        let valid = r#"{"name":"echo","arguments":{"items":[{"text":1},{"text":2}]}}"#;
+        let call = parse_prompt_tool_call_json(valid, &allowed, 1).expect("separate objects");
+        assert_eq!(
+            call.arguments["items"],
+            serde_json::json!([{"text":1},{"text":2}])
+        );
     }
 
     #[test]
@@ -3113,6 +3157,40 @@ mod tests {
                 }
                 drop(stream);
                 assert!((budget.spent() - 0.25).abs() < f64::EPSILON);
+            }
+        });
+    }
+
+    #[test]
+    fn sparse_snapshot_usage_is_observed_and_settled_on_interruption_once() {
+        futures::executor::block_on(async {
+            for drain in [false, true] {
+                let budget = crate::cost::CostBudget::new(None, Some(5.0), 0.0).unwrap();
+                let snapshot = StreamEvent::Snapshot {
+                    partial: Arc::new(cost_message(0.25, 0)),
+                    update: crate::model::StreamUpdate::TextStart { content_index: 0 },
+                };
+                let provider = guard_with_cost_budget(
+                    spend_probe(vec![snapshot.clone(), snapshot], None),
+                    budget.clone(),
+                );
+                let mut stream = provider
+                    .stream(&Context::default(), &StreamOptions::default())
+                    .await
+                    .unwrap();
+                for _ in 0..2 {
+                    assert!(matches!(
+                        stream.next().await.unwrap().unwrap(),
+                        StreamEvent::Snapshot { .. }
+                    ));
+                    assert!((budget.snapshot().pending - 0.25).abs() < f64::EPSILON);
+                }
+                if drain {
+                    assert!(stream.next().await.is_none());
+                }
+                drop(stream);
+                assert!((budget.spent() - 0.25).abs() < f64::EPSILON);
+                assert_eq!(budget.snapshot().pending, 0.0);
             }
         });
     }

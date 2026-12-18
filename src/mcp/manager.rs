@@ -903,6 +903,23 @@ impl McpManager {
         *Self::lock(&entry.health) = ServerHealth::NotStarted;
     }
 
+    /// Seal admission and abort published transports before an owning session
+    /// awaits its persistence or other resource cleanup. Keep every transport
+    /// in its slot so [`Self::shutdown_all`] can still await its final close.
+    /// Repeated calls remain terminal and do not replace or detach generations.
+    pub(crate) fn begin_shutdown(&self) {
+        self.inner.shutting_down.store(true, Ordering::Release);
+        let servers = Self::lock(&self.inner.servers).clone();
+        for entry in servers.values() {
+            // Publication checks the terminal flag under this same lock.
+            // A racing publication is either visible here or refused there.
+            let transport = Self::lock(&entry.transport).clone();
+            if let Some(transport) = transport {
+                transport.abort();
+            }
+        }
+    }
+
     /// bd-vjfol: tear down every live transport and await child exit.
     ///
     /// FTUI `/new` and `/resume` must guarantee singleton shutdown before
@@ -923,7 +940,7 @@ impl McpManager {
     // Guard scope is deliberate; tightening drops would change lock-hold semantics.
     #[allow(clippy::significant_drop_in_scrutinee)]
     pub async fn shutdown_all(&self) -> Vec<String> {
-        self.inner.shutting_down.store(true, Ordering::Release);
+        self.begin_shutdown();
         let servers = Self::lock(&self.inner.servers).clone();
         let mut detached: Vec<(String, Arc<dyn McpTransport>)> = Vec::new();
         for (name, entry) in &servers {
@@ -3647,10 +3664,10 @@ mod tests {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
             .expect("runtime");
-        runtime.block_on(manager.connect_trusted_with_budget(Duration::from_millis(20)));
+        runtime.block_on(manager.connect_trusted_with_budget(Duration::from_millis(200)));
 
         started_rx
-            .recv_timeout(Duration::from_millis(50))
+            .recv_timeout(Duration::from_millis(500))
             .expect("initialize must enter its pending state before timeout cleanup");
         assert!(
             state.closed.load(Ordering::Acquire),

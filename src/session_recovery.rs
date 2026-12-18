@@ -105,6 +105,34 @@ pub struct AttachmentOmission {
     pub storage: &'static str,
 }
 
+/// Whether recovery can omit one incomplete JSON object at physical EOF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryTailPolicy {
+    RequireComplete,
+    AllowTornTail,
+}
+
+/// Location of the omitted final row in the original, fully hashed source.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TornTail {
+    /// One-based physical line number.
+    pub line: usize,
+    /// Zero-based offset of the first omitted byte.
+    pub byte_offset: u64,
+    pub byte_count: u64,
+}
+
+impl std::fmt::Display for TornTail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Omitted incomplete final JSON record at line {} ({} bytes starting at byte offset {}).",
+            self.line, self.byte_count, self.byte_offset
+        )
+    }
+}
+
 /// A separate inspection report. It cannot be saved or resumed as a Session.
 /// JSON serialization is a report envelope, never a replacement session JSONL.
 #[derive(Debug, Serialize)]
@@ -119,11 +147,17 @@ pub struct RecoveryReport {
     selection_source: &'static str,
     omissions: Vec<AttachmentOmission>,
     unterminated_final_row: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    torn_tail: Option<TornTail>,
     #[serde(skip)]
     active_path: Vec<usize>,
 }
 
 impl RecoveryReport {
+    pub const fn torn_tail(&self) -> Option<TornTail> {
+        self.torn_tail
+    }
+
     pub const fn header(&self) -> &Value {
         &self.header
     }
@@ -170,8 +204,19 @@ impl Session {
 /// Blocking filesystem calls cannot be preempted, but every read chunk and
 /// graph traversal checks the current owner's I/O authority and cancellation.
 pub fn recover_session_text(path: impl AsRef<Path>) -> Result<RecoveryReport> {
+    recover_session_text_with_policy(path, RecoveryTailPolicy::RequireComplete)
+}
+
+/// With `AllowTornTail`, an unterminated final object cut off at EOF can be
+/// omitted, including a UTF-8 character interrupted inside a string. The report records its location and hashes its bytes.
+/// Completed records, the graph, the saved selection, and both reads of the
+/// entire source must pass the same checks as strict recovery.
+pub fn recover_session_text_with_policy(
+    path: impl AsRef<Path>,
+    policy: RecoveryTailPolicy,
+) -> Result<RecoveryReport> {
     let owner = AgentCx::for_current_or_request();
-    recover(path.as_ref(), LIMITS, &owner, || {})
+    recover(path.as_ref(), LIMITS, &owner, policy, || {})
 }
 
 #[derive(PartialEq, Eq)]
@@ -431,11 +476,85 @@ fn graph(entries: &[RecoveredEntry], leaf: Option<&str>, owner: &AgentCx) -> Res
     Ok(path)
 }
 
+fn starts_unicode_escape(bytes: &[u8], at: usize) -> bool {
+    bytes[at..].starts_with(br"\u")
+        && bytes[..at]
+            .iter()
+            .rev()
+            .take_while(|&&byte| byte == b'\\')
+            .count()
+            .is_multiple_of(2)
+}
+
+// serde_json's slice reader reports EOF before validating any of the last
+// 0..3 digits of a Unicode escape. Check that the digits actually admit
+// a completion. A high surrogate must be followed by a low surrogate;
+// a low surrogate cannot stand alone. Completed escapes were parsed already.
+fn can_complete_final_escape(row: &[u8]) -> bool {
+    let Some(at) = (row.len().saturating_sub(5)..row.len())
+        .find(|&offset| starts_unicode_escape(row, offset))
+    else {
+        return true;
+    };
+    let digits = &row[at + 2..];
+    let mut prefix = 0_u32;
+    for &byte in digits {
+        let Some(nibble) = char::from(byte).to_digit(16) else {
+            return false;
+        };
+        prefix = (prefix << 4) | nibble;
+    }
+    let needs_low = at.checked_sub(6).is_some_and(|previous| {
+        starts_unicode_escape(row, previous)
+            && std::str::from_utf8(&row[previous + 2..at])
+                .ok()
+                .and_then(|hex| u16::from_str_radix(hex, 16).ok())
+                .is_some_and(|unit| (0xd800..=0xdbff).contains(&unit))
+    });
+    let free_bits = (4 - digits.len()) * 4;
+    let min = prefix << free_bits;
+    let max = min | ((1_u32 << free_bits) - 1);
+    if needs_low {
+        min <= 0xdfff && max >= 0xdc00
+    } else {
+        min < 0xdc00 || max > 0xdfff
+    }
+}
+
+// The strict parser has already classified this object as incomplete at EOF.
+// It can reach EOF in an unfinished string before validating its raw bytes.
+// Refuse invalid UTF-8, except for a final, interrupted Unicode scalar in
+// a string. Outside a string that scalar could never complete a JSON token.
+fn recoverable_tail_bytes(row: &[u8]) -> bool {
+    if !row.trim_ascii_start().starts_with(b"{") || !can_complete_final_escape(row) {
+        return false;
+    }
+    let Err(error) = std::str::from_utf8(row) else {
+        return true;
+    };
+    if error.error_len().is_some() {
+        return false;
+    }
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in &row[..error.valid_up_to()] {
+        if escaped {
+            escaped = false;
+        } else if byte == b'"' {
+            in_string = !in_string;
+        } else if in_string && byte == b'\\' {
+            escaped = true;
+        }
+    }
+    in_string && !escaped
+}
+
 #[allow(clippy::too_many_lines)] // Keep admission, both read passes and final verification in order.
 fn recover(
     path: &Path,
     limits: Limits,
     owner: &AgentCx,
+    policy: RecoveryTailPolicy,
     between_passes: impl FnOnce(),
 ) -> Result<RecoveryReport> {
     check_owner(owner)?;
@@ -471,6 +590,7 @@ fn recover(
         selection_source: "last_entry",
         omissions: Vec::new(),
         unterminated_final_row: !first.ends_with(b"\n"),
+        torn_tail: None,
         active_path: Vec::new(),
     };
     let mut line = 1;
@@ -487,8 +607,24 @@ fn recover(
         if report.entries.len() >= limits.entries {
             return Err(invalid("entry count limit exceeded"));
         }
-        let mut record = strict_json::parse(&row, &mut nodes)
-            .map_err(|_| invalid(format!("invalid or over-limit JSON at line {line}")))?;
+        let mut record = match strict_json::parse(&row, &mut nodes) {
+            Ok(record) => record,
+            Err(error)
+                if policy == RecoveryTailPolicy::AllowTornTail
+                    && report.unterminated_final_row
+                    && error.is_eof()
+                    && recoverable_tail_bytes(&row) =>
+            {
+                let byte_count = row.len() as u64;
+                report.torn_tail = Some(TornTail {
+                    line,
+                    byte_offset: limits.source - remaining - byte_count,
+                    byte_count,
+                });
+                break;
+            }
+            Err(_) => return Err(invalid(format!("invalid or over-limit JSON at line {line}"))),
+        };
         let id = identifier(&record["id"])?.to_string();
         let parent_id = match record.get("parentId") {
             None | Some(Value::Null) => None,

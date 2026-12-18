@@ -1,9 +1,10 @@
 //! Unit tests for the node:crypto shim (bd-1av0.3).
 //!
 //! Tests verify that `createHash`, `createHmac`, `randomUUID`, `randomBytes`,
-//! `randomInt`, `timingSafeEqual`, and `getHashes` produce output matching
-//! Node.js semantics. Crypto operations delegate to real Rust crates (sha2,
-//! sha1, md-5, hmac) via hostcalls registered on the `QuickJS` runtime.
+//! `randomInt`, `timingSafeEqual`, `getHashes`, the key-derivation callbacks,
+//! and encoded Ed25519 key generation produce output matching Node.js semantics.
+//! Crypto operations delegate to real Rust crates via hostcalls registered on
+//! the production extension runtime.
 
 mod common;
 
@@ -12,7 +13,8 @@ use pi::extensions::{
 };
 use pi::extensions_js::PiJsRuntimeConfig;
 use pi::tools::ToolRegistry;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use tracing_subscriber::layer::SubscriberExt;
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -58,7 +60,11 @@ fn load_ext(harness: &common::TestHarness, source: &str) -> ExtensionManager {
 fn crypto_ext_source(js_expr: &str) -> String {
     format!(
         r#"
-import crypto from "node:crypto";
+import crypto, {{
+  generateKeyPairSync as namedGenerateKeyPairSync,
+  getCryptoCapabilities as namedGetCryptoCapabilities,
+}} from "node:crypto";
+import {{ Buffer as NodeBuffer }} from "node:buffer";
 const {{
   createHash,
   createHmac,
@@ -70,17 +76,22 @@ const {{
   pbkdf2Sync,
   pbkdf2,
   scryptSync,
+  scrypt,
   createCipheriv,
   createDecipheriv,
   sign,
   verify,
+  generateKeyPairSync,
+  getCryptoCapabilities,
+  publicEncrypt,
+  privateDecrypt,
 }} = crypto;
 
 export default function activate(pi) {{
-  pi.on("agent_start", (event, ctx) => {{
+  pi.on("agent_start", async (event, ctx) => {{
     let result;
     try {{
-      result = String({js_expr});
+      result = String(await ({js_expr}));
     }} catch (e) {{
       result = "ERROR:" + e.message;
     }}
@@ -108,6 +119,138 @@ fn eval_crypto(js_expr: &str) -> String {
         .unwrap_or_else(|| "NO_RESPONSE".to_string())
 }
 
+/// Capture the native error reporter across the production actor thread.
+/// A thread-local subscriber would only see the test caller, not that actor.
+/// Unique sentinels keep parallel crypto tests from sharing observations.
+fn crypto_callback_errors() -> &'static Arc<Mutex<Vec<String>>> {
+    static ERRORS: OnceLock<Arc<Mutex<Vec<String>>>> = OnceLock::new();
+    ERRORS.get_or_init(|| {
+        struct Capture(Arc<Mutex<Vec<String>>>);
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if event.metadata().target() != "pijs.console"
+                    || *event.metadata().level() != tracing::Level::ERROR
+                {
+                    return;
+                }
+                struct Message(String);
+                impl tracing::field::Visit for Message {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        if field.name() == "message" {
+                            self.0 = format!("{value:?}");
+                        }
+                    }
+                }
+                let mut message = Message(String::new());
+                event.record(&mut message);
+                if message.0.contains("pi-crypto-callback-") {
+                    self.0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(message.0);
+                }
+            }
+        }
+
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(Capture(Arc::clone(&errors)));
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("install the crypto test binary's native callback error collector");
+        errors
+    })
+}
+
+/// Exercise a real asynchronous derivation, including a user callback that throws.
+fn assert_async_crypto_callback_once(name: &str, operation: &str, expected_key: Option<&str>) {
+    let errors = crypto_callback_errors();
+    let sentinel = format!("pi-crypto-callback-{name}-{}", uuid::Uuid::new_v4());
+    let sentinel_json = serde_json::to_string(&sentinel).expect("callback sentinel JSON");
+    let result = eval_crypto(&format!(
+        r#"(async () => {{
+        const events = ["before"];
+        const deliveries = [];
+        let returned = false;
+        let intercepted = 0;
+        console.error = () => {{ intercepted++; }};
+        let finish;
+        const completed = new Promise(resolve => {{ finish = resolve; }});
+        const callback = (error, value) => {{
+            events.push("callback");
+            deliveries.push({{
+                error: error == null ? null : String(error),
+                key: value === undefined ? null : value.toString("hex"),
+                afterReturn: returned,
+            }});
+            finish();
+            if (deliveries.length === 1) throw new Error({sentinel_json});
+        }};
+        const returnValue = {operation};
+        returned = true;
+        events.push("returned");
+        await completed;
+        const followup = await new Promise((resolve, reject) => {{
+            pbkdf2("password", "salt", 1, 16, "sha256", (error, value) => {{
+                if (error) reject(error);
+                else resolve(value.toString("hex"));
+            }});
+        }});
+        return JSON.stringify({{
+            events, deliveries, followup, intercepted,
+            returnedUndefined: returnValue === undefined,
+        }});
+    }})()"#,
+    ));
+    let result: serde_json::Value = serde_json::from_str(&result)
+        .unwrap_or_else(|error| panic!("{name}: invalid callback result {result:?}: {error}"));
+    assert_eq!(
+        result["events"],
+        serde_json::json!(["before", "returned", "callback"]),
+        "{name}: {result}"
+    );
+    let deliveries = result["deliveries"].as_array().expect("callback deliveries");
+    assert_eq!(deliveries.len(), 1, "{name}: {result}");
+    assert_eq!(deliveries[0]["afterReturn"], true, "{name}: {result}");
+    if let Some(key) = expected_key {
+        assert!(deliveries[0]["error"].is_null(), "{name}: {result}");
+        assert_eq!(deliveries[0]["key"], key, "{name}: {result}");
+    } else {
+        assert!(
+            deliveries[0]["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty()),
+            "{name}: {result}"
+        );
+        assert!(deliveries[0]["key"].is_null(), "{name}: {result}");
+    }
+    assert_eq!(result["returnedUndefined"], true, "{name}: {result}");
+    assert_eq!(result["intercepted"], 0, "{name}: {result}");
+    assert_eq!(
+        result["followup"], "120fb6cffcf8b32c43e7225256c4f837",
+        "a throwing {name} callback must not stall later work: {result}"
+    );
+    let errors = errors
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let observed: Vec<&String> = errors
+        .iter()
+        .filter(|message| message.contains(&sentinel))
+        .collect();
+    assert_eq!(observed.len(), 1, "{name}: host callback errors: {observed:?}");
+    assert!(
+        observed[0].contains("Crypto callback error:"),
+        "{name}: user exception must reach the native callback reporter: {observed:?}"
+    );
+}
+
 /// Evaluate the production `node:crypto` module in a bare `QuickJS` context.
 ///
 /// The full extension runtime intentionally installs non-configurable native
@@ -120,6 +263,14 @@ fn eval_crypto_without_hostcalls(js_expr: &str) -> String {
 
     context
         .with(|ctx| -> rquickjs::Result<String> {
+            let (_, buffer_evaluation) = rquickjs::Module::declare(
+                ctx.clone(),
+                "node:buffer",
+                pi::buffer_shim::NODE_BUFFER_JS,
+            )?
+            .eval()?;
+            buffer_evaluation.finish::<()>()?;
+
             let (module, evaluation) = rquickjs::Module::declare(
                 ctx.clone(),
                 "node:crypto",
@@ -130,10 +281,21 @@ fn eval_crypto_without_hostcalls(js_expr: &str) -> String {
 
             let namespace = module.namespace()?;
             let globals = ctx.globals();
-            for name in ["createHash", "randomBytes", "randomUUID", "randomInt"] {
+            for name in [
+                "createHash",
+                "randomBytes",
+                "randomUUID",
+                "randomInt",
+                "generateKeyPairSync",
+                "getCryptoCapabilities",
+                "publicEncrypt",
+                "privateDecrypt",
+            ] {
                 let function: rquickjs::Function<'_> = namespace.get(name)?;
                 globals.set(name, function)?;
             }
+            let default_export: rquickjs::Object<'_> = namespace.get("default")?;
+            globals.set("crypto", default_export)?;
 
             ctx.eval::<(), _>(format!(
                 "globalThis.__crypto_missing_hostcall_result = String({js_expr});"
@@ -684,17 +846,242 @@ fn pbkdf2_sync_accepts_digest_variants() {
 #[test]
 fn pbkdf2_async_derives_expected_key() {
     let result = eval_crypto(
-        r#"(() => {
-        let outcome = "no-callback";
+        r#"new Promise((resolve, reject) => {
         pbkdf2("password", "salt", 1000, 16, "sha256", (err, value) => {
-            outcome = err ? "threw:" + err.message : value.toString("hex");
+            if (err) reject(err);
+            else resolve(value.toString("hex"));
         });
-        return outcome;
-    })()"#,
+    })"#,
     );
     assert_eq!(
         result, "632c2812e46d4604102ba7618e9d6d7d",
         "pbkdf2 async derived key mismatch"
+    );
+}
+
+#[test]
+fn kdf_callbacks_are_deferred_once_and_report_user_exceptions() {
+    for (name, operation, key) in [
+        (
+            "pbkdf2",
+            r#"pbkdf2("password", "salt", 1, 16, "sha256", callback)"#,
+            "120fb6cffcf8b32c43e7225256c4f837",
+        ),
+        (
+            "scrypt-options",
+            r#"scrypt("password", "salt", 16, { N: 16 }, callback)"#,
+            "f876178f94837d8721ec9d794a5e6232",
+        ),
+        (
+            "scrypt-default",
+            r#"scrypt("password", "salt", 16, callback)"#,
+            "745731af4484f323968969eda289aeee",
+        ),
+    ] {
+        assert_async_crypto_callback_once(name, operation, Some(key));
+    }
+}
+
+#[test]
+fn pbkdf2_computation_failure_is_delivered_once_asynchronously() {
+    // Node accepts shake128 as a digest name, then reports its unsupported
+    // PBKDF2 computation asynchronously. Pi's native engine also cannot derive
+    // it; the specific engine error text is deliberately not part of this test.
+    assert_async_crypto_callback_once(
+        "pbkdf2-failure",
+        r#"pbkdf2("password", "salt", 1, 16, "shake128", callback)"#,
+        None,
+    );
+}
+
+#[test]
+fn callback_kdf_outlives_a_successfully_returned_event_handler() {
+    for (name, operation, key) in [
+        (
+            "pbkdf2",
+            r#"pbkdf2("password", "salt", 1000, 16, "sha256", callback)"#,
+            "632c2812e46d4604102ba7618e9d6d7d",
+        ),
+        (
+            "scrypt-options",
+            r#"scrypt("password", "salt", 16, { N: 16 }, callback)"#,
+            "f876178f94837d8721ec9d794a5e6232",
+        ),
+        (
+            "scrypt-default",
+            r#"scrypt("password", "salt", 16, callback)"#,
+            "745731af4484f323968969eda289aeee",
+        ),
+    ] {
+        let harness = common::TestHarness::new("crypto_callback_after_event");
+        let source = format!(
+            r#"
+import {{ pbkdf2, scrypt }} from "node:crypto";
+export default function activate(pi) {{
+    let calls = 0;
+    let returned = false;
+    let finish;
+    const completed = new Promise(resolve => {{ finish = resolve; }});
+    pi.on("agent_start", () => {{
+        const callback = (error, value) => {{
+            calls++;
+            finish({{
+                error: error == null ? null : String(error),
+                key: value === undefined ? null : value.toString("hex"),
+                afterReturn: returned,
+            }});
+        }};
+        const returnValue = {operation};
+        returned = true;
+        return {{ submitted: returnValue === undefined }};
+    }});
+    pi.registerCommand("crypto-completion", {{
+        handler: async () => ({{ delivery: await completed, calls }}),
+    }});
+}}
+"#
+        );
+        let manager = load_ext(&harness, &source);
+        let submitted = common::run_async({
+            let manager = manager.clone();
+            async move {
+                manager
+                    .dispatch_event_with_response(ExtensionEventName::AgentStart, None, 10_000)
+                    .await
+                    .expect("submit callback KDF from synchronous handler")
+            }
+        })
+        .expect("synchronous submission response");
+        assert_eq!(submitted["submitted"], true, "{name}: {submitted}");
+        // The first handler has returned to Rust. A fresh command must still be
+        // able to await its extension-owned request; normal return is not abort.
+        let result = common::run_async({
+            let manager = manager.clone();
+            async move {
+                manager
+                    .execute_command("crypto-completion", "", 10_000)
+                    .await
+                    .expect("observe callback from a later command")
+            }
+        });
+        assert_eq!(result["calls"], 1, "{name}: {result}");
+        assert!(result["delivery"]["error"].is_null(), "{name}: {result}");
+        assert_eq!(result["delivery"]["key"], key, "{name}: {result}");
+        assert_eq!(result["delivery"]["afterReturn"], true, "{name}: {result}");
+        common::run_async(async move {
+            assert!(manager.shutdown(std::time::Duration::from_secs(2)).await);
+        });
+    }
+}
+
+#[test]
+fn async_kdf_validation_errors_throw_without_callback_delivery() {
+    let result = eval_crypto(
+        r#"(async () => {
+        const callbacks = [];
+        const checks = [];
+        for (const [name, operation] of [
+            ["pbkdf2 iterations", cb => pbkdf2("password", "salt", 0, 16, "sha256", cb)],
+            ["pbkdf2 keylen", cb => pbkdf2("password", "salt", 1, -1, "sha256", cb)],
+            ["scrypt keylen", cb => scrypt("password", "salt", -1, cb)],
+            ["scrypt N", cb => scrypt("password", "salt", 16, { N: 3 }, cb)],
+            ["scrypt r", cb => scrypt("password", "salt", 16, { N: 16, r: -1 }, cb)],
+            ["pbkdf2 callback", () => pbkdf2("password", "salt", 1, 16, "sha256")],
+            ["scrypt callback", () => scrypt("password", "salt", 16, { N: 16 })],
+        ]) {
+            const order = ["before"];
+            let failure = null;
+            try {
+                operation(() => callbacks.push(name));
+                order.push("returned");
+            } catch (error) {
+                order.push("throw");
+                failure = String(error);
+            }
+            checks.push({ name, order, failure });
+        }
+        const followup = await new Promise((resolve, reject) => {
+            pbkdf2("password", "salt", 1, 16, "sha256", (error, key) => {
+                if (error) reject(error);
+                else resolve(key.toString("hex"));
+            });
+        });
+        return JSON.stringify({ checks, callbacks, followup });
+    })()"#,
+    );
+    let result: serde_json::Value = serde_json::from_str(&result)
+        .unwrap_or_else(|error| panic!("invalid validation result {result:?}: {error}"));
+    let checks = result["checks"].as_array().expect("validation cases");
+    assert_eq!(checks.len(), 7, "{result}");
+    for check in checks {
+        assert_eq!(check["order"], serde_json::json!(["before", "throw"]));
+        assert!(
+            check["failure"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty()),
+            "validation must synchronously throw: {check}"
+        );
+    }
+    assert_eq!(result["callbacks"], serde_json::json!([]), "{result}");
+    assert_eq!(result["followup"], "120fb6cffcf8b32c43e7225256c4f837");
+}
+
+#[test]
+fn async_kdf_requests_snapshot_buffer_views_and_options() {
+    let result = eval_crypto(
+        r#"(async () => {
+        const results = [];
+        for (const name of ["pbkdf2", "scrypt-options", "scrypt-default"]) {
+            const passwordStorage = Buffer.from("!password?");
+            const saltStorage = new Uint8Array(Buffer.from("!salt?"));
+            const password = passwordStorage.subarray(1, 9);
+            const salt = saltStorage.subarray(1, 5);
+            const options = { N: 16, r: 8, p: 1 };
+            let returnValue;
+            const completed = new Promise((resolve, reject) => {
+                const callback = (error, key) => {
+                    if (error) reject(error);
+                    else resolve(key.toString("hex"));
+                };
+                if (name === "pbkdf2") {
+                    returnValue = pbkdf2(password, salt, 1, 16, "sha256", callback);
+                } else if (name === "scrypt-options") {
+                    returnValue = scrypt(password, salt, 16, options, callback);
+                } else {
+                    returnValue = scrypt(password, salt, 16, callback);
+                }
+            });
+            passwordStorage.fill(0);
+            saltStorage.fill(0);
+            options.N = 3;
+            options.r = 0;
+            options.p = 0;
+            results.push({ name, key: await completed, returnedUndefined: returnValue === undefined });
+        }
+        return JSON.stringify(results);
+    })()"#,
+    );
+    let result: serde_json::Value = serde_json::from_str(&result)
+        .unwrap_or_else(|error| panic!("invalid input snapshot result {result:?}: {error}"));
+    assert_eq!(
+        result,
+        serde_json::json!([
+            {
+                "name": "pbkdf2",
+                "key": "120fb6cffcf8b32c43e7225256c4f837",
+                "returnedUndefined": true,
+            },
+            {
+                "name": "scrypt-options",
+                "key": "f876178f94837d8721ec9d794a5e6232",
+                "returnedUndefined": true,
+            },
+            {
+                "name": "scrypt-default",
+                "key": "745731af4484f323968969eda289aeee",
+                "returnedUndefined": true,
+            },
+        ])
     );
 }
 
@@ -955,6 +1342,321 @@ fn aes_gcm_rejects_double_final_and_missing_auth_tag() {
 }
 
 #[test]
+fn crypto_capabilities_describe_actual_provider_and_are_deeply_immutable() {
+    let result = eval_crypto(
+        r#"(() => {
+        const capabilities = namedGetCryptoCapabilities();
+        const before = JSON.stringify(capabilities);
+        const deeplyFrozen = value => value === null || typeof value !== "object" || (
+            Object.isFrozen(value) && Reflect.ownKeys(value).every(key => deeplyFrozen(value[key]))
+        );
+        const keygen = capabilities.operations.generateKeyPairSync;
+        try { keygen.supported = false; } catch (_) {}
+        try { keygen.keyTypes.push("rsa"); } catch (_) {}
+        try { keygen.publicKeyEncoding.formats.push("jwk"); } catch (_) {}
+        try { keygen.privateKeyEncoding.encrypted = true; } catch (_) {}
+        try { keygen.permissions.push("exec"); } catch (_) {}
+        try { keygen.limits.publicKeyDerBytes = 0; } catch (_) {}
+        try { capabilities.operations.publicEncrypt.supported = true; } catch (_) {}
+        return JSON.stringify({
+            capabilities,
+            deeplyFrozen: deeplyFrozen(capabilities),
+            unchanged: before === JSON.stringify(capabilities),
+            sameFunction: namedGetCryptoCapabilities === getCryptoCapabilities,
+            sameObject: capabilities === getCryptoCapabilities() &&
+                capabilities === crypto.getCryptoCapabilities(),
+        });
+    })()"#,
+    );
+    let result: serde_json::Value = serde_json::from_str(&result)
+        .unwrap_or_else(|error| panic!("invalid crypto capabilities {result:?}: {error}"));
+    for field in ["deeplyFrozen", "unchanged", "sameFunction", "sameObject"] {
+        assert_eq!(result[field], true, "{field}: {result}");
+    }
+    assert_eq!(
+        result["capabilities"],
+        serde_json::json!({
+            "schemaVersion": 1,
+            "module": "node:crypto",
+            "operations": {
+                "generateKeyPairSync": {
+                    "supported": true,
+                    "keyTypes": ["ed25519"],
+                    "publicKeyEncoding": { "type": "spki", "formats": ["pem", "der"] },
+                    "privateKeyEncoding": {
+                        "type": "pkcs8", "formats": ["pem", "der"], "encrypted": false,
+                    },
+                    "requiresExplicitEncodings": true,
+                    "keyObjects": false,
+                    "permissions": [],
+                    "limits": { "publicKeyDerBytes": 44, "privateKeyDerBytes": 48 },
+                    "code": null,
+                    "reason": null,
+                },
+                "publicEncrypt": {
+                    "supported": false,
+                    "keyTypes": [],
+                    "code": "ERR_PI_SHIM_UNSUPPORTED_OPERATION",
+                    "reason": "unsupported_operation",
+                },
+                "privateDecrypt": {
+                    "supported": false,
+                    "keyTypes": [],
+                    "code": "ERR_PI_SHIM_UNSUPPORTED_OPERATION",
+                    "reason": "unsupported_operation",
+                },
+            },
+        })
+    );
+}
+
+#[test]
+fn key_generation_rejects_unsupported_inputs_without_disclosing_them() {
+    let result = eval_crypto(
+        r#"(() => {
+        const valid = () => ({
+            publicKeyEncoding: { type: "spki", format: "pem" },
+            privateKeyEncoding: { type: "pkcs8", format: "pem" },
+        });
+        const secret = generateKeyPairSync("ed25519", valid()).privateKey;
+        const sensitive = [secret, secret.split("\n")[1]];
+        let accessorReads = 0;
+        const accessorOptions = valid();
+        Object.defineProperty(accessorOptions, "publicKeyEncoding", {
+            get() { accessorReads++; throw new Error(secret); },
+        });
+        const accessorEncoding = valid();
+        Object.defineProperty(accessorEncoding.privateKeyEncoding, "format", {
+            get() { accessorReads++; throw new Error(secret); },
+        });
+        const cases = [
+            ["rsa", "unsupported_key_type", () => generateKeyPairSync("rsa", valid())],
+            ["unknown_type", "unsupported_key_type", () => generateKeyPairSync(secret, valid())],
+            ["numeric_type", "unsupported_key_type", () => generateKeyPairSync(42, valid())],
+            ["no_options", "unsupported_options", () => generateKeyPairSync("ed25519")],
+            ["null_options", "unsupported_options", () => generateKeyPairSync("ed25519", null)],
+            ["array_options", "unsupported_options", () => generateKeyPairSync("ed25519", [])],
+            ["nonplain_options", "unsupported_options", () => generateKeyPairSync("ed25519", new Date(0))],
+            ["unknown_option", "unsupported_options", () => generateKeyPairSync("ed25519", {
+                ...valid(), passphrase: secret,
+            })],
+            ["implicit_key_object", "unsupported_options", () => generateKeyPairSync("ed25519", {
+                publicKeyEncoding: { type: "spki", format: "pem" },
+            })],
+            ["public_type", "unsupported_key_encoding", () => generateKeyPairSync("ed25519", {
+                ...valid(), publicKeyEncoding: { type: "pkcs1", format: "pem" },
+            })],
+            ["private_type", "unsupported_key_encoding", () => generateKeyPairSync("ed25519", {
+                ...valid(), privateKeyEncoding: { type: "sec1", format: "pem" },
+            })],
+            ["jwk", "unsupported_key_encoding", () => generateKeyPairSync("ed25519", {
+                ...valid(), publicKeyEncoding: { type: "spki", format: "jwk" },
+            })],
+            ["missing_format", "unsupported_key_encoding", () => generateKeyPairSync("ed25519", {
+                ...valid(), privateKeyEncoding: { type: "pkcs8" },
+            })],
+            ["encrypted_private_key", "unsupported_key_encoding", () => generateKeyPairSync("ed25519", {
+                ...valid(), privateKeyEncoding: {
+                    type: "pkcs8", format: "pem", cipher: "aes-256-cbc", passphrase: secret,
+                },
+            })],
+            ["options_accessor", "unsupported_options", () => generateKeyPairSync("ed25519", accessorOptions)],
+            ["encoding_accessor", "unsupported_key_encoding", () => generateKeyPairSync("ed25519", accessorEncoding)],
+        ];
+        const errors = cases.map(([name, expectedReason, invoke]) => {
+            try {
+                invoke();
+                return { name, expectedReason, threw: false };
+            } catch (error) {
+                return {
+                    name, expectedReason, threw: true,
+                    code: error.code, module: error.module,
+                    operation: error.operation, reason: error.reason,
+                    hasMessage: typeof error.message === "string" && error.message.length > 0,
+                    leaked: [String(error), String(error.stack), JSON.stringify(error)]
+                        .some(text => sensitive.some(part => text.includes(part))),
+                };
+            }
+        });
+        return JSON.stringify({ accessorReads, errors });
+    })()"#,
+    );
+    let result: serde_json::Value = serde_json::from_str(&result)
+        .unwrap_or_else(|error| panic!("invalid key-generation failures {result:?}: {error}"));
+    assert_eq!(result["accessorReads"], 0, "{result}");
+    let errors = result["errors"].as_array().expect("key-generation errors");
+    assert_eq!(errors.len(), 16);
+    for error in errors {
+        assert_eq!(error["threw"], true, "{error}");
+        assert_eq!(error["code"], "ERR_PI_SHIM_UNSUPPORTED_OPERATION", "{error}");
+        assert_eq!(error["module"], "node:crypto", "{error}");
+        assert_eq!(error["operation"], "generateKeyPairSync", "{error}");
+        assert_eq!(error["reason"], error["expectedReason"], "{error}");
+        assert_eq!(error["hasMessage"], true, "{error}");
+        assert_eq!(error["leaked"], false, "{error}");
+    }
+}
+
+#[test]
+fn rsa_operations_refuse_without_reading_or_disclosing_key_arguments() {
+    let result = eval_crypto(
+        r#"(() => {
+        const secret = "pi-rsa-private-key-must-not-be-read";
+        let argumentReads = 0;
+        const hostile = new Proxy({}, {
+            get() { argumentReads++; throw new Error(secret); },
+            ownKeys() { argumentReads++; throw new Error(secret); },
+            getOwnPropertyDescriptor() { argumentReads++; throw new Error(secret); },
+        });
+        const errors = ["publicEncrypt", "privateDecrypt"].map(operation => {
+            try {
+                crypto[operation](hostile, hostile);
+                return { operation, threw: false };
+            } catch (error) {
+                return {
+                    operation, reportedOperation: error.operation, threw: true,
+                    code: error.code, module: error.module, reason: error.reason,
+                    hasMessage: typeof error.message === "string" && error.message.length > 0,
+                    leaked: [String(error), String(error.stack), JSON.stringify(error)]
+                        .some(text => text.includes(secret)),
+                };
+            }
+        });
+        return JSON.stringify({ argumentReads, errors });
+    })()"#,
+    );
+    let result: serde_json::Value = serde_json::from_str(&result)
+        .unwrap_or_else(|error| panic!("invalid RSA refusal result {result:?}: {error}"));
+    assert_eq!(result["argumentReads"], 0, "{result}");
+    let errors = result["errors"].as_array().expect("RSA refusals");
+    assert_eq!(errors.len(), 2);
+    for (error, operation) in errors.iter().zip(["publicEncrypt", "privateDecrypt"]) {
+        assert_eq!(error["operation"], operation, "{error}");
+        assert_eq!(error["reportedOperation"], operation, "{error}");
+        assert_eq!(error["threw"], true, "{error}");
+        assert_eq!(error["code"], "ERR_PI_SHIM_UNSUPPORTED_OPERATION", "{error}");
+        assert_eq!(error["module"], "node:crypto", "{error}");
+        assert_eq!(error["reason"], "unsupported_operation", "{error}");
+        assert_eq!(error["hasMessage"], true, "{error}");
+        assert_eq!(error["leaked"], false, "{error}");
+    }
+}
+
+#[test]
+fn generated_ed25519_pem_and_der_pairs_round_trip_in_production_runtime() {
+    // Node v24.24.0 reference: PEM outputs are strings, DER outputs are Buffers,
+    // SPKI keys contain 44 bytes, PKCS#8 keys contain 48 bytes, and signatures
+    // contain 64 bytes. Exercise fresh pairs and negative verification controls.
+    let result = eval_crypto(
+        r#"(() => {
+        const rows = [];
+        for (const [publicFormat, privateFormat] of [
+            ["pem", "pem"], ["der", "der"], ["pem", "der"], ["der", "pem"],
+        ]) {
+            const options = {
+                publicKeyEncoding: { type: "spki", format: publicFormat },
+                privateKeyEncoding: { type: "pkcs8", format: privateFormat },
+            };
+            const pair = generateKeyPairSync("ed25519", options);
+            const other = namedGenerateKeyPairSync("ed25519", options);
+            const privateKey = privateFormat === "pem" ? pair.privateKey : {
+                key: pair.privateKey, type: "pkcs8", format: privateFormat,
+            };
+            const publicKey = publicFormat === "pem" ? pair.publicKey : {
+                key: pair.publicKey, type: "spki", format: publicFormat,
+            };
+            const wrongPublicKey = publicFormat === "pem" ? other.publicKey : {
+                key: other.publicKey, type: "spki", format: publicFormat,
+            };
+            const toDer = (value, format) => format === "der" ? value : NodeBuffer.from(
+                value.split("\n").filter(line => line && !line.startsWith("-----")).join(""),
+                "base64",
+            );
+            const data = NodeBuffer.from("pi-generated-ed25519-message");
+            const signature = sign(null, data, privateKey);
+            const modified = NodeBuffer.from(signature);
+            modified[0] ^= 1;
+            rows.push({
+                publicFormat, privateFormat,
+                publicType: typeof pair.publicKey,
+                privateType: typeof pair.privateKey,
+                publicBuffer: NodeBuffer.isBuffer(pair.publicKey),
+                privateBuffer: NodeBuffer.isBuffer(pair.privateKey),
+                publicInstance: pair.publicKey instanceof NodeBuffer,
+                privateInstance: pair.privateKey instanceof NodeBuffer,
+                publicDerLength: toDer(pair.publicKey, publicFormat).length,
+                privateDerLength: toDer(pair.privateKey, privateFormat).length,
+                publicPem: publicFormat !== "pem" || (
+                    pair.publicKey.startsWith("-----BEGIN PUBLIC KEY-----\n") &&
+                    pair.publicKey.endsWith("\n-----END PUBLIC KEY-----\n")
+                ),
+                privatePem: privateFormat !== "pem" || (
+                    pair.privateKey.startsWith("-----BEGIN PRIVATE KEY-----\n") &&
+                    pair.privateKey.endsWith("\n-----END PRIVATE KEY-----\n")
+                ),
+                signatureBytes: signature instanceof Uint8Array,
+                signatureLength: signature.length,
+                verified: verify(null, data, publicKey, signature),
+                rejectsMessage: !verify(null, NodeBuffer.from("different"), publicKey, signature),
+                rejectsSignature: !verify(null, data, publicKey, modified),
+                rejectsWrongKey: !verify(null, data, wrongPublicKey, signature),
+                distinctPublic: toDer(pair.publicKey, publicFormat).toString("hex") !==
+                    toDer(other.publicKey, publicFormat).toString("hex"),
+                distinctPrivate: toDer(pair.privateKey, privateFormat).toString("hex") !==
+                    toDer(other.privateKey, privateFormat).toString("hex"),
+            });
+        }
+        return JSON.stringify(rows);
+    })()"#,
+    );
+    let rows: serde_json::Value = serde_json::from_str(&result)
+        .unwrap_or_else(|error| panic!("invalid generated-key result {result:?}: {error}"));
+    let rows = rows.as_array().expect("generated-key results");
+    assert_eq!(rows.len(), 4);
+    for (row, (public_format, private_format)) in rows.iter().zip([
+        ("pem", "pem"),
+        ("der", "der"),
+        ("pem", "der"),
+        ("der", "pem"),
+    ]) {
+        assert_eq!(row["publicFormat"], public_format, "{row}");
+        assert_eq!(row["privateFormat"], private_format, "{row}");
+        let public_der = public_format == "der";
+        let private_der = private_format == "der";
+        assert_eq!(
+            row["publicType"],
+            if public_der { "object" } else { "string" },
+            "{row}"
+        );
+        assert_eq!(
+            row["privateType"],
+            if private_der { "object" } else { "string" },
+            "{row}"
+        );
+        assert_eq!(row["publicBuffer"], public_der, "{row}");
+        assert_eq!(row["privateBuffer"], private_der, "{row}");
+        assert_eq!(row["publicInstance"], public_der, "{row}");
+        assert_eq!(row["privateInstance"], private_der, "{row}");
+        assert_eq!(row["publicDerLength"], 44, "{row}");
+        assert_eq!(row["privateDerLength"], 48, "{row}");
+        assert_eq!(row["signatureLength"], 64, "{row}");
+        for field in [
+            "publicPem",
+            "privatePem",
+            "signatureBytes",
+            "verified",
+            "rejectsMessage",
+            "rejectsSignature",
+            "rejectsWrongKey",
+            "distinctPublic",
+            "distinctPrivate",
+        ] {
+            assert_eq!(row[field], true, "{field}: {row}");
+        }
+    }
+}
+
+#[test]
 fn sign_ed25519_pkcs8_matches_node_vector() {
     let result = eval_crypto(
         r#"(() => {
@@ -1034,6 +1736,7 @@ fn native_crypto_bridges_cannot_be_replaced_by_extension_code() {
         const names = [
           "__pi_crypto_aes_gcm_decrypt_native",
           "__pi_crypto_aes_gcm_encrypt_native",
+          "__pi_crypto_ed25519_generate_keypair_native",
           "__pi_crypto_ed25519_sign_native",
           "__pi_crypto_ed25519_verify_native",
           "__pi_crypto_hash_native",
@@ -1070,6 +1773,65 @@ fn native_crypto_bridges_cannot_be_replaced_by_extension_code() {
     assert_eq!(
         result, "true:true:true:true:true",
         "native crypto bridges must remain immutable and operational"
+    );
+}
+
+#[test]
+fn absent_key_generation_provider_is_reported_without_simulating_hostcalls() {
+    let result = eval_crypto_without_hostcalls(
+        r#"(() => {
+        const capabilities = getCryptoCapabilities();
+        const keygen = capabilities.operations.generateKeyPairSync;
+        const deeplyFrozen = value => value === null || typeof value !== "object" || (
+            Object.isFrozen(value) && Reflect.ownKeys(value).every(key => deeplyFrozen(value[key]))
+        );
+        let failure;
+        try {
+            generateKeyPairSync("ed25519", {
+                publicKeyEncoding: { type: "spki", format: "pem" },
+                privateKeyEncoding: { type: "pkcs8", format: "pem" },
+            });
+            failure = { threw: false };
+        } catch (error) {
+            failure = {
+                threw: true, code: error.code, module: error.module,
+                operation: error.operation, reason: error.reason,
+            };
+        }
+        return JSON.stringify({
+            keygen,
+            rsaSupported: capabilities.operations.publicEncrypt.supported ||
+                capabilities.operations.privateDecrypt.supported,
+            callableExport: typeof generateKeyPairSync === "function",
+            sameFunction: generateKeyPairSync === crypto.generateKeyPairSync,
+            sameObject: capabilities === crypto.getCryptoCapabilities(),
+            deeplyFrozen: deeplyFrozen(capabilities),
+            failure,
+        });
+    })()"#,
+    );
+    let result: serde_json::Value = serde_json::from_str(&result)
+        .unwrap_or_else(|error| panic!("invalid absent-provider result {result:?}: {error}"));
+    assert_eq!(result["keygen"]["supported"], false, "{result}");
+    assert_eq!(result["keygen"]["keyTypes"], serde_json::json!([]), "{result}");
+    assert_eq!(
+        result["keygen"]["code"], "ERR_PI_SHIM_UNSUPPORTED_OPERATION",
+        "{result}"
+    );
+    assert_eq!(result["keygen"]["reason"], "provider_unavailable", "{result}");
+    assert_eq!(result["rsaSupported"], false, "{result}");
+    for field in ["callableExport", "sameFunction", "sameObject", "deeplyFrozen"] {
+        assert_eq!(result[field], true, "{field}: {result}");
+    }
+    assert_eq!(
+        result["failure"],
+        serde_json::json!({
+            "threw": true,
+            "code": "ERR_PI_SHIM_UNSUPPORTED_OPERATION",
+            "module": "node:crypto",
+            "operation": "generateKeyPairSync",
+            "reason": "provider_unavailable",
+        })
     );
 }
 

@@ -14,8 +14,8 @@
 use crate::error::{Error, Result};
 use crate::http::client::{Client, effective_default_request_timeout};
 use crate::model::{
-    AssistantMessage, ContentBlock, Message, StopReason, StreamEvent, TextContent, Usage,
-    UserContent,
+    AssistantMessage, BillingUsage, ContentBlock, Message, StopReason, StreamEvent, TextContent,
+    Usage, UserContent,
 };
 use crate::models::CompatConfig;
 use crate::provider::{Context, Provider, StreamOptions};
@@ -45,6 +45,12 @@ const MAX_GITLAB_ERROR_DIAGNOSTIC_BYTES: usize = 4 * 1024;
 const MAX_GITLAB_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_GITLAB_REQUEST_TEXT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_GITLAB_CONTEXT_ITEMS: usize = 4096;
+const MAX_GITLAB_REQUEST_JSON_DEPTH: usize = 128;
+// Every serialized JSON node occupies at least one byte. This work bound
+// cannot reject a value that fits the existing request text allowance.
+const MAX_GITLAB_REQUEST_JSON_NODES: usize = MAX_GITLAB_REQUEST_TEXT_BYTES;
+const MAX_GITLAB_HEADER_BYTES: usize = 64 * 1024;
+const MAX_GITLAB_HEADER_COUNT: usize = 100;
 
 // ── Request types ────────────────────────────────────────────────
 
@@ -72,14 +78,108 @@ struct GitLabContextItem {
     content: String,
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize)]
 struct GitLabReportedUsage {
-    #[serde(default, alias = "prompt_tokens")]
+    #[serde(alias = "prompt_tokens")]
     input_tokens: u64,
-    #[serde(default, alias = "completion_tokens")]
+    #[serde(alias = "completion_tokens")]
     output_tokens: u64,
-    #[serde(default)]
-    total_tokens: u64,
+    #[serde(default, deserialize_with = "deserialize_gitlab_token_total")]
+    total_tokens: Option<u64>,
+}
+
+fn deserialize_gitlab_token_total<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    u64::deserialize(deserializer).map(Some)
+}
+
+#[derive(Default)]
+struct GitLabUsageEnvelope {
+    usage: Option<Box<serde_json::value::RawValue>>,
+    duplicate_usage: bool,
+}
+
+impl<'de> Deserialize<'de> for GitLabUsageEnvelope {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct EnvelopeVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor {
+            type Value = GitLabUsageEnvelope;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a GitLab Chat response object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut envelope = GitLabUsageEnvelope::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "usage" {
+                        if envelope.usage.is_some() {
+                            envelope.duplicate_usage = true;
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        } else {
+                            // Retain even null so a repeated key cannot erase
+                            // the earlier bill or become an omitted estimate.
+                            envelope.usage = Some(map.next_value()?);
+                        }
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(envelope)
+            }
+        }
+
+        deserializer.deserialize_map(EnvelopeVisitor)
+    }
+}
+
+/// Decode acknowledged billing independently of tool and content admission.
+/// A gateway can charge for a reply whose local tool batch must be refused.
+/// Ambiguous or malformed usage must quarantine the spend account instead of
+/// becoming a retryable response error with a fabricated zero-dollar bill.
+fn gitlab_reported_usage(text: &str) -> Option<Usage> {
+    let envelope = serde_json::from_str::<GitLabUsageEnvelope>(text).ok()?;
+    let unavailable = |reason: &str| Usage {
+        billing: Some(BillingUsage::Unavailable {
+            reason: reason.to_string(),
+        }),
+        ..Usage::default()
+    };
+    if envelope.duplicate_usage {
+        return Some(unavailable("GitLab Chat reported duplicate usage metadata"));
+    }
+    let raw = envelope.usage?;
+    if !raw.get().trim_start().starts_with('{') {
+        return Some(unavailable("GitLab Chat reported non-object token usage"));
+    }
+    // Typed decoding rejects repeated fields, including an alias paired with
+    // its canonical name, without exposing untrusted values in diagnostics.
+    let Ok(usage) = serde_json::from_str::<GitLabReportedUsage>(raw.get()) else {
+        return Some(unavailable("GitLab Chat reported invalid token usage"));
+    };
+    let Some(total) = usage.input_tokens.checked_add(usage.output_tokens) else {
+        return Some(unavailable("GitLab Chat reported overflowing token usage"));
+    };
+    if usage.total_tokens.is_some_and(|reported| reported != total) {
+        return Some(unavailable("GitLab Chat reported inconsistent token usage"));
+    }
+    Some(Usage {
+        input: usage.input_tokens,
+        output: usage.output_tokens,
+        total_tokens: total,
+        ..Usage::default()
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -106,26 +206,33 @@ struct GitLabChatResponse {
     content: String,
     #[serde(default)]
     tool_calls: Vec<GitLabReportedToolCall>,
-    #[serde(default)]
-    usage: Option<GitLabReportedUsage>,
 }
 
 struct ParsedGitLabPayload {
     text: String,
     reported_tool_calls: Vec<crate::model::ToolCall>,
-    reported_usage: Option<Usage>,
+}
+
+fn gitlab_json_response_error(error: serde_json::Error) -> Error {
+    Error::provider(
+        "gitlab",
+        format!(
+            "Invalid GitLab Chat JSON success response at line {}, column {}",
+            error.line(),
+            error.column()
+        ),
+    )
 }
 
 fn parse_gitlab_payload(
     text: &str,
     allowed_tools: &std::collections::HashSet<String>,
 ) -> Result<ParsedGitLabPayload> {
-    let value = serde_json::from_str::<serde_json::Value>(text).map_err(|err| {
-        Error::provider(
-            "gitlab",
-            format!("Invalid GitLab Chat JSON success response: {err}"),
-        )
-    })?;
+    // Check the original bytes before Value can discard a repeated field.
+    serde_json::from_str::<super::openai::UniqueToolArgumentKeys>(text)
+        .map_err(gitlab_json_response_error)?;
+    let value =
+        serde_json::from_str::<serde_json::Value>(text).map_err(gitlab_json_response_error)?;
     match value {
         serde_json::Value::String(response) => {
             if response.trim().is_empty() {
@@ -137,15 +244,13 @@ fn parse_gitlab_payload(
             Ok(ParsedGitLabPayload {
                 text: response,
                 reported_tool_calls: Vec::new(),
-                reported_usage: None,
             })
         }
         value @ serde_json::Value::Object(_) => {
-            let parsed: GitLabChatResponse = serde_json::from_value(value).map_err(|err| {
-                Error::provider(
-                    "gitlab",
-                    format!("Unsupported GitLab Chat response object: {err}"),
-                )
+            let parsed: GitLabChatResponse = serde_json::from_value(value).map_err(|_| {
+                // Type errors can quote arbitrary response strings, including
+                // echoed credentials. Keep payload values out of diagnostics.
+                Error::provider("gitlab", "Unsupported GitLab Chat response object")
             })?;
             let response_text = if parsed.response.trim().is_empty() {
                 parsed.content
@@ -168,10 +273,10 @@ fn parse_gitlab_payload(
                 };
                 let args = match tc.arguments {
                     val @ serde_json::Value::Object(_) => val,
-                    serde_json::Value::String(raw) => serde_json::from_str(&raw)
-                        .ok()
-                        .filter(serde_json::Value::is_object)
-                        .ok_or_else(invalid_arguments)?,
+                    serde_json::Value::String(raw) if !raw.trim().is_empty() => {
+                        super::openai::parse_final_tool_arguments(&raw)
+                            .map_err(|_| invalid_arguments())?
+                    }
                     _ => return Err(invalid_arguments()),
                 };
                 reported_tool_calls.push(crate::model::ToolCall {
@@ -191,23 +296,9 @@ fn parse_gitlab_payload(
                     "GitLab Chat returned an empty success response",
                 ));
             }
-            let reported_usage = parsed.usage.map(|u| {
-                let total = if u.total_tokens > 0 {
-                    u.total_tokens
-                } else {
-                    u.input_tokens.saturating_add(u.output_tokens)
-                };
-                Usage {
-                    input: u.input_tokens,
-                    output: u.output_tokens,
-                    total_tokens: total,
-                    ..Usage::default()
-                }
-            });
             Ok(ParsedGitLabPayload {
                 text: response_text,
                 reported_tool_calls,
-                reported_usage,
             })
         }
         _ => Err(Error::provider(
@@ -389,7 +480,8 @@ fn redacted_gitlab_error_body(
         push_error_secret(
             &mut secrets,
             value,
-            name.eq_ignore_ascii_case("authorization"),
+            name.eq_ignore_ascii_case("authorization")
+                || name.eq_ignore_ascii_case("proxy-authorization"),
         );
     }
     let secret_refs = secrets.iter().map(String::as_str).collect::<Vec<_>>();
@@ -441,7 +533,14 @@ fn text_block_bytes<'a>(blocks: impl Iterator<Item = &'a ContentBlock>) -> usize
     for block in blocks {
         let len = match block {
             ContentBlock::Text(text) => text.text.len(),
-            ContentBlock::Media(media) => media.placeholder().len(),
+            ContentBlock::Media(media) => "[media omitted: "
+                .len()
+                .saturating_add(media.name.as_deref().unwrap_or("unnamed").len())
+                .saturating_add(", ".len())
+                .saturating_add(media.mime_type.len())
+                .saturating_add(", ".len())
+                .saturating_add(crate::model::format_media_size(media.decoded_size_bytes()).len())
+                .saturating_add("]".len()),
             _ => continue,
         };
         if text_blocks > 0 {
@@ -471,6 +570,188 @@ fn charge_request_text(total: &mut usize, bytes: usize) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Count the serialized form without first allocating it. The surrounding
+/// request shares this budget with ordinary text and framing.
+struct RequestTextCounter<'a> {
+    total: &'a mut usize,
+    exceeded: bool,
+}
+
+impl std::io::Write for RequestTextCounter<'_> {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        if buffer.len() > MAX_GITLAB_REQUEST_TEXT_BYTES.saturating_sub(*self.total) {
+            self.exceeded = true;
+            return Err(std::io::Error::other(
+                "GitLab request text exceeds configured limit",
+            ));
+        }
+        *self.total += buffer.len();
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn charge_request_json<T: Serialize + ?Sized>(total: &mut usize, value: &T) -> Result<()> {
+    let mut writer = RequestTextCounter {
+        total,
+        exceeded: false,
+    };
+    if let Err(err) = serde_json::to_writer(&mut writer, value) {
+        if writer.exceeded {
+            return Err(Error::provider(
+                "gitlab",
+                format!(
+                    "GitLab Chat request text exceeds the {MAX_GITLAB_REQUEST_TEXT_BYTES}-byte limit"
+                ),
+            ));
+        }
+        return Err(Error::provider(
+            "gitlab",
+            format!("Failed to serialize request text: {err}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Programmatically supplied schemas and arguments need not have passed
+/// serde_json's deserialization depth guard. Inspect borrowed nodes before
+/// recursive serialization or cloning; this traversal is itself depth bounded.
+fn validate_request_json_shape(
+    value: &serde_json::Value,
+    depth: usize,
+    remaining_nodes: &mut usize,
+) -> Result<()> {
+    if depth > MAX_GITLAB_REQUEST_JSON_DEPTH {
+        return Err(Error::provider(
+            "gitlab",
+            format!(
+                "GitLab Chat request exceeds the {MAX_GITLAB_REQUEST_JSON_DEPTH}-level JSON nesting limit"
+            ),
+        ));
+    }
+    *remaining_nodes = remaining_nodes.checked_sub(1).ok_or_else(|| {
+        Error::provider(
+            "gitlab",
+            format!(
+                "GitLab Chat request exceeds the {MAX_GITLAB_REQUEST_JSON_NODES}-node JSON limit"
+            ),
+        )
+    })?;
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                validate_request_json_shape(item, depth + 1, remaining_nodes)?;
+            }
+        }
+        serde_json::Value::Object(fields) => {
+            for item in fields.values() {
+                validate_request_json_shape(item, depth + 1, remaining_nodes)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn charge_prompt_tool_instructions(
+    total: &mut usize,
+    tools: &[crate::provider::ToolDef],
+    remaining_nodes: &mut usize,
+) -> Result<()> {
+    if tools.is_empty() {
+        return Ok(());
+    }
+    #[derive(Serialize)]
+    struct BorrowedTool<'a> {
+        description: &'a str,
+        name: &'a str,
+        parameters: &'a serde_json::Value,
+    }
+
+    charge_request_text(
+        total,
+        crate::provider::PROMPT_TOOL_INSTRUCTIONS_OVERHEAD_BYTES + 2,
+    )?;
+    for (index, tool) in tools.iter().enumerate() {
+        if index > 0 {
+            charge_request_text(total, 1)?;
+        }
+        validate_request_json_shape(&tool.parameters, 0, remaining_nodes)?;
+        charge_request_json(
+            total,
+            &BorrowedTool {
+                description: &tool.description,
+                name: &tool.name,
+                parameters: &tool.parameters,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn charge_assistant_text(
+    total: &mut usize,
+    assistant: &AssistantMessage,
+    remaining_nodes: &mut usize,
+) -> Result<()> {
+    let mut has_part = false;
+    for block in &assistant.content {
+        let included = match block {
+            ContentBlock::Text(text) => !text.text.trim().is_empty(),
+            ContentBlock::ToolCall(_) => true,
+            _ => false,
+        };
+        if !included {
+            continue;
+        }
+        charge_request_text(total, if has_part { 1 } else { "[Assistant]: ".len() })?;
+        has_part = true;
+        match block {
+            ContentBlock::Text(text) => charge_request_text(total, text.text.len())?,
+            ContentBlock::ToolCall(call) => {
+                validate_request_json_shape(&call.arguments, 0, remaining_nodes)?;
+                charge_request_text(
+                    total,
+                    crate::provider::PI_TOOL_CALL_OPEN.len()
+                        + r#"{"id":,"name":,"arguments":}"#.len()
+                        + crate::provider::PI_TOOL_CALL_CLOSE.len(),
+                )?;
+                charge_request_json(total, &call.id)?;
+                charge_request_json(total, &call.name)?;
+                charge_request_json(total, &call.arguments)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn charge_tool_result_text(
+    total: &mut usize,
+    tool_result: &crate::model::ToolResultMessage,
+) -> Result<()> {
+    charge_request_text(
+        total,
+        "[ToolResult id="
+            .len()
+            .saturating_add(tool_result.tool_call_id.len())
+            .saturating_add(" name=".len())
+            .saturating_add(tool_result.tool_name.len())
+            .saturating_add(" is_error=".len())
+            .saturating_add(if tool_result.is_error { 4 } else { 5 })
+            .saturating_add("]: ".len())
+            .saturating_add(text_block_bytes(
+                tool_result
+                    .content
+                    .iter()
+                    .filter(|block| matches!(block, ContentBlock::Text(_))),
+            )),
+    )
 }
 
 fn push_context_item(
@@ -550,8 +831,7 @@ pub struct GitLabProvider {
     base_url: String,
     /// Provider name for event attribution.
     provider_name: String,
-    /// Compatibility overrides (unused for GitLab but kept for interface consistency).
-    #[allow(dead_code)]
+    /// Catalog headers used by self-hosted GitLab and authenticated gateways.
     compat: Option<CompatConfig>,
 }
 
@@ -585,7 +865,7 @@ impl GitLabProvider {
         self
     }
 
-    /// Attach compatibility overrides.
+    /// Attach catalog request headers.
     #[must_use]
     pub fn with_compat(mut self, compat: Option<CompatConfig>) -> Self {
         self.compat = compat;
@@ -599,6 +879,54 @@ impl GitLabProvider {
         self
     }
 
+    fn request_headers(
+        &self,
+        options: &StreamOptions,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let compatibility = self
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.custom_headers.as_ref());
+        let mut bytes = 0usize;
+        for layer in compatibility
+            .into_iter()
+            .chain(std::iter::once(&options.headers))
+        {
+            if layer.len() > MAX_GITLAB_HEADER_COUNT {
+                return Err(Error::config(
+                    "GitLab custom headers exceed the header count limit",
+                ));
+            }
+            for (name, value) in layer {
+                bytes = bytes.saturating_add(name.len()).saturating_add(value.len());
+                if bytes > MAX_GITLAB_HEADER_BYTES {
+                    return Err(Error::config(
+                        "GitLab custom headers exceed the 64 KiB byte limit",
+                    ));
+                }
+            }
+        }
+        let headers =
+            super::resolve_request_headers(compatibility, &options.headers, &["authorization"])?;
+        for (name, value) in &headers {
+            // The adapter owns the JSON body and the configured endpoint.
+            // Caller headers may not redefine their routing or wire framing.
+            let valid = match name.as_str() {
+                "content-type" => value.split(';').next().is_some_and(|media_type| {
+                    media_type.trim().eq_ignore_ascii_case("application/json")
+                }),
+                "content-length" | "transfer-encoding" | "content-encoding" | "host" => false,
+                _ => true,
+            };
+            if !valid {
+                return Err(Error::config(format!(
+                    "GitLab request header {name:?} conflicts with the configured endpoint or JSON framing"
+                )));
+            }
+        }
+        Ok(headers)
+    }
+
     /// Build the chat completions URL.
     fn chat_url(&self) -> String {
         let base = self.base_url.trim_end_matches('/');
@@ -608,20 +936,22 @@ impl GitLabProvider {
     /// Build a GitLab Chat request from the agent context.
     #[allow(clippy::too_many_lines)]
     pub fn build_request(context: &Context<'_>) -> Result<GitLabChatRequest> {
-        let (primary_index, primary_user) = context
+        let primary_index = context
             .messages
             .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, message)| {
-                if let Message::User(user) = message {
-                    Some((index, user))
-                } else {
-                    None
-                }
+            .rposition(|msg| match msg {
+                Message::User(_) => true,
+                Message::Custom(custom) => !custom.content.trim().is_empty(),
+                _ => false,
             })
             .ok_or_else(|| Error::provider("gitlab", "GitLab Chat requires a user text message"))?;
-        if let UserContent::Blocks(blocks) = &primary_user.content
+        // An appended extension instruction must not turn an unsupported user
+        // attachment into silently discarded history.
+        let latest_user_input = context.messages.iter().rev().find_map(|msg| match msg {
+            Message::User(user) => Some(&user.content),
+            _ => None,
+        });
+        if let Some(UserContent::Blocks(blocks)) = latest_user_input
             && blocks
                 .iter()
                 .any(|block| !matches!(block, ContentBlock::Text(_)))
@@ -632,21 +962,11 @@ impl GitLabProvider {
             ));
         }
         let mut request_text_bytes = 0usize;
-        charge_request_text(
-            &mut request_text_bytes,
-            user_content_text_bytes(&primary_user.content),
-        )?;
+        let mut remaining_json_nodes = MAX_GITLAB_REQUEST_JSON_NODES;
         let has_trailing_tool_turns = context.messages[primary_index + 1..]
             .iter()
             .any(|msg| matches!(msg, Message::Assistant(_) | Message::ToolResult(_)));
-        let user_text = user_content_text(&primary_user.content);
-        if user_text.trim().is_empty() {
-            return Err(Error::provider(
-                "gitlab",
-                "GitLab Chat requires non-empty text in the latest user message",
-            ));
-        }
-
+        let mut primary_text = None;
         let mut additional_context = Vec::new();
 
         if let Some(system) = &context.system_prompt {
@@ -665,9 +985,13 @@ impl GitLabProvider {
         }
 
         if !context.tools.is_empty() {
+            charge_prompt_tool_instructions(
+                &mut request_text_bytes,
+                &context.tools,
+                &mut remaining_json_nodes,
+            )?;
             let tool_instructions =
                 crate::provider::format_prompt_tool_instructions(&context.tools);
-            charge_request_text(&mut request_text_bytes, tool_instructions.len())?;
             push_context_item(
                 &mut additional_context,
                 GitLabContextItem {
@@ -678,32 +1002,28 @@ impl GitLabProvider {
             )?;
         }
 
-        let history_end = if has_trailing_tool_turns {
-            context.messages.len()
-        } else {
-            primary_index
-        };
-
-        for (i, msg) in context.messages[..history_end].iter().enumerate() {
-            match msg {
-                Message::User(user_msg) => {
-                    let text = user_content_text(&user_msg.content);
-                    if !text.trim().is_empty() {
-                        let rendered = format!("[User]: {text}");
-                        if i != primary_index {
-                            charge_request_text(&mut request_text_bytes, rendered.len())?;
-                        }
-                        push_context_item(
-                            &mut additional_context,
-                            GitLabContextItem {
-                                category: "file".to_string(),
-                                id: format!("message-{i}"),
-                                content: rendered,
-                            },
-                        )?;
+        for (i, msg) in context.messages.iter().enumerate() {
+            let text = match msg {
+                Message::User(user) => {
+                    charge_request_text(
+                        &mut request_text_bytes,
+                        user_content_text_bytes(&user.content),
+                    )?;
+                    user_content_text(&user.content)
+                }
+                Message::Custom(custom) => {
+                    if custom.content.trim().is_empty() {
+                        continue;
                     }
+                    charge_request_text(&mut request_text_bytes, custom.content.len())?;
+                    custom.content.clone()
                 }
                 Message::Assistant(asst_msg) => {
+                    charge_assistant_text(
+                        &mut request_text_bytes,
+                        asst_msg,
+                        &mut remaining_json_nodes,
+                    )?;
                     let mut parts = Vec::new();
                     for block in &asst_msg.content {
                         match block {
@@ -729,7 +1049,6 @@ impl GitLabProvider {
                     let text = parts.join("\n");
                     if !text.trim().is_empty() {
                         let rendered = format!("[Assistant]: {text}");
-                        charge_request_text(&mut request_text_bytes, rendered.len())?;
                         push_context_item(
                             &mut additional_context,
                             GitLabContextItem {
@@ -739,8 +1058,10 @@ impl GitLabProvider {
                             },
                         )?;
                     }
+                    continue;
                 }
                 Message::ToolResult(tool_result) => {
+                    charge_tool_result_text(&mut request_text_bytes, tool_result)?;
                     let body = tool_result
                         .content
                         .iter()
@@ -754,7 +1075,6 @@ impl GitLabProvider {
                         "[ToolResult id={} name={} is_error={}]: {}",
                         tool_result.tool_call_id, tool_result.tool_name, tool_result.is_error, body
                     );
-                    charge_request_text(&mut request_text_bytes, rendered.len())?;
                     push_context_item(
                         &mut additional_context,
                         GitLabContextItem {
@@ -763,17 +1083,37 @@ impl GitLabProvider {
                             content: rendered,
                         },
                     )?;
+                    continue;
                 }
-                Message::Custom(_) => {}
+            };
+            if text.trim().is_empty() {
+                if i == primary_index {
+                    return Err(Error::provider(
+                        "gitlab",
+                        "GitLab Chat requires non-empty text in the latest user message",
+                    ));
+                }
+            } else if i == primary_index && !has_trailing_tool_turns {
+                primary_text = Some(text);
+            } else {
+                charge_request_text(&mut request_text_bytes, "[User]: ".len())?;
+                push_context_item(
+                    &mut additional_context,
+                    GitLabContextItem {
+                        category: "file".to_string(),
+                        id: format!("message-{i}"),
+                        content: format!("[User]: {text}"),
+                    },
+                )?;
             }
         }
 
-        let content = if has_trailing_tool_turns {
+        let content = if let Some(text) = primary_text {
+            text
+        } else {
             let continuation = "Continue solving the user's request using the tool execution results in additional_context. Emit <pi_tool_call> if another tool step is required, or provide the final answer.".to_string();
             charge_request_text(&mut request_text_bytes, continuation.len())?;
             continuation
-        } else {
-            user_text
         };
 
         Ok(GitLabChatRequest {
@@ -797,17 +1137,64 @@ impl GitLabProvider {
         context: &Context<'_>,
         options: &StreamOptions,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>> {
+        let url = self.chat_url();
+        let mut headers = self.request_headers(options)?;
+        headers
+            .entry("content-type".to_string())
+            .or_insert_with(|| "application/json".to_string());
+        headers
+            .entry("accept".to_string())
+            .or_insert_with(|| "application/json".to_string());
+        let header_bytes = headers.iter().fold(0usize, |bytes, (name, value)| {
+            bytes.saturating_add(name.len()).saturating_add(value.len())
+        });
+        if headers.len() > MAX_GITLAB_HEADER_COUNT || header_bytes > MAX_GITLAB_HEADER_BYTES {
+            return Err(Error::config(
+                "GitLab effective headers exceed the count or 64 KiB byte limit",
+            ));
+        }
+        // A configured Authorization header is a complete credential. Do not
+        // require, resolve or validate an unused fallback token.
+        let api_key = if headers.contains_key("authorization") {
+            None
+        } else {
+            Some(
+                options
+                    .api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        Error::auth(
+                            "GitLab API token or Authorization header is required. Set GITLAB_TOKEN or GITLAB_API_KEY environment variable.",
+                        )
+                    })?,
+            )
+        };
+        if let Some(api_key) = api_key {
+            let fallback_header_bytes = "authorization"
+                .len()
+                .saturating_add("Bearer ".len())
+                .saturating_add(api_key.len());
+            if headers.len() >= MAX_GITLAB_HEADER_COUNT
+                || header_bytes.saturating_add(fallback_header_bytes) > MAX_GITLAB_HEADER_BYTES
+            {
+                return Err(Error::config(
+                    "GitLab credential exceeds the effective header count or byte limit",
+                ));
+            }
+            headers.insert("authorization".to_string(), format!("Bearer {api_key}"));
+        }
+        // Validate every effective header before cloning the conversation or
+        // invoking a request hook. Invalid gateway configuration has no I/O.
+        let mut request = self.client.post(&url);
+        for (key, value) in &headers {
+            request = request.try_header(key, value)?;
+        }
+
         let request_body = Self::build_request(context)?;
         let original_body_bytes = serialize_request_bounded(&request_body)?;
         let original_body_len = original_body_bytes.len();
-        let url = self.chat_url();
-
-        let api_key = options.api_key.as_deref().ok_or_else(|| {
-            Error::auth(
-                "GitLab API token is required. Set GITLAB_TOKEN or GITLAB_API_KEY environment variable.",
-            )
-        })?;
-
         let rewritten_body = super::offer_before_provider_request(
             options,
             self.name(),
@@ -823,18 +1210,6 @@ impl GitLabProvider {
         } else {
             original_body_bytes
         };
-
-        let mut request = self
-            .client
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .try_header("Authorization", format!("Bearer {api_key}"))?;
-
-        // Add any custom headers from options.
-        for (key, value) in &options.headers {
-            request = request.try_header(key, value)?;
-        }
 
         let response = Box::pin(request.body(body_bytes).send())
             .await
@@ -853,11 +1228,21 @@ impl GitLabProvider {
         })?;
 
         if !(200..300).contains(&status) {
-            let body = redacted_gitlab_error_body(&text, api_key, &options.headers);
+            let body = redacted_gitlab_error_body(&text, api_key.unwrap_or_default(), &headers);
             return Err(Error::provider(
                 "gitlab",
                 format!("GitLab API error (HTTP {status}): {body}"),
             ));
+        }
+
+        let mut reported_usage = gitlab_reported_usage(&text);
+        if let Some(usage) = &mut reported_usage {
+            if let Some(observer) = &options.usage_observer {
+                observer.observe_authoritative(usage)?;
+            }
+            if let Some(BillingUsage::Unavailable { reason }) = &usage.billing {
+                return Err(Error::provider("gitlab", reason));
+            }
         }
 
         // GitLab documents a JSON string response. Wrapper tolerance remains
@@ -901,13 +1286,14 @@ impl GitLabProvider {
             .unwrap_or(u64::MAX)
             .div_ceil(4)
             .max(1);
-        let mut usage = parsed.reported_usage.unwrap_or_else(|| Usage {
+        let estimated_usage = reported_usage.is_none();
+        let mut usage = reported_usage.unwrap_or_else(|| Usage {
             input: estimated_input,
             output: estimated_output,
             total_tokens: estimated_input.saturating_add(estimated_output),
             ..Usage::default()
         });
-        if let Some(observer) = &options.usage_observer {
+        if estimated_usage && let Some(observer) = &options.usage_observer {
             observer.observe_authoritative(&mut usage)?;
         }
 
@@ -1021,8 +1407,12 @@ mod tests {
 
     // Ownership is part of the call contract here: consuming the listener
     // closes it after the single accepted connection.
-    #[allow(clippy::needless_pass_by_value)]
     fn accept_test_request(listener: TcpListener) -> std::net::TcpStream {
+        capture_test_request(listener).0
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    fn capture_test_request(listener: TcpListener) -> (std::net::TcpStream, Vec<u8>) {
         listener
             .set_nonblocking(true)
             .expect("set nonblocking listener");
@@ -1073,7 +1463,7 @@ mod tests {
             assert!(read > 0, "request body ended early");
             request.extend_from_slice(&chunk[..read]);
         }
-        socket
+        (socket, request)
     }
 
     fn stream_tool_response(
@@ -1129,6 +1519,62 @@ mod tests {
             description: "Test tool".to_string(),
             parameters: serde_json::json!({"type": "object"}),
         }
+    }
+
+    fn gitlab_fixture_entry(base_url: String) -> crate::models::ModelEntry {
+        crate::models::ModelEntry {
+            model: crate::provider::Model {
+                id: "gitlab-duo-chat".to_string(),
+                name: "GitLab native fixture".to_string(),
+                api: "gitlab-chat".to_string(),
+                provider: "gitlab".to_string(),
+                base_url,
+                reasoning: false,
+                input: vec![crate::provider::InputType::Text],
+                cost: crate::provider::ModelCost {
+                    input: 1_000_000.0,
+                    output: 1_000_000.0,
+                    ..crate::provider::ModelCost::default()
+                },
+                context_window: 32_768,
+                max_tokens: 4096,
+                headers: std::collections::HashMap::new(),
+            },
+            api_key: None,
+            headers: std::collections::HashMap::new(),
+            auth_header: true,
+            compat: None,
+            oauth_config: None,
+        }
+    }
+
+    fn metered_gitlab_fixture(
+        body: String,
+    ) -> (
+        std::sync::Arc<dyn Provider>,
+        crate::cost::CostBudget,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind GitLab billing fixture");
+        let address = listener.local_addr().expect("billing fixture address");
+        let server = std::thread::spawn(move || {
+            let mut socket = accept_test_request(listener);
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .expect("write GitLab billing response");
+        });
+        let entry = gitlab_fixture_entry(format!("http://{address}"));
+        let provider = crate::providers::create_provider(&entry, None).expect("catalog provider");
+        let budget = crate::cost::CostBudget::new(None, Some(11.0), 0.0).expect("cost budget");
+        (
+            crate::provider::guard_with_cost_budget(provider, budget.clone()),
+            budget,
+            server,
+        )
     }
 
     fn run_stream_bounded(
@@ -1239,6 +1685,82 @@ mod tests {
         assert_eq!(req.content, "Tell me more.");
         // Should have 2 context items: first user msg + assistant response.
         assert_eq!(req.additional_context.len(), 2);
+    }
+
+    #[test]
+    fn custom_inputs_reach_gitlab_as_user_text_in_transcript_order() {
+        let custom = |content: &str| {
+            Message::Custom(crate::model::CustomMessage {
+                content: content.into(),
+                custom_type: "extension-event".into(),
+                display: false,
+                details: Some(serde_json::json!({"private": "host-only"})),
+                timestamp: 0,
+            })
+        };
+        let ctx = Context::owned(None, vec![custom("extension prompt")], Vec::new());
+        let request = GitLabProvider::build_request(&ctx).expect("custom-only turn");
+        assert_eq!(request.content, "extension prompt");
+        assert!(request.additional_context.is_empty());
+
+        let mut messages = vec![
+            custom("earlier extension input"),
+            Message::User(UserMessage {
+                content: UserContent::Text("original task".into()),
+                timestamp: 0,
+            }),
+            custom("correct the interrupted draft"),
+        ];
+        let ctx = Context::owned(Some("system".into()), messages.clone(), Vec::new());
+        let request = GitLabProvider::build_request(&ctx).expect("retry turn");
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            serde_json::json!({
+                "content": "correct the interrupted draft",
+                "with_clean_history": true,
+                "additional_context": [
+                    {"category": "file", "id": "system-prompt", "content": "[System]: system"},
+                    {"category": "file", "id": "message-0", "content": "[User]: earlier extension input"},
+                    {"category": "file", "id": "message-1", "content": "[User]: original task"}
+                ]
+            }),
+        );
+
+        messages.push(Message::tool_result(crate::model::ToolResultMessage {
+            tool_call_id: "id".into(),
+            tool_name: "read".into(),
+            content: vec![ContentBlock::Text(TextContent::new("file contents"))],
+            details: None,
+            is_error: false,
+            timestamp: 0,
+        }));
+        let ctx = Context::owned(None, messages, Vec::new());
+        let request = GitLabProvider::build_request(&ctx).expect("tool continuation");
+        assert!(request.content.starts_with("Continue solving"));
+        assert_eq!(request.additional_context.len(), 4);
+        assert_eq!(
+            request.additional_context[2].content,
+            "[User]: correct the interrupted draft"
+        );
+        assert!(
+            request.additional_context[3]
+                .content
+                .ends_with("file contents")
+        );
+    }
+
+    #[test]
+    fn gitlab_custom_inputs_share_the_request_text_limit() {
+        let oversized = Message::Custom(crate::model::CustomMessage {
+            content: "x".repeat(MAX_GITLAB_REQUEST_TEXT_BYTES + 1),
+            custom_type: "extension-event".into(),
+            display: true,
+            details: None,
+            timestamp: 0,
+        });
+        let ctx = Context::owned(None, vec![oversized], Vec::new());
+        let error = GitLabProvider::build_request(&ctx).expect_err("oversized custom input");
+        assert!(error.to_string().contains("byte limit"));
     }
 
     #[test]
@@ -1475,6 +1997,310 @@ mod tests {
         assert!(diagnostic.contains(r"\u{2029}"));
     }
 
+    fn preflight_assistant(content: Vec<ContentBlock>) -> AssistantMessage {
+        AssistantMessage {
+            content,
+            api: "gitlab-chat".to_string(),
+            provider: "gitlab".to_string(),
+            model: "model".to_string(),
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            stop_details: None,
+            error_message: None,
+            timestamp: 0,
+        }
+    }
+
+    fn nested_request_json(depth: usize) -> serde_json::Value {
+        let mut value = serde_json::json!({});
+        for _ in 0..depth {
+            value = serde_json::Value::Object(serde_json::Map::from_iter([(
+                "child".to_string(),
+                value,
+            )]));
+        }
+        value
+    }
+
+    #[test]
+    fn test_gitlab_tool_preflight_matches_escaped_catalog_and_exact_limit() {
+        let tools = vec![
+            ToolDef {
+                name: "echo\"\n🦀".to_string(),
+                description: "quoted \"value\"\t\\\u{0}".to_string(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {"text": {"enum": ["é", "\u{1f}", "line\nbreak"]}},
+                    "required": ["text"]
+                }),
+            },
+            tool_definition("second"),
+        ];
+        let rendered = crate::provider::format_prompt_tool_instructions(&tools);
+        let mut total = 0;
+        let mut nodes = MAX_GITLAB_REQUEST_JSON_NODES;
+        charge_prompt_tool_instructions(&mut total, &tools, &mut nodes).expect("count catalog");
+        assert_eq!(total, rendered.len());
+
+        let mut exact = MAX_GITLAB_REQUEST_TEXT_BYTES - rendered.len();
+        charge_prompt_tool_instructions(&mut exact, &tools, &mut nodes)
+            .expect("exact shared text limit");
+        assert_eq!(exact, MAX_GITLAB_REQUEST_TEXT_BYTES);
+        let mut over = MAX_GITLAB_REQUEST_TEXT_BYTES - rendered.len() + 1;
+        let error = charge_prompt_tool_instructions(&mut over, &tools, &mut nodes)
+            .expect_err("escaped catalog must share the remaining request budget");
+        assert!(error.to_string().contains("request text exceeds"));
+        let mut empty = MAX_GITLAB_REQUEST_TEXT_BYTES;
+        charge_prompt_tool_instructions(&mut empty, &[], &mut nodes)
+            .expect("no tools add no framing");
+        assert_eq!(empty, MAX_GITLAB_REQUEST_TEXT_BYTES);
+    }
+
+    #[test]
+    fn test_gitlab_history_preflight_matches_rendered_text_and_exact_limit() {
+        let assistant = preflight_assistant(vec![
+            ContentBlock::Text(TextContent::new(" \n\t ")),
+            ContentBlock::Text(TextContent::new("preface\n🦀")),
+            ContentBlock::ToolCall(crate::model::ToolCall {
+                id: "call\"\n".to_string(),
+                name: "echo\\name".to_string(),
+                arguments: serde_json::json!({"text": "\u{0}\té", "nested": [true, null]}),
+                thought_signature: None,
+            }),
+            ContentBlock::Text(TextContent::new("tail")),
+        ]);
+        for is_error in [false, true] {
+            let result = crate::model::ToolResultMessage {
+                tool_call_id: "call\"\n".to_string(),
+                tool_name: "echo\\name".to_string(),
+                content: vec![
+                    ContentBlock::Text(TextContent::new("")),
+                    ContentBlock::Image(ImageContent {
+                        data: "ignored".to_string(),
+                        mime_type: "image/png".to_string(),
+                    }),
+                    ContentBlock::Text(TextContent::new("line\n🦀")),
+                    ContentBlock::Text(TextContent::new("")),
+                ],
+                details: None,
+                is_error,
+                timestamp: 0,
+            };
+            let context = Context::owned(
+                None,
+                vec![
+                    Message::User(UserMessage {
+                        content: UserContent::Text("hello".to_string()),
+                        timestamp: 0,
+                    }),
+                    Message::assistant(assistant.clone()),
+                    Message::tool_result(result.clone()),
+                ],
+                Vec::new(),
+            );
+            let request = GitLabProvider::build_request(&context).expect("valid history");
+            let assistant_bytes = request.additional_context[1].content.len();
+            let result_bytes = request.additional_context[2].content.len();
+
+            let mut counted = 0;
+            let mut nodes = MAX_GITLAB_REQUEST_JSON_NODES;
+            charge_assistant_text(&mut counted, &assistant, &mut nodes).expect("count assistant");
+            assert_eq!(counted, assistant_bytes);
+            charge_tool_result_text(&mut counted, &result).expect("count tool result");
+            assert_eq!(counted, assistant_bytes + result_bytes);
+
+            let mut exact = MAX_GITLAB_REQUEST_TEXT_BYTES - assistant_bytes - result_bytes;
+            charge_assistant_text(&mut exact, &assistant, &mut nodes).expect("admit assistant");
+            charge_tool_result_text(&mut exact, &result).expect("exact result limit");
+            assert_eq!(exact, MAX_GITLAB_REQUEST_TEXT_BYTES);
+            let error = charge_tool_result_text(&mut exact, &result)
+                .expect_err("the next result must not allocate beyond the shared limit");
+            assert!(error.to_string().contains("request text exceeds"));
+        }
+    }
+
+    #[test]
+    fn test_gitlab_programmatic_json_depth_and_node_limits_precede_serialization() {
+        let accepted = nested_request_json(MAX_GITLAB_REQUEST_JSON_DEPTH);
+        let mut remaining = MAX_GITLAB_REQUEST_JSON_NODES;
+        validate_request_json_shape(&accepted, 0, &mut remaining).expect("exact nesting limit");
+        let too_deep = nested_request_json(MAX_GITLAB_REQUEST_JSON_DEPTH + 1);
+        let error = validate_request_json_shape(&too_deep, 0, &mut remaining)
+            .expect_err("recursive serialization must never see excess depth");
+        assert!(error.to_string().contains("JSON nesting limit"));
+        let nodes = serde_json::json!([null, null]);
+        let mut remaining = 3;
+        validate_request_json_shape(&nodes, 0, &mut remaining).expect("exact node budget");
+        assert_eq!(remaining, 0);
+        let mut remaining = 2;
+        let error = validate_request_json_shape(&nodes, 0, &mut remaining)
+            .expect_err("borrowed traversal must stop at its node budget");
+        assert!(error.to_string().contains("node JSON limit"));
+    }
+
+    #[test]
+    fn test_gitlab_media_preflight_counts_only_the_rendered_placeholder() {
+        for name in [None, Some("clip, 🦀".to_string())] {
+            for data in ["", "AA==", "AAAAAA== \n"] {
+                let media = crate::model::MediaContent {
+                    data: data.to_string(),
+                    mime_type: "video/mp4".to_string(),
+                    name: name.clone(),
+                };
+                let content = UserContent::Blocks(vec![
+                    ContentBlock::Text(TextContent::new("before")),
+                    ContentBlock::Media(media),
+                    ContentBlock::Text(TextContent::new("")),
+                ]);
+                assert_eq!(
+                    user_content_text_bytes(&content),
+                    user_content_text(&content).len()
+                );
+            }
+        }
+    }
+
+    fn inadmissible_context(field: &str) -> Context<'static> {
+        let oversized = match field {
+            "schema" | "assistant_arguments" => {
+                "\u{0}".repeat(MAX_GITLAB_REQUEST_TEXT_BYTES / 6 + 1)
+            }
+            "schema_depth" | "assistant_depth" => String::new(),
+            _ => "x".repeat(MAX_GITLAB_REQUEST_TEXT_BYTES + 1),
+        };
+        let mut tool = tool_definition("echo");
+        let mut call = crate::model::ToolCall {
+            id: "call".to_string(),
+            name: "echo".to_string(),
+            arguments: serde_json::json!({}),
+            thought_signature: None,
+        };
+        let mut assistant_text = "answer".to_string();
+        let mut result = crate::model::ToolResultMessage {
+            tool_call_id: "call".to_string(),
+            tool_name: "echo".to_string(),
+            content: vec![ContentBlock::Text(TextContent::new("result"))],
+            details: None,
+            is_error: false,
+            timestamp: 0,
+        };
+        let mut media = crate::model::MediaContent {
+            data: "AA==".to_string(),
+            mime_type: "video/mp4".to_string(),
+            name: None,
+        };
+        match field {
+            "schema" => tool.parameters = serde_json::json!({"description": oversized}),
+            "tool_name" => tool.name = oversized,
+            "tool_description" => tool.description = oversized,
+            "assistant_text" => assistant_text = oversized,
+            "assistant_id" => call.id = oversized,
+            "assistant_name" => call.name = oversized,
+            "assistant_arguments" => call.arguments = serde_json::json!({"text": oversized}),
+            "tool_result_id" => result.tool_call_id = oversized,
+            "tool_result_name" => result.tool_name = oversized,
+            "tool_result_text" => {
+                result.content = vec![ContentBlock::Text(TextContent::new(oversized))];
+            }
+            "media_name" => media.name = Some(oversized),
+            "media_mime" => media.mime_type = oversized,
+            "schema_depth" => {
+                tool.parameters = nested_request_json(MAX_GITLAB_REQUEST_JSON_DEPTH + 1);
+            }
+            "assistant_depth" => {
+                call.arguments = nested_request_json(MAX_GITLAB_REQUEST_JSON_DEPTH + 1);
+            }
+            _ => panic!("unknown fixture field"),
+        }
+        Context::owned(
+            None,
+            vec![
+                Message::User(UserMessage {
+                    content: UserContent::Blocks(vec![ContentBlock::Media(media)]),
+                    timestamp: 0,
+                }),
+                Message::assistant(preflight_assistant(vec![
+                    ContentBlock::Text(TextContent::new(assistant_text)),
+                    ContentBlock::ToolCall(call),
+                ])),
+                Message::tool_result(result),
+                Message::User(UserMessage {
+                    content: UserContent::Text("continue".to_string()),
+                    timestamp: 1,
+                }),
+            ],
+            vec![tool],
+        )
+    }
+
+    #[test]
+    fn test_gitlab_context_limits_fail_before_hooks_and_network_io() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        for field in [
+            "schema",
+            "tool_name",
+            "tool_description",
+            "assistant_text",
+            "assistant_id",
+            "assistant_name",
+            "assistant_arguments",
+            "tool_result_id",
+            "tool_result_name",
+            "tool_result_text",
+            "media_name",
+            "media_mime",
+            "schema_depth",
+            "assistant_depth",
+        ] {
+            let context = inadmissible_context(field);
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind admission probe");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking admission probe");
+            let provider = GitLabProvider::new("model").with_base_url(format!(
+                "http://{}",
+                listener.local_addr().expect("admission probe address")
+            ));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let hook_calls = Arc::clone(&calls);
+            let options = StreamOptions {
+                api_key: Some("test-token".to_string()),
+                before_provider_request: Some(crate::provider::BeforeProviderRequestHook::new(
+                    move |_| {
+                        hook_calls.fetch_add(1, Ordering::SeqCst);
+                        Box::pin(async { None })
+                    },
+                )),
+                ..StreamOptions::default()
+            };
+            let error = runtime
+                .block_on(provider.stream_with_timeout(
+                    &context,
+                    &options,
+                    Some(Duration::from_secs(1)),
+                ))
+                .map(|_| ())
+                .expect_err("invalid context must fail admission")
+                .to_string();
+            let expected = if field.ends_with("_depth") {
+                "JSON nesting limit"
+            } else {
+                "request text exceeds"
+            };
+            assert!(error.contains(expected), "{field}: {error}");
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "{field}");
+            assert!(
+                matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock),
+                "{field}"
+            );
+        }
+    }
+
     #[test]
     fn test_gitlab_request_serialization_is_bounded() {
         let request = serde_json::json!({"content": "payload"});
@@ -1652,6 +2478,382 @@ mod tests {
     }
 
     #[test]
+    fn test_gitlab_catalog_gateway_headers_and_authorization_reach_the_wire() {
+        use futures::TryStreamExt as _;
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let context = Context::owned(
+            None,
+            vec![Message::User(UserMessage {
+                content: UserContent::Text("hello".to_string()),
+                timestamp: 1,
+            })],
+            Vec::new(),
+        );
+        for (catalog_auth, request_auth, api_key, expected_auth) in [
+            (
+                Some("Bearer catalog-secret"),
+                None,
+                None,
+                "Bearer catalog-secret",
+            ),
+            (
+                Some("Bearer catalog-secret"),
+                Some("Bearer request-secret"),
+                Some("unused\r\ninvalid-token"),
+                "Bearer request-secret",
+            ),
+            (
+                Some("Bearer catalog-secret"),
+                Some(" \t "),
+                None,
+                "Bearer catalog-secret",
+            ),
+            (
+                None,
+                Some("Bearer request-secret"),
+                None,
+                "Bearer request-secret",
+            ),
+            (
+                None,
+                Some(" "),
+                Some(" fallback-token "),
+                "Bearer fallback-token",
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind GitLab header fixture");
+            let address = listener.local_addr().expect("header fixture address");
+            let server = std::thread::spawn(move || {
+                let (mut socket, request) = capture_test_request(listener);
+                let body = r#""answer""#;
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .expect("write GitLab header response");
+                request
+            });
+            let mut catalog = std::collections::HashMap::from([
+                ("X-Catalog-Only".to_string(), "catalog-value".to_string()),
+                ("X-Route".to_string(), "catalog-route".to_string()),
+                (
+                    "Content-Type".to_string(),
+                    "application/json; charset=utf-8".to_string(),
+                ),
+            ]);
+            if let Some(value) = catalog_auth {
+                catalog.insert("Authorization".to_string(), value.to_string());
+            }
+            let mut entry = gitlab_fixture_entry(format!("http://{address}"));
+            entry.compat = Some(CompatConfig {
+                custom_headers: Some(catalog),
+                ..CompatConfig::default()
+            });
+            let provider =
+                crate::providers::create_provider(&entry, None).expect("catalog provider");
+            let mut options = StreamOptions {
+                api_key: api_key.map(str::to_string),
+                headers: std::collections::HashMap::from([(
+                    "x-route".to_string(),
+                    "request-route".to_string(),
+                )]),
+                ..StreamOptions::default()
+            };
+            if let Some(value) = request_auth {
+                options
+                    .headers
+                    .insert("AUTHORIZATION".to_string(), value.to_string());
+            }
+            let result = runtime.block_on(async {
+                provider
+                    .stream(&context, &options)
+                    .await?
+                    .try_collect::<Vec<_>>()
+                    .await
+            });
+            let request = server.join().expect("header fixture completed");
+            result.expect("configured gateway authorization must work without a fallback key");
+            let header_end = request
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .expect("request headers");
+            let header_text = std::str::from_utf8(&request[..header_end]).expect("UTF-8 headers");
+            assert!(header_text.starts_with("POST /api/v4/chat/completions HTTP/1.1\r\n"));
+            let headers = header_text
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .map(|(name, value)| (name.to_ascii_lowercase(), value.trim()))
+                .collect::<Vec<_>>();
+            let authorization = headers
+                .iter()
+                .filter(|(name, _)| name == "authorization")
+                .map(|(_, value)| *value)
+                .collect::<Vec<_>>();
+            assert_eq!(authorization, [expected_auth]);
+            assert!(
+                headers
+                    .iter()
+                    .any(|(name, value)| { name == "x-catalog-only" && *value == "catalog-value" })
+            );
+            assert!(
+                headers
+                    .iter()
+                    .any(|(name, value)| { name == "x-route" && *value == "request-route" })
+            );
+            assert!(!header_text.contains("unused"));
+        }
+    }
+
+    #[test]
+    fn test_gitlab_invalid_headers_are_refused_before_hooks_and_network_io() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let headers = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let token = Some("glpat-fixture".to_string());
+        let mut cases = vec![
+            (
+                headers(&[
+                    ("Authorization", "Bearer private-one"),
+                    ("authorization", "Bearer private-two"),
+                ]),
+                headers(&[]),
+                token.clone(),
+                "Conflicting",
+            ),
+            (
+                headers(&[]),
+                headers(&[("X-Route", "private-one"), ("x-route", "private-two")]),
+                token.clone(),
+                "Conflicting",
+            ),
+            (
+                headers(&[("Bad\r\nName", "private-value")]),
+                headers(&[]),
+                token.clone(),
+                "header",
+            ),
+            (
+                headers(&[]),
+                headers(&[("X-Route", "private\r\ninjected")]),
+                token.clone(),
+                "header",
+            ),
+            (
+                headers(&[("Host", "private-host")]),
+                headers(&[]),
+                token.clone(),
+                "framing",
+            ),
+            (
+                headers(&[]),
+                headers(&[("Content-Length", "0")]),
+                token.clone(),
+                "framing",
+            ),
+            (
+                headers(&[]),
+                headers(&[("Transfer-Encoding", "chunked")]),
+                token.clone(),
+                "framing",
+            ),
+            (
+                headers(&[]),
+                headers(&[("Content-Encoding", "gzip")]),
+                token.clone(),
+                "framing",
+            ),
+            (
+                headers(&[]),
+                headers(&[("Content-Type", "text/plain")]),
+                token.clone(),
+                "framing",
+            ),
+            (
+                headers(&[("Authorization", " ")]),
+                headers(&[]),
+                None,
+                "required",
+            ),
+            (
+                headers(&[("X-Padding", &"x".repeat(MAX_GITLAB_HEADER_BYTES / 2))]),
+                headers(&[]),
+                Some("t".repeat(MAX_GITLAB_HEADER_BYTES / 2)),
+                "limit",
+            ),
+            (
+                headers(&[("X-Padding", &"x".repeat(MAX_GITLAB_HEADER_BYTES))]),
+                headers(&[]),
+                token.clone(),
+                "limit",
+            ),
+        ];
+        cases.push((
+            (0..MAX_GITLAB_HEADER_COUNT + 1)
+                .map(|index| (format!("X-Header-{index}"), "value".to_string()))
+                .collect(),
+            headers(&[]),
+            token.clone(),
+            "limit",
+        ));
+        // Each input layer fits independently; their distinct effective keys
+        // plus defaults and generated authorization must still fit together.
+        cases.push((
+            (0..50)
+                .map(|index| (format!("X-Catalog-{index}"), "value".to_string()))
+                .collect(),
+            (0..50)
+                .map(|index| (format!("X-Request-{index}"), "value".to_string()))
+                .collect(),
+            token,
+            "limit",
+        ));
+        let context = Context::owned(
+            None,
+            vec![Message::User(UserMessage {
+                content: UserContent::Text("hello".to_string()),
+                timestamp: 1,
+            })],
+            Vec::new(),
+        );
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        for (catalog, request, api_key, expected) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind admission probe");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking admission probe");
+            let address = listener.local_addr().expect("admission probe address");
+            let provider = GitLabProvider::new("gitlab-duo-chat")
+                .with_base_url(format!("http://{address}"))
+                .with_compat(Some(CompatConfig {
+                    custom_headers: Some(catalog),
+                    ..CompatConfig::default()
+                }));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let hook_calls = Arc::clone(&calls);
+            let options = StreamOptions {
+                api_key,
+                headers: request,
+                before_provider_request: Some(crate::provider::BeforeProviderRequestHook::new(
+                    move |_| {
+                        hook_calls.fetch_add(1, Ordering::SeqCst);
+                        Box::pin(async { None })
+                    },
+                )),
+                ..StreamOptions::default()
+            };
+            let error = runtime
+                .block_on(provider.stream_with_timeout(
+                    &context,
+                    &options,
+                    Some(Duration::from_millis(250)),
+                ))
+                .map(|_| ())
+                .expect_err("invalid headers must fail admission")
+                .to_string();
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("private"), "{error}");
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(matches!(
+                listener.accept(),
+                Err(error) if error.kind() == ErrorKind::WouldBlock
+            ));
+        }
+    }
+
+    #[test]
+    fn test_gitlab_gateway_errors_redact_effective_authentication_headers() {
+        for (status, body, expected) in [
+            (
+                "401 Unauthorized",
+                "request-secret gateway-secret proxy-secret \u{1b}[31m\u{202e}",
+                "HTTP 401",
+            ),
+            (
+                "200 OK",
+                r#"{"tool_calls":"request-secret gateway-secret proxy-secret \u001b[31m\u202e"}"#,
+                "Unsupported GitLab Chat response object",
+            ),
+        ] {
+            let listener =
+                TcpListener::bind("127.0.0.1:0").expect("bind GitLab diagnostic fixture");
+            let address = listener.local_addr().expect("diagnostic fixture address");
+            let server = std::thread::spawn(move || {
+                let mut socket = accept_test_request(listener);
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .expect("write GitLab error response");
+            });
+            let mut entry = gitlab_fixture_entry(format!("http://{address}"));
+            entry.compat = Some(CompatConfig {
+                custom_headers: Some(std::collections::HashMap::from([
+                    (
+                        "Authorization".to_string(),
+                        "Bearer catalog-secret".to_string(),
+                    ),
+                    ("X-Gateway-Key".to_string(), "gateway-secret".to_string()),
+                    (
+                        "Proxy-Authorization".to_string(),
+                        "Bearer proxy-secret".to_string(),
+                    ),
+                ])),
+                ..CompatConfig::default()
+            });
+            let provider =
+                crate::providers::create_provider(&entry, None).expect("catalog provider");
+            let context = Context::owned(
+                None,
+                vec![Message::User(UserMessage {
+                    content: UserContent::Text("hello".to_string()),
+                    timestamp: 1,
+                })],
+                Vec::new(),
+            );
+            let options = StreamOptions {
+                api_key: Some("ignored\r\ninvalid-token".to_string()),
+                headers: std::collections::HashMap::from([(
+                    "authorization".to_string(),
+                    "Bearer request-secret".to_string(),
+                )]),
+                ..StreamOptions::default()
+            };
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .build()
+                .expect("runtime");
+            let error = runtime
+                .block_on(provider.stream(&context, &options))
+                .map(|_| ())
+                .expect_err("gateway rejection must remain an error")
+                .to_string();
+            server.join().expect("diagnostic fixture completed");
+            assert!(error.contains(expected), "{error}");
+            if status.starts_with("401") {
+                assert!(error.contains("[REDACTED]"), "{error}");
+            }
+            for secret in ["request-secret", "gateway-secret", "proxy-secret"] {
+                assert!(!error.contains(secret), "{error}");
+            }
+            assert!(!error.contains('\u{1b}') && !error.contains('\u{202e}'));
+        }
+    }
+
+    #[test]
     fn test_gitlab_api_key_cannot_inject_headers() {
         let provider = GitLabProvider::new("model").with_base_url("http://127.0.0.1:1");
         let context = Context::owned(
@@ -1757,6 +2959,219 @@ mod tests {
     }
 
     #[test]
+    fn test_gitlab_reported_usage_survives_rejected_content_and_tool_batches() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let context = Context::owned(
+            None,
+            vec![Message::User(UserMessage {
+                content: UserContent::Text("Use the available tools.".to_string()),
+                timestamp: 1,
+            })],
+            vec![tool_definition("echo")],
+        );
+        let options = StreamOptions {
+            api_key: Some("glpat-fixture".to_string()),
+            ..StreamOptions::default()
+        };
+        for body in [
+            r#"{"response":42,"usage":{"input_tokens":5,"output_tokens":7}}"#,
+            r#"{"response":"first","response":"second","usage":{"input_tokens":5,"output_tokens":7}}"#,
+            r#"{"usage":{"input_tokens":5,"output_tokens":7}}"#,
+            r#"{"tool_calls":[{"name":"echo","arguments":[]}],"usage":{"input_tokens":5,"output_tokens":7}}"#,
+            r#"{"tool_calls":[{"id":"one","name":"echo","arguments":{}},{"id":"one","name":"echo","arguments":{"changed":true}}],"usage":{"input_tokens":5,"output_tokens":7}}"#,
+            r#"{"response":"<pi_tool_call>{\"id\":\"one\",\"name\":\"echo\",\"arguments\":{\"changed\":true}}</pi_tool_call>","tool_calls":[{"id":"one","name":"echo","arguments":{}}],"usage":{"input_tokens":5,"output_tokens":7}}"#,
+        ] {
+            let (provider, budget, server) = metered_gitlab_fixture(body.to_string());
+            let error = runtime
+                .block_on(provider.stream(&context, &options))
+                .map(|_| ())
+                .expect_err("invalid content must not publish a successful reply");
+            server.join().expect("billing fixture completed");
+            assert!(!error.is_session_persistence(), "{error}");
+            assert!(
+                (budget.spent() - 12.0).abs() < f64::EPSILON,
+                "a rejected reply still has its received bill"
+            );
+            assert!(
+                budget.snapshot().pending.abs() < f64::EPSILON,
+                "failed setup settles its bill"
+            );
+            assert!(matches!(
+                runtime.block_on(provider.stream(&context, &options)),
+                Err(Error::CostCap { .. })
+            ));
+            assert!(
+                (budget.spent() - 12.0).abs() < f64::EPSILON,
+                "refused re-entry must not charge twice"
+            );
+        }
+    }
+
+    #[test]
+    fn test_gitlab_reported_bill_is_reserved_before_events_and_settled_once() {
+        use futures::TryStreamExt as _;
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let context = Context::owned(
+            None,
+            vec![Message::User(UserMessage {
+                content: UserContent::Text("hello".to_string()),
+                timestamp: 1,
+            })],
+            Vec::new(),
+        );
+        let options = StreamOptions {
+            api_key: Some("glpat-fixture".to_string()),
+            ..StreamOptions::default()
+        };
+        for usage in [
+            r#"{"input_tokens":5,"output_tokens":7,"total_tokens":12}"#,
+            r#"{"prompt_tokens":5,"completion_tokens":7}"#,
+        ] {
+            for consume in [false, true] {
+                let body = format!(r#"{{"response":"answer","usage":{usage}}}"#);
+                let (provider, budget, server) = metered_gitlab_fixture(body);
+                let output = runtime
+                    .block_on(provider.stream(&context, &options))
+                    .expect("valid finite reply");
+                server.join().expect("billing fixture completed");
+                assert!((budget.snapshot().pending - 12.0).abs() < f64::EPSILON);
+                assert!(budget.spent().abs() < f64::EPSILON);
+                assert!(matches!(
+                    runtime.block_on(provider.stream(&context, &options)),
+                    Err(Error::CostCap { .. })
+                ));
+                if consume {
+                    let events = runtime
+                        .block_on(output.try_collect::<Vec<_>>())
+                        .expect("valid completion events");
+                    assert!(matches!(
+                        events.last(),
+                        Some(StreamEvent::Done { message, .. })
+                            if message.usage.input == 5
+                                && message.usage.output == 7
+                                && message.usage.total_tokens == 12
+                                && (message.usage.cost.total - 12.0).abs() < f64::EPSILON
+                    ));
+                } else {
+                    drop(output);
+                }
+                assert!((budget.spent() - 12.0).abs() < f64::EPSILON);
+                assert!(budget.snapshot().pending.abs() < f64::EPSILON);
+            }
+        }
+    }
+
+    #[test]
+    fn test_gitlab_invalid_reported_usage_quarantines_model_spend() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let context = Context::owned(
+            None,
+            vec![Message::User(UserMessage {
+                content: UserContent::Text("hello".to_string()),
+                timestamp: 1,
+            })],
+            Vec::new(),
+        );
+        let options = StreamOptions {
+            api_key: Some("glpat-fixture".to_string()),
+            ..StreamOptions::default()
+        };
+        for body in [
+            r#"{"response":"answer","usage":null}"#,
+            r#"{"response":"answer","usage":[5,7,12]}"#,
+            r#"{"response":"answer","usage":{}}"#,
+            r#"{"response":"answer","usage":{"input_tokens":5}}"#,
+            r#"{"response":"answer","usage":{"input_tokens":-5,"output_tokens":7}}"#,
+            r#"{"response":"answer","usage":{"input_tokens":5,"output_tokens":"private-billing-value"}}"#,
+            r#"{"response":"answer","usage":{"input_tokens":5,"input_tokens":0,"output_tokens":7}}"#,
+            r#"{"response":"answer","usage":{"input_tokens":5,"prompt_tokens":0,"output_tokens":7}}"#,
+            r#"{"response":"answer","usage":{"input_tokens":5,"output_tokens":7,"total_tokens":0}}"#,
+            r#"{"response":"answer","usage":{"input_tokens":5,"output_tokens":7,"total_tokens":null}}"#,
+            r#"{"response":"answer","usage":{"input_tokens":18446744073709551615,"output_tokens":1}}"#,
+            r#"{"response":"answer","usage":{"input_tokens":5,"output_tokens":7},"usage":null}"#,
+            r#"{"response":"answer","usage":null,"usage":{"input_tokens":0,"output_tokens":0}}"#,
+        ] {
+            let (provider, budget, server) = metered_gitlab_fixture(body.to_string());
+            let error = runtime
+                .block_on(provider.stream(&context, &options))
+                .map(|_| ())
+                .expect_err("invalid usage cannot become an ordinary free reply");
+            server.join().expect("billing fixture completed");
+            assert!(error.is_session_persistence(), "{error}");
+            assert!(!error.to_string().contains("private-billing-value"));
+            assert!(
+                budget.admit().is_err(),
+                "ambiguous billing must block further spend"
+            );
+            assert!(
+                runtime
+                    .block_on(provider.stream(&context, &options))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn test_gitlab_absent_and_explicit_zero_usage_keep_distinct_billing_paths() {
+        use futures::TryStreamExt as _;
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let context = Context::owned(
+            None,
+            vec![Message::User(UserMessage {
+                content: UserContent::Text("hello".to_string()),
+                timestamp: 1,
+            })],
+            Vec::new(),
+        );
+        let options = StreamOptions {
+            api_key: Some("glpat-fixture".to_string()),
+            ..StreamOptions::default()
+        };
+        for (body, reported_zero) in [
+            (r#""answer""#, false),
+            (r#"{"response":"answer"}"#, false),
+            (
+                r#"{"response":"answer","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}"#,
+                true,
+            ),
+        ] {
+            let (provider, budget, server) = metered_gitlab_fixture(body.to_string());
+            let events = runtime.block_on(async {
+                provider
+                    .stream(&context, &options)
+                    .await?
+                    .try_collect::<Vec<_>>()
+                    .await
+            });
+            server.join().expect("billing fixture completed");
+            let events = events.expect("documented response or explicit zero bill");
+            let Some(StreamEvent::Done { message, .. }) = events.last() else {
+                panic!("missing successful terminal event");
+            };
+            if reported_zero {
+                assert_eq!(message.usage.total_tokens, 0);
+                assert!(budget.spent().abs() < f64::EPSILON);
+                assert!(budget.admit().is_ok());
+            } else {
+                assert!(message.usage.input > 0 && message.usage.output > 0);
+                assert!(budget.spent() > 0.0);
+                assert!((budget.spent() - message.usage.cost.total).abs() < f64::EPSILON);
+            }
+            assert!(budget.snapshot().pending.abs() < f64::EPSILON);
+        }
+    }
+
+    #[test]
     fn test_gitlab_empty_base_url_uses_default() {
         let p = GitLabProvider::new("model").with_base_url("");
         assert_eq!(p.base_url, DEFAULT_GITLAB_BASE);
@@ -1802,6 +3217,21 @@ mod tests {
                         if text.text == "Ordinary answer.")
             ));
         }
+    }
+
+    #[test]
+    fn test_gitlab_duplicate_json_keys_withhold_the_native_batch() {
+        let tools = std::collections::HashSet::from(["echo".to_string()]);
+        for ambiguous in [
+            r#"{"name":"echo","name":"echo"}"#,
+            r#"{"name":"echo","arguments":{"items":[{"text":1,"te\u0078t":2}]}}"#,
+            r#"{"name":"echo","arguments":"{\"text\":1,\"text\":2}"}"#,
+        ] {
+            let raw = format!(r#"{{"tool_calls":[{{"name":"echo"}},{ambiguous}]}}"#);
+            assert!(parse_gitlab_payload(&raw, &tools).is_err());
+        }
+        let ambiguous_usage = r#"{"response":"ok","usage":{"input_tokens":10,"input_tokens":1}}"#;
+        assert!(parse_gitlab_payload(ambiguous_usage, &tools).is_err());
     }
 
     #[test]

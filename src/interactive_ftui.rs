@@ -55,9 +55,12 @@ use ftui::{Cmd, Event, Frame, KeyCode, Model, Modifiers, MouseEventKind};
 
 use crate::ask::{AskAnswer, AskResponse, AskUiRequest, QuestionReply};
 use crate::autocomplete::{AutocompleteCatalog, AutocompleteItem, AutocompleteItemKind};
+use crate::compaction::ManualCompactionMode;
 use crate::extensions::{ExtensionInteraction, ExtensionUiRequest, ExtensionUiResponse};
+use crate::interactive::program_status::{ProgramResume, ProgramStatus, TerminalStatus};
 use crate::interactive::{AutocompleteState, PiMsg, extension_commands_for_catalog};
 use crate::interactive::{format_extension_ui_prompt, parse_extension_ui_response};
+use crate::interactive::{plan_commands, resolve_model_selector};
 use crate::keybindings::{AppAction, KeyBinding, KeyBindings};
 use crate::provider::ServiceTierCommand;
 use crate::web_remote::bridge::WebRemoteRedactionScope;
@@ -68,7 +71,6 @@ mod browser;
 mod console_input;
 mod goal_control;
 mod info_commands;
-mod plan_commands;
 mod queued_compaction;
 pub mod session_pins;
 mod settings;
@@ -721,11 +723,13 @@ fn run_external_editor(editor: &str, draft: &str) -> std::io::Result<String> {
     let path = file.path().to_path_buf();
     #[cfg(unix)]
     let status = std::process::Command::new("sh")
+        .env_remove("OSC7577_TOKEN")
         .args(["-c", &format!("{editor} \"$1\""), "--"])
         .arg(&path)
         .status()?;
     #[cfg(not(unix))]
     let status = std::process::Command::new("cmd")
+        .env_remove("OSC7577_TOKEN")
         .args(["/c", &format!("{editor} \"{}\"", path.display())])
         .status()?;
     if !status.success() {
@@ -944,81 +948,6 @@ fn last_url(transcript: &[TranscriptEntry]) -> Option<String> {
     })
 }
 
-/// Resolve a `/model` or `/switch` selector (OMP) against the available
-/// `provider/id` list: an optional `:level` suffix sets thinking; then an
-/// exact `provider/id`, an exact id, or a unique substring match. A
-/// `provider/id` not in the list passes through, as `/model` always allowed
-/// (the driver reports an unknown model). Ambiguity lists the candidates.
-fn resolve_model_selector(
-    available: &[String],
-    selector: &str,
-) -> Result<(String, String, Option<crate::model::ThinkingLevel>), String> {
-    let selector = selector.trim();
-    let id_of = |full: &str| {
-        full.split_once('/')
-            .map_or(full, |(_, id)| id)
-            .to_ascii_lowercase()
-    };
-    let names_available_model = |candidate: &str| {
-        let lower = candidate.to_ascii_lowercase();
-        available
-            .iter()
-            .any(|full| full.to_ascii_lowercase() == lower || id_of(full) == lower)
-    };
-    // `spec:level` selects a thinking level by name only. Model ids can end in
-    // `:<digit>` (Bedrock's `...-v1:0`), and a selector that names an available
-    // model exactly is never split.
-    let (spec, level) = match selector.rsplit_once(':') {
-        Some((spec, level))
-            if !spec.is_empty()
-                && !level.bytes().all(|byte| byte.is_ascii_digit())
-                && !names_available_model(selector) =>
-        {
-            level
-                .parse::<crate::model::ThinkingLevel>()
-                .map_or((selector, None), |level| (spec, Some(level)))
-        }
-        _ => (selector, None),
-    };
-    let lower = spec.to_ascii_lowercase();
-    let mut matches: Vec<&String> = available
-        .iter()
-        .filter(|full| full.to_ascii_lowercase() == lower || id_of(full) == lower)
-        .collect();
-    if matches.is_empty() {
-        matches = available
-            .iter()
-            .filter(|full| full.to_ascii_lowercase().contains(&lower))
-            .collect();
-    }
-    let split = |full: &str| {
-        full.split_once('/')
-            .map(|(provider, id)| (provider.to_string(), id.to_string()))
-    };
-    match matches.as_slice() {
-        [one] => split(one)
-            .map(|(provider, id)| (provider, id, level))
-            .ok_or_else(|| format!("malformed model entry: {one}")),
-        [] => match split(spec) {
-            Some((provider, id)) if !provider.is_empty() && !id.is_empty() => {
-                Ok((provider, id, level))
-            }
-            _ => Err(format!("Model not found: {spec}")),
-        },
-        many => {
-            let preview = many
-                .iter()
-                .take(8)
-                .map(|m| format!("  - {m}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            Err(format!(
-                "Ambiguous model \"{spec}\". Matches:\n{preview}\nUse provider/id for an exact match."
-            ))
-        }
-    }
-}
-
 /// The fenced code blocks in markdown `text`, in order, as `(language,
 /// code)`. An unterminated fence runs to the end, as a streaming renderer
 /// would show it.
@@ -1107,12 +1036,12 @@ fn open_in_browser(url: &str) -> std::io::Result<()> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let mut command = std::process::Command::new("xdg-open");
     command
+        .env_remove("OSC7577_TOKEN")
         .arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(drop)
+        .stderr(std::process::Stdio::null());
+    crate::tools::guard_process_spawn(|| command.spawn()).map(drop)
 }
 
 /// A thinking entry while thinking is hidden: one line saying how much.
@@ -1581,6 +1510,35 @@ struct ActiveAsk {
     request: AskUiRequest,
     question_index: usize,
     answers: Vec<AskAnswer>,
+    /// Cursor for keyboard-only selection (independent of typed replies).
+    selected: usize,
+    /// Selected option indices in a multi-select question.
+    checked: Vec<usize>,
+    /// Transcript entry containing the current question's mutable card.
+    card_entry: usize,
+}
+
+/// Response-bearing prompts share one FIFO, including host-originated tool
+/// approvals that can arrive concurrently from compatible network tools.
+enum QueuedInputCard {
+    Ask(AskUiRequest),
+    Extension(ExtensionUiRequest),
+}
+
+/// Keyboard focus is local to one extension confirmation/selection card.
+/// Request identity prevents a retired card from steering its successor.
+struct ActiveExtNavigation {
+    request_id: String,
+    selected: usize,
+    card_entry: usize,
+}
+
+/// Keep the selected prompt row visible at the frame's actual wrap width.
+/// Manual transcript scrolling releases this focus until the next selection.
+struct PromptViewportFocus {
+    entry_revision: u64,
+    line: usize,
+    from_tail: Cell<usize>,
 }
 
 /// A completed ask interaction, ready for `AskTool::respond_ui`. The launch
@@ -1939,8 +1897,12 @@ pub enum UiCommand {
     RestoredGoalInput(goal_control::RestoredInput),
     /// Consume the driver's prepared CLI attachment message exactly once.
     InitialPrompt,
-    /// Switch the session's active model (`/model provider/model`).
-    SetModel { provider: String, model: String },
+    /// Switch the model and optional reasoning level in one transaction.
+    SetModel {
+        provider: String,
+        model: String,
+        thinking: Option<crate::model::ThinkingLevel>,
+    },
     /// Read effective settings from the live session for `/settings` or F2.
     Settings,
     /// Save one preference, then apply it to the existing live session.
@@ -1963,6 +1925,7 @@ pub enum UiCommand {
     /// compaction, with any focus text as summary instructions, and replays
     /// the rewritten history into the transcript.
     Compact {
+        mode: ManualCompactionMode,
         instructions: Option<String>,
         request: CompactionRequest,
     },
@@ -1973,9 +1936,6 @@ pub enum UiCommand {
         focus: String,
         request: HandoffRequest,
     },
-    /// OMP `/shake` (also `/compact shake`): compact by dropping bulky tool
-    /// output from the older span, with no model summary.
-    Shake { request: CompactionRequest },
     /// Control read-only planning and session-bound review (`/plan`).
     /// The driver retains the exact displayed proposal, not the UI command.
     Plan { action: String },
@@ -2228,6 +2188,33 @@ fn strip_command<'a>(input: &'a str, name: &str) -> Option<&'a str> {
     }
 }
 
+/// Parse maintenance intent once for immediate and queued requests. Only a
+/// leading, whole mode token is special; the remaining focus is literal text.
+fn parse_compaction_command(input: &str) -> Option<(ManualCompactionMode, Option<&str>)> {
+    let input = input.trim();
+    let (command, arguments) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+    let arguments = arguments.trim();
+    let (mode, instructions) = if command.eq_ignore_ascii_case("/shake") {
+        (ManualCompactionMode::Shake, arguments)
+    } else if command.eq_ignore_ascii_case("/compact") {
+        let (first, rest) = arguments
+            .split_once(char::is_whitespace)
+            .unwrap_or((arguments, ""));
+        if first.eq_ignore_ascii_case("shake") || first.eq_ignore_ascii_case("--shake") {
+            (ManualCompactionMode::Shake, rest.trim())
+        } else if first.eq_ignore_ascii_case("aggressive")
+            || first.eq_ignore_ascii_case("--aggressive")
+        {
+            (ManualCompactionMode::Aggressive, rest.trim())
+        } else {
+            (ManualCompactionMode::Summary, arguments)
+        }
+    } else {
+        return None;
+    };
+    Some((mode, (!instructions.is_empty()).then_some(instructions)))
+}
+
 /// Agent activity as the UI sees it. Drives which surfaces accept input:
 /// the editor only receives keys while `Ready` (matching
 /// `editor_input_is_available()` in the bubbletea stack).
@@ -2336,6 +2323,8 @@ struct PendingImagePaste {
 pub struct PiFtuiModel {
     /// What the agent is doing right now (drives header + input routing).
     state: AgentUiState,
+    program_status: ProgramStatus,
+    program_resume: ProgramResume,
     /// Sanitized transcript lines (completed messages / system notes).
     transcript: Vec<TranscriptEntry>,
     /// Session identity represented by the transcript. Owner-tagged async
@@ -2420,10 +2409,13 @@ pub struct PiFtuiModel {
     ext_widgets: std::collections::BTreeMap<String, Vec<String>>,
     /// Ask-tool card currently collecting answers via the editor.
     active_ask: Option<ActiveAsk>,
-    /// Extension UI prompt currently collecting a reply (bd-1eoh4); extras
-    /// queue behind it, mirroring the bubbletea active/queue pair.
+    /// Extension UI prompt currently collecting a reply (bd-1eoh4).
     active_ext: Option<ExtensionUiRequest>,
-    ext_queue: VecDeque<ExtensionUiRequest>,
+    active_ext_navigation: Option<ActiveExtNavigation>,
+    prompt_viewport_focus: Option<PromptViewportFocus>,
+    /// Ask and extension requests wait in their shared arrival order.
+    input_card_queue: VecDeque<QueuedInputCard>,
+    ext_request_liveness: std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
     /// User draft captured when the first response-bearing card takes over the
     /// editor. Successor cards share the snapshot; the last terminal path
     /// restores it only after clearing card-owned input.
@@ -2760,8 +2752,9 @@ fn refresh_extension_commands(
     let _ = agent_tx.send(PiMsg::AutocompleteCatalog(catalog.clone()));
 }
 
-/// Model pickers share the live selection catalog. Rebuild display rows only
-/// when its Arc changes, and retain the workspace's provider visibility policy.
+/// Model pickers share the live selection catalog, including native credentials
+/// changed by login/logout. Rebuild display rows only when its Arc changes,
+/// and retain the workspace's provider visibility policy.
 fn refresh_live_models(
     handle: &crate::sdk::AgentSessionHandle,
     admitted: &mut Vec<String>,
@@ -2770,9 +2763,6 @@ fn refresh_live_models(
     cwd: &std::path::Path,
     agent_tx: &Sender<PiMsg>,
 ) {
-    if handle.extension_manager().is_none() && previous.is_none() {
-        return;
-    }
     let registry = match handle.session().model_registry_snapshot() {
         Ok(Some(registry)) => registry,
         Ok(None) => return,
@@ -2946,6 +2936,8 @@ impl PiFtuiModel {
     pub fn new(agent_rx: Receiver<PiMsg>) -> Self {
         Self {
             state: AgentUiState::Ready,
+            program_status: ProgramStatus::default(),
+            program_resume: ProgramResume::default(),
             transcript: Vec::new(),
             displayed_session_id: None,
             active_tool_scope: None,
@@ -2980,7 +2972,10 @@ impl PiFtuiModel {
             ext_widgets: std::collections::BTreeMap::new(),
             active_ask: None,
             active_ext: None,
-            ext_queue: VecDeque::new(),
+            active_ext_navigation: None,
+            prompt_viewport_focus: None,
+            input_card_queue: VecDeque::new(),
+            ext_request_liveness: std::collections::HashMap::new(),
             card_draft_snapshot: None,
             pending_input_restores: VecDeque::new(),
             pending_goal_inputs: VecDeque::new(),
@@ -3195,7 +3190,7 @@ impl PiFtuiModel {
     fn route_extension_shortcut(&mut self, key: &ftui::KeyEvent, binding: &KeyBinding) -> bool {
         if self.active_ask.is_some()
             || self.active_ext.is_some()
-            || !self.ext_queue.is_empty()
+            || !self.input_card_queue.is_empty()
             || self.login_pending.is_some()
             || self.picker.is_some()
             || self.custom_overlay_open()
@@ -3700,7 +3695,7 @@ impl PiFtuiModel {
             && !self.browser_panel_open()
             && self.active_ask.is_none()
             && self.active_ext.is_none()
-            && self.ext_queue.is_empty()
+            && self.input_card_queue.is_empty()
             && self.login_pending.is_none()
             && self.picker.is_none()
             && !self.custom_overlay_open()
@@ -4141,6 +4136,18 @@ impl PiFtuiModel {
                 self.transcript[idx - 1].text = "read".to_string();
                 self.transcript[idx - 1].revision = revision;
                 self.transcript.remove(idx);
+                // A read can finish while a later prompt owns the editor.
+                // Its collapse must not redirect that prompt's next redraw.
+                if let Some(ask) = &mut self.active_ask
+                    && ask.card_entry > idx
+                {
+                    ask.card_entry -= 1;
+                }
+                if let Some(nav) = &mut self.active_ext_navigation
+                    && nav.card_entry > idx
+                {
+                    nav.card_entry -= 1;
+                }
             }
         }
     }
@@ -4188,14 +4195,22 @@ impl PiFtuiModel {
         total.saturating_sub(self.body_height())
     }
 
+    fn release_prompt_viewport_focus(&mut self) {
+        if let Some(focus) = self.prompt_viewport_focus.take() {
+            self.scroll_from_tail = focus.from_tail.get();
+        }
+    }
+
     fn scroll_up(&mut self, lines: usize) {
+        self.release_prompt_viewport_focus();
         self.scroll_from_tail = self
             .scroll_from_tail
             .saturating_add(lines)
             .min(self.max_scroll_from_tail());
     }
 
-    const fn scroll_down(&mut self, lines: usize) {
+    fn scroll_down(&mut self, lines: usize) {
+        self.release_prompt_viewport_focus();
         self.scroll_from_tail = self.scroll_from_tail.saturating_sub(lines);
     }
 
@@ -4322,7 +4337,9 @@ impl PiFtuiModel {
                     | PiMsg::ModelCatalog(_)
                     | PiMsg::ResourcesReloadedWithCatalog { .. }
                     | PiMsg::LoginPending { .. }
+                    | PiMsg::TerminalResume { .. }
                     | PiMsg::SystemNote(_)
+                    | PiMsg::PlanCommandFinished { .. }
                     | PiMsg::ToolStart { .. }
                     | PiMsg::ToolInvocation { .. }
                     | PiMsg::ToolUpdate { .. }
@@ -4334,6 +4351,7 @@ impl PiFtuiModel {
         match msg {
             PiMsg::HandoffFinished { .. }
             | PiMsg::ModelSelectionFinished { .. }
+            | PiMsg::PlanCommandFinished { .. }
             | PiMsg::CompactionFinished { .. }
             | PiMsg::McpAuthFinished { .. }
             | PiMsg::GoalFinished { .. }
@@ -4468,13 +4486,15 @@ impl PiFtuiModel {
             PiMsg::AgentDone {
                 usage,
                 error_message,
-                ..
+                stop_reason,
             } => {
                 let operation_running = self.handoff_in_progress()
                     || self.compaction_request.is_some()
                     || self.mcp_auth_request.is_some()
                     || self.bash_request.is_some();
                 if !operation_running {
+                    self.program_status.resting =
+                        TerminalStatus::after_turn(stop_reason, error_message.is_some());
                     self.dismiss_pending_interactions();
                 }
                 self.flush_stream();
@@ -4498,6 +4518,7 @@ impl PiFtuiModel {
                 self.settle_pending_cards();
             }
             PiMsg::AgentError(err) => {
+                self.program_status.resting = TerminalStatus::Error;
                 self.dismiss_pending_interactions();
                 // Pinned above the editor, dismiss-on-send.
                 // Partial streamed text is still flushed so it isn't merged
@@ -4593,6 +4614,7 @@ impl PiFtuiModel {
                 ..
             } => {
                 if self.displayed_session_id.as_deref() != Some(session_id.as_str()) {
+                    self.program_resume.clear_session();
                     self.finish_login_input(true);
                 }
                 self.dismiss_pending_interactions();
@@ -4611,6 +4633,7 @@ impl PiFtuiModel {
                 ..
             } => {
                 if self.displayed_session_id.as_deref() != Some(session_id.as_str()) {
+                    self.program_resume.clear_session();
                     self.finish_login_input(true);
                 }
                 self.dismiss_pending_interactions();
@@ -4633,7 +4656,9 @@ impl PiFtuiModel {
                 self.scroll_from_tail = 0;
             }
             PiMsg::AskUiRequest(request) => {
-                if !self.ask_request_is_pending(&request.id) {
+                if !self.ask_request_is_pending(&request.id)
+                    || self.ask_card_is_present(&request.id)
+                {
                     return Cmd::none();
                 }
                 if self.login_pending.is_some() {
@@ -4644,23 +4669,39 @@ impl PiFtuiModel {
                     // Defensive: an empty card resolves immediately as
                     // dismissed rather than deadlocking the pending tool.
                     self.send_ask_reply(request.id, Vec::new(), true);
-                } else if self.active_ask.is_some() || self.active_ext.is_some() {
-                    // The model-side scheduling barrier should serialize Ask,
-                    // but reject overlap defensively rather than overwriting an
-                    // already reachable modal and stranding its waiter.
-                    self.send_ask_reply(request.id, Vec::new(), true);
                 } else {
-                    self.autocomplete.close();
-                    self.capture_preexisting_card_draft();
-                    self.push_ask_card(&request, 0);
-                    self.active_ask = Some(ActiveAsk {
-                        request,
-                        question_index: 0,
-                        answers: Vec::new(),
-                    });
+                    self.input_card_queue
+                        .push_back(QueuedInputCard::Ask(request));
+                    self.activate_next_input_card();
                 }
             }
+            PiMsg::ExtensionUiRequestTracked { request, pending } => {
+                let id = request.id.clone();
+                if self.extension_card_is_present(&id) {
+                    // A duplicate delivery must not replace the original
+                    // request's authority token while it owns a queue slot.
+                    return Cmd::none();
+                }
+                self.ext_request_liveness.insert(id.clone(), pending);
+                let cmd = self.handle_agent(PiMsg::ExtensionUiRequest(request));
+                if !self.extension_card_is_present(&id) {
+                    // Queries and custom polls settle immediately. Their
+                    // liveness tokens must not accumulate between frames.
+                    self.ext_request_liveness.remove(&id);
+                }
+                return cmd;
+            }
+            PiMsg::ExtensionUiRequestRetired { id } => {
+                self.retire_extension_request(&id);
+            }
             PiMsg::ExtensionUiRequest(request) => {
+                if request.expects_response() && self.extension_card_is_present(&request.id) {
+                    return Cmd::none();
+                }
+                if request.expects_response() && !self.extension_request_is_pending(&request.id) {
+                    self.ext_request_liveness.remove(&request.id);
+                    return Cmd::none();
+                }
                 // `ctx.ui.custom` polls are answered at once. As ordinary
                 // requests they each became a prompt card, and the component
                 // never got a key.
@@ -4686,10 +4727,10 @@ impl PiFtuiModel {
                         value: None,
                         cancelled: true,
                     });
-                } else if self.active_ext.is_none() && self.active_ask.is_none() {
-                    self.activate_ext_request(request);
                 } else {
-                    self.ext_queue.push_back(request);
+                    self.input_card_queue
+                        .push_back(QueuedInputCard::Extension(request));
+                    self.activate_next_input_card();
                 }
             }
             PiMsg::UiShutdown => return Cmd::quit(),
@@ -4733,6 +4774,18 @@ impl PiFtuiModel {
                 let mut out = std::io::stdout().lock();
                 let _ = out.write_all(sequence.as_bytes());
                 let _ = out.flush();
+            }
+            PiMsg::TerminalResume {
+                session_id,
+                path,
+                cwd,
+                approval_mode,
+            } => {
+                if self.displayed_session_id.as_deref() == Some(session_id.as_str()) {
+                    self.program_resume.set_approval_mode(approval_mode);
+                    self.program_resume
+                        .refresh(&session_id, path.as_deref(), &cwd);
+                }
             }
             PiMsg::LoginPending {
                 provider,
@@ -4877,12 +4930,235 @@ impl PiFtuiModel {
         self.scroll_from_tail = 0;
     }
 
+    /// Update the visible option cursor without appending a new transcript entry.
+    fn refresh_ask_card(&mut self) {
+        let Some(ask) = self.active_ask.as_ref() else {
+            return;
+        };
+        let Some(question) = ask.request.request.questions.get(ask.question_index) else {
+            return;
+        };
+        let (text, focused_line) = crate::ask::render_question_card(
+            question,
+            ask.question_index,
+            ask.request.request.questions.len(),
+            Some((ask.selected, &ask.checked)),
+        );
+        let text = text.lines().map(sanitize).collect::<Vec<_>>().join("\n");
+        let index = ask.card_entry;
+        let from_tail = self
+            .prompt_viewport_focus
+            .as_ref()
+            .map_or(self.scroll_from_tail, |focus| focus.from_tail.get());
+        let revision = self.next_revision();
+        if let Some(entry) = self.transcript.get_mut(index) {
+            entry.text = text;
+            entry.revision = revision;
+            self.prompt_viewport_focus = focused_line.map(|line| PromptViewportFocus {
+                entry_revision: revision,
+                line,
+                from_tail: Cell::new(from_tail),
+            });
+        }
+    }
+
+    /// Physical Enter/Escape belong to the card even with custom editor
+    /// bindings. Arrows and Space select options only while the reply editor
+    /// is empty, leaving typed numbers, labels, and Other text editable.
+    fn handle_ask_navigation(&mut self, key: &ftui::KeyEvent) -> bool {
+        if !key.modifiers.is_empty() || self.active_ask.is_none() {
+            return false;
+        }
+        if key.kind == ftui::KeyEventKind::Repeat
+            && matches!(key.code, KeyCode::Enter | KeyCode::Escape)
+        {
+            // Holding a terminal action must not answer or dismiss the
+            // successor card promoted by the original key press.
+            return true;
+        }
+        if key.code == KeyCode::Escape {
+            self.cancel_active_ask();
+            return true;
+        }
+        if !self.input.text().trim().is_empty() {
+            if key.code == KeyCode::Enter {
+                self.submit_ask_answer();
+                return true;
+            }
+            return false;
+        }
+        let Some(ask) = self.active_ask.as_mut() else {
+            return false;
+        };
+        let Some(question) = ask.request.request.questions.get(ask.question_index) else {
+            return false;
+        };
+        let count = question.options.len();
+        if count == 0 {
+            return false;
+        }
+        match key.code {
+            KeyCode::Up => ask.selected = (ask.selected + count - 1) % count,
+            KeyCode::Down => ask.selected = (ask.selected + 1) % count,
+            KeyCode::Char(' ') if question.multi => {
+                if key.kind == ftui::KeyEventKind::Repeat {
+                    return true;
+                }
+                if let Some(i) = ask.checked.iter().position(|&i| i == ask.selected) {
+                    ask.checked.remove(i);
+                } else {
+                    ask.checked.push(ask.selected);
+                }
+            }
+            KeyCode::Enter => {
+                let answer = if question.multi {
+                    if ask.checked.is_empty() {
+                        return true;
+                    }
+                    let mut choices = ask.checked.clone();
+                    choices.sort_unstable();
+                    choices
+                        .iter()
+                        .map(|i| (i + 1).to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                } else {
+                    (ask.selected + 1).to_string()
+                };
+                self.input.set_text(&answer);
+                // Modal Enter is invariant even if the user remapped the
+                // normal editor Submit action to another key.
+                self.submit_ask_answer();
+                return true;
+            }
+            _ => return false,
+        }
+        self.refresh_ask_card();
+        true
+    }
+
+    /// Redraw only the active extension card; never mutate a retired prompt's
+    /// transcript entry or append a new entry for each arrow press.
+    fn refresh_ext_card(&mut self) {
+        let Some(request) = self.active_ext.as_ref() else {
+            return;
+        };
+        let Some(nav) = self.active_ext_navigation.as_ref() else {
+            return;
+        };
+        if request.id != nav.request_id {
+            return;
+        }
+        let (text, focused_line) =
+            crate::interactive::render_extension_ui_prompt(request, Some(nav.selected));
+        let text = sanitize(&text).into_owned();
+        // Release the immutable navigation borrow before bumping the cache
+        // revision, which mutates the model.
+        let card_entry = nav.card_entry;
+        let from_tail = self
+            .prompt_viewport_focus
+            .as_ref()
+            .map_or(self.scroll_from_tail, |focus| focus.from_tail.get());
+        let revision = self.next_revision();
+        if let Some(entry) = self.transcript.get_mut(card_entry) {
+            entry.text = text;
+            entry.revision = revision;
+            self.prompt_viewport_focus = focused_line.map(|line| PromptViewportFocus {
+                entry_revision: revision,
+                line,
+                from_tail: Cell::new(from_tail),
+            });
+        }
+    }
+
+    /// Confirmation and selection cards own physical Enter/Escape regardless
+    /// of editor bindings. Text input/editor requests keep their submission
+    /// behavior, and typed replies retain normal editing keys.
+    fn handle_ext_navigation(&mut self, key: &ftui::KeyEvent) -> bool {
+        if !key.modifiers.is_empty() || self.active_ext.is_none() {
+            return false;
+        }
+        if key.kind == ftui::KeyEventKind::Repeat
+            && matches!(key.code, KeyCode::Enter | KeyCode::Escape)
+        {
+            // Input/editor cards have no navigation state but must not
+            // consume an Enter held over from a preceding approval either.
+            return true;
+        }
+        if key.code == KeyCode::Escape {
+            self.cancel_active_ext();
+            return true;
+        }
+        let Some(request) = self.active_ext.as_ref() else {
+            return false;
+        };
+        let Some(nav) = self.active_ext_navigation.as_mut() else {
+            return false;
+        };
+        if request.id != nav.request_id {
+            return false;
+        }
+        if !self.input.text().trim().is_empty() {
+            if key.code == KeyCode::Enter {
+                self.submit_ext_answer();
+                return true;
+            }
+            return false;
+        }
+        let choices = match request.method.as_str() {
+            "confirm" => 2,
+            "select" => request
+                .payload
+                .get("options")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len),
+            _ => 0,
+        };
+        if choices == 0 {
+            return false;
+        }
+        match key.code {
+            KeyCode::Up => nav.selected = (nav.selected + choices - 1) % choices,
+            KeyCode::Down => nav.selected = (nav.selected + 1) % choices,
+            KeyCode::Enter => {
+                let answer = if request.method == "confirm" {
+                    if nav.selected == 0 {
+                        "yes".to_string()
+                    } else {
+                        "no".to_string()
+                    }
+                } else {
+                    (nav.selected + 1).to_string()
+                };
+                self.input.set_text(&answer);
+                // Always complete the modal on Enter; custom editor
+                // keybindings must not strand an active approval.
+                self.submit_ext_answer();
+                return true;
+            }
+            _ => return false,
+        }
+        self.refresh_ext_card();
+        true
+    }
+
     fn send_ask_reply(&self, request_id: String, answers: Vec<AskAnswer>, dismissed: bool) {
         if let Some(tx) = &self.ask_reply_tx {
             let _ = tx.send(AskUiReply {
                 request_id,
                 response: AskResponse { answers, dismissed },
             });
+        }
+    }
+
+    fn cancel_active_ask(&mut self) {
+        if let Some(ask) = self.active_ask.take() {
+            self.prompt_viewport_focus = None;
+            self.push_entry(EntryRole::Ask, String::from("  (dismissed)"));
+            self.scroll_from_tail = 0;
+            self.send_ask_reply(ask.request.id, Vec::new(), true);
+            self.input.set_text("");
+            self.activate_next_input_card();
         }
     }
 
@@ -4897,14 +5173,33 @@ impl PiFtuiModel {
     }
 
     fn prune_expired_ask_card(&mut self) -> bool {
+        let Some(current) = &self.current_ask else {
+            return false;
+        };
+        let tool = current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let is_pending = |id: &str| {
+            tool.as_ref()
+                .is_some_and(|ask| ask.channel_ui_request_is_pending(id))
+        };
+        let queued_before = self.input_card_queue.len();
+        self.input_card_queue.retain(|card| match card {
+            QueuedInputCard::Ask(request) => is_pending(&request.id),
+            QueuedInputCard::Extension(_) => true,
+        });
         let released = self
             .active_ask
             .as_ref()
-            .is_some_and(|active| !self.ask_request_is_pending(&active.request.id));
+            .is_some_and(|active| !is_pending(&active.request.id));
         if released {
             self.active_ask = None;
+            self.prompt_viewport_focus = None;
             self.input.set_text("");
-            self.maybe_activate_queued_ext();
+            self.activate_next_input_card();
+        }
+        if released || self.input_card_queue.len() != queued_before {
             self.restore_card_draft_after_cards_settle();
         }
         released
@@ -4915,6 +5210,7 @@ impl PiFtuiModel {
         let Some(mut ask) = self.active_ask.take() else {
             return;
         };
+        self.prompt_viewport_focus = None;
         let raw = self.input.text();
         self.input.set_text("");
         let index = ask.question_index;
@@ -4930,7 +5226,7 @@ impl PiFtuiModel {
                 self.push_entry(EntryRole::Ask, String::from("  (dismissed)"));
                 self.scroll_from_tail = 0;
                 self.send_ask_reply(ask.request.id, Vec::new(), true);
-                self.maybe_activate_queued_ext();
+                self.activate_next_input_card();
             }
             Ok(reply) => {
                 let (selected, other) = match reply {
@@ -4942,8 +5238,6 @@ impl PiFtuiModel {
                     || format!("  → {}", selected.join(", ")),
                     |text| format!("  → {text}"),
                 );
-                let echo = sanitize(&echo).into_owned();
-                self.push_entry(EntryRole::Ask, echo);
                 let question_id = question.id.clone().unwrap_or_else(|| index.to_string());
                 ask.answers.push(AskAnswer {
                     question_id,
@@ -4951,14 +5245,39 @@ impl PiFtuiModel {
                     other,
                 });
                 let next = index + 1;
+                if next == ask.request.request.questions.len()
+                    && let Err(error) = crate::ask::validate_response(
+                        &ask.request.request,
+                        &AskResponse {
+                            answers: ask.answers.clone(),
+                            dismissed: false,
+                        },
+                    )
+                {
+                    // The asynchronous reply pump must never be left with
+                    // an invalid answer after this card releases its editor.
+                    let _ = ask.answers.pop();
+                    self.active_ask = Some(ask);
+                    self.input.set_text(&raw);
+                    let text = format!("  ! {}", sanitize(&error.to_string()));
+                    self.push_entry(EntryRole::Ask, text);
+                    self.scroll_from_tail = 0;
+                    return;
+                }
+                let echo = sanitize(&echo).into_owned();
+                self.push_entry(EntryRole::Ask, echo);
                 if next < ask.request.request.questions.len() {
                     self.push_ask_card(&ask.request, next);
                     ask.question_index = next;
+                    ask.selected = 0;
+                    ask.checked.clear();
+                    ask.card_entry = self.transcript.len().saturating_sub(1);
                     self.active_ask = Some(ask);
+                    self.refresh_ask_card();
                 } else {
                     self.scroll_from_tail = 0;
                     self.send_ask_reply(ask.request.id, ask.answers, false);
-                    self.maybe_activate_queued_ext();
+                    self.activate_next_input_card();
                 }
             }
         }
@@ -5351,7 +5670,7 @@ impl PiFtuiModel {
             || self.goal_draft.is_some()
             || self.active_ask.is_some()
             || self.active_ext.is_some()
-            || !self.ext_queue.is_empty()
+            || !self.input_card_queue.is_empty()
             || self.login_pending.is_some()
             || self.picker.is_some()
             || self.custom_overlay_open()
@@ -5591,7 +5910,7 @@ impl PiFtuiModel {
     /// Slash-command routing seed (mirrors submit_message's chain; only
     /// commands the preview can honor are wired). Returns true when the
     /// input was consumed as a command (including local errors).
-    fn route_slash_command(&mut self, clean: &str) -> bool {
+    pub(crate) fn route_slash_command(&mut self, clean: &str) -> bool {
         // Case-insensitive like SlashCommand::parse in the bubbletea stack.
         // Token-exact: /model and /m route here; /mode or /modelx fall
         // through to the tail (extension dispatch), matching bubbletea.
@@ -5659,12 +5978,11 @@ impl PiFtuiModel {
                             format!("switching model to {target} ..."),
                         );
                         self.begin_busy(format!("switching model to {target} ..."));
-                        self.send_command(UiCommand::SetModel { provider, model });
-                        // The driver runs commands in order: the level
-                        // applies to the model just selected.
-                        if let Some(level) = level {
-                            self.send_command(UiCommand::SetThinking(Some(level)));
-                        }
+                        self.send_command(UiCommand::SetModel {
+                            provider,
+                            model,
+                            thinking: level,
+                        });
                     }
                     Err(message) => self.push_entry(EntryRole::Error, message),
                 }
@@ -5719,6 +6037,7 @@ impl PiFtuiModel {
             return true;
         }
         if canon == "/exit" || canon == "/quit" || canon == "/q" {
+            self.program_resume.user_quit();
             self.pending_quit = true;
             return true;
         }
@@ -5900,20 +6219,8 @@ impl PiFtuiModel {
             });
             return true;
         }
-        let canon = clean.to_ascii_lowercase();
-        if canon == "/shake" || canon == "/compact shake" {
-            self.start_compaction_command(clean, true, None);
-            return true;
-        }
-        if let Some(focus) = strip_command(clean, "/compact") {
-            // OMP parseCompactArgs: text after `/compact` is focus for the
-            // summary (it used to fall through to "not implemented").
-            let focus = focus.trim();
-            self.start_compaction_command(
-                clean,
-                false,
-                (!focus.is_empty()).then(|| focus.to_string()),
-            );
+        if let Some((mode, instructions)) = parse_compaction_command(clean) {
+            self.start_compaction_command(clean, mode, instructions.map(str::to_string));
             return true;
         }
         if let Some(rest) = strip_command(clean, "/undo") {
@@ -6017,7 +6324,7 @@ impl PiFtuiModel {
                 EntryRole::System,
                 String::from(
                     "pi commands: /model or /switch [model[:level]], /queue <message>, /resume, /new, \
-                     /session, /name <name>, /plan, /goal status, /compact [focus], /tree, /undo [n], /redo [n], \
+                     /session, /name <name>, /plan, /goal status, /compact [shake|aggressive] [focus], /tree, /undo [n], /redo [n], \
                      /export [path], /copy [code|cmd|link], /dump, /pin, /delete, /share, /tan <task>, /usage, /mcp, \
                      /add-dir <dir>, /remove-dir <dir>, /crash [list|show|delete], \
                      /thinking or /effort [level], /fast [tier], /skillful [on|off|status], /branch (or Esc Esc), /theme [name], /changelog, /clear, /hotkeys, \
@@ -6614,6 +6921,7 @@ impl PiFtuiModel {
                     self.send_command(UiCommand::SetModel {
                         provider: provider.to_string(),
                         model: model.to_string(),
+                        thinking: None,
                     });
                 } else {
                     self.push_entry(EntryRole::Error, format!("malformed model entry: {choice}"));
@@ -6858,7 +7166,7 @@ impl PiFtuiModel {
     fn start_compaction_command(
         &mut self,
         command: &str,
-        shake: bool,
+        mode: ManualCompactionMode,
         instructions: Option<String>,
     ) {
         let Some(owner_session_id) = self.displayed_session_id.clone() else {
@@ -6870,15 +7178,10 @@ impl PiFtuiModel {
             return;
         };
         let request = CompactionRequest::new(owner_session_id);
-        let work = if shake {
-            UiCommand::Shake {
-                request: request.clone(),
-            }
-        } else {
-            UiCommand::Compact {
-                instructions,
-                request: request.clone(),
-            }
+        let work = UiCommand::Compact {
+            mode,
+            instructions,
+            request: request.clone(),
         };
         if !self.try_send_command(work) {
             self.input.set_text(command);
@@ -6889,10 +7192,10 @@ impl PiFtuiModel {
             return;
         }
         self.compaction_request = Some(request);
-        let label = if shake {
-            "shaking conversation ..."
-        } else {
-            "compacting conversation ..."
+        let label = match mode {
+            ManualCompactionMode::Shake => "shaking conversation ...",
+            ManualCompactionMode::Aggressive => "compacting conversation aggressively ...",
+            ManualCompactionMode::Summary => "compacting conversation ...",
         };
         self.begin_busy(label);
         self.push_entry(EntryRole::System, label.to_string());
@@ -6985,6 +7288,21 @@ impl PiFtuiModel {
     /// The active busy operation's status label, if any.
     fn busy_label(&self) -> Option<&str> {
         self.busy.as_ref().map(|op| op.label.as_str())
+    }
+
+    fn refresh_program_status(&mut self) {
+        let foreground = if self.login_pending.is_some() {
+            Some(TerminalStatus::Auth)
+        } else {
+            TerminalStatus::for_card(
+                self.active_ask
+                    .as_ref()
+                    .and_then(|card| card.request.request.questions.get(card.question_index)),
+                self.active_ext.as_ref(),
+            )
+            .or_else(|| (self.state == AgentUiState::Working).then_some(TerminalStatus::Working))
+        };
+        self.program_status.refresh(foreground);
     }
 
     /// Carry out an extension UI effect, reporting whether it was handled.
@@ -7520,6 +7838,7 @@ impl PiFtuiModel {
                     // Issue #205: cancel the in-flight turn before quitting;
                     // otherwise teardown blocks on the driver joining a full
                     // provider stream plus remaining tool calls.
+                    self.program_resume.user_quit();
                     self.abort_before_quit();
                     return Cmd::quit();
                 }
@@ -7538,6 +7857,13 @@ impl PiFtuiModel {
                     // A picker selection may have armed a busy operation
                     // (model switch, session load); start its spinner chain.
                     return self.take_busy_tick();
+                }
+
+                // A visible picker/custom overlay owns the keyboard ahead
+                // of any question card underneath it. Otherwise the card's
+                // advertised keys take precedence over editor bindings.
+                if self.handle_ask_navigation(key) || self.handle_ext_navigation(key) {
+                    return Cmd::none();
                 }
 
                 // Resolve through the shared keybinding catalog so user
@@ -7736,18 +8062,12 @@ impl PiFtuiModel {
                         return self.consume_scroll(|m| m.scroll_down(page));
                     }
                     Some(AppAction::Exit) if self.input.is_empty() => {
+                        self.program_resume.user_quit();
                         self.abort_handoff();
                         return Cmd::quit();
                     }
                     Some(AppAction::Interrupt) if self.active_ask.is_some() => {
-                        // Escape dismisses the pending ask card.
-                        if let Some(ask) = self.active_ask.take() {
-                            self.push_entry(EntryRole::Ask, String::from("  (dismissed)"));
-                            self.scroll_from_tail = 0;
-                            self.send_ask_reply(ask.request.id, Vec::new(), true);
-                            self.input.set_text("");
-                            self.maybe_activate_queued_ext();
-                        }
+                        self.cancel_active_ask();
                         return Cmd::none();
                     }
                     Some(AppAction::Interrupt) if self.active_ext.is_some() => {
@@ -7819,6 +8139,7 @@ impl PiFtuiModel {
                     Some(AppAction::CursorLineEnd) if self.input.is_empty() => {
                         // End with an empty editor resumes tail-follow; with
                         // content it falls through to the editor's line-end.
+                        self.prompt_viewport_focus = None;
                         self.scroll_from_tail = 0;
                         return Cmd::none();
                     }
@@ -7976,10 +8297,9 @@ impl PiFtuiModel {
                             });
                         }
                         // The pasted screenshot is attached when the prompt
-                        // is sent, through its `@file` reference. Under WSL
-                        // the paste starts powershell.exe (seconds), so it
-                        // runs off the loop thread there.
-                        if crate::interactive::running_under_wsl() {
+                        // is sent, through its `@file` reference. PowerShell
+                        // captures run off the loop thread on Windows and WSL.
+                        if crate::interactive::windows_clipboard_images_use_powershell() {
                             return Cmd::task(move || PiFtuiMsg::PastedImage {
                                 request_id,
                                 reference: crate::interactive::paste_clipboard_image_ref(),
@@ -8200,6 +8520,7 @@ impl PiFtuiModel {
             false
         };
         if let Some(request) = self.active_ext.take() {
+            self.active_ext_navigation = None;
             self.send_ext_reply(ExtensionUiResponse {
                 id: request.id,
                 value: None,
@@ -8207,22 +8528,84 @@ impl PiFtuiModel {
             });
             dismissed = true;
         }
-        let queued = std::mem::take(&mut self.ext_queue);
+        let queued = std::mem::take(&mut self.input_card_queue);
         if !queued.is_empty() {
             dismissed = true;
         }
-        for request in queued {
-            self.send_ext_reply(ExtensionUiResponse {
-                id: request.id,
-                value: None,
-                cancelled: true,
-            });
+        for card in queued {
+            match card {
+                QueuedInputCard::Ask(request) => {
+                    self.send_ask_reply(request.id, Vec::new(), true);
+                }
+                QueuedInputCard::Extension(request) => {
+                    self.send_ext_reply(ExtensionUiResponse {
+                        id: request.id,
+                        value: None,
+                        cancelled: true,
+                    });
+                }
+            }
         }
         if dismissed {
+            self.prompt_viewport_focus = None;
             self.input.set_text("");
         }
         self.restore_card_draft_after_cards_settle();
         dismissed
+    }
+
+    fn extension_request_is_pending(&self, id: &str) -> bool {
+        self.ext_request_liveness
+            .get(id)
+            .is_none_or(|active| active.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Release only the modal whose host waiter ended. A delayed retirement
+    /// must not clear another request's answer or the restored editor draft.
+    fn retire_extension_request(&mut self, id: &str) {
+        let queued_before = self.input_card_queue.len();
+        self.input_card_queue.retain(
+            |card| !matches!(card, QueuedInputCard::Extension(request) if request.id == id),
+        );
+        let removed_queued = self.input_card_queue.len() != queued_before;
+        let released = self
+            .active_ext
+            .as_ref()
+            .is_some_and(|request| request.id == id);
+        if released {
+            self.active_ext = None;
+            self.active_ext_navigation = None;
+            self.prompt_viewport_focus = None;
+            self.input.set_text("");
+            self.push_entry(EntryRole::Ask, String::from("  (request ended)"));
+            self.scroll_from_tail = 0;
+        }
+        self.ext_request_liveness.remove(id);
+        if released {
+            self.activate_next_input_card();
+        }
+        if released || removed_queued {
+            self.restore_card_draft_after_cards_settle();
+        }
+    }
+
+    /// The waiter can end before its retirement event reaches this queue.
+    /// Prune against its shared authority before interpreting keyboard input.
+    fn prune_expired_extension_cards(&mut self) -> bool {
+        let expired: Vec<_> = self
+            .ext_request_liveness
+            .iter()
+            .filter(|(_, active)| !active.load(std::sync::atomic::Ordering::Acquire))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let released = self
+            .active_ext
+            .as_ref()
+            .is_some_and(|request| expired.contains(&request.id));
+        for id in expired {
+            self.retire_extension_request(&id);
+        }
+        released
     }
 
     /// Snapshot the pre-card editor exactly once per contiguous card burst.
@@ -8243,7 +8626,10 @@ impl PiFtuiModel {
     /// Explicit merge policy: after the last response-bearing card settles,
     /// restore the original draft only into an empty editor.
     fn restore_card_draft_after_cards_settle(&mut self) {
-        if self.active_ask.is_some() || self.active_ext.is_some() || !self.ext_queue.is_empty() {
+        if self.active_ask.is_some()
+            || self.active_ext.is_some()
+            || !self.input_card_queue.is_empty()
+        {
             return;
         }
         if self.input.text().is_empty()
@@ -8262,6 +8648,7 @@ impl PiFtuiModel {
         self.retire_tool_progress();
         self.current_tool = None;
         self.transcript.clear();
+        self.prompt_viewport_focus = None;
         self.render_cache.borrow_mut().clear();
         self.streaming.clear();
         // A resumed conversation's prompts become recallable (up arrow) when
@@ -8310,6 +8697,44 @@ impl PiFtuiModel {
         self.scroll_from_tail = 0;
     }
 
+    fn ask_card_is_present(&self, id: &str) -> bool {
+        self.active_ask
+            .as_ref()
+            .is_some_and(|ask| ask.request.id == id)
+            || self
+                .input_card_queue
+                .iter()
+                .any(|card| matches!(card, QueuedInputCard::Ask(request) if request.id == id))
+    }
+
+    fn extension_card_is_present(&self, id: &str) -> bool {
+        self.active_ext
+            .as_ref()
+            .is_some_and(|request| request.id == id)
+            || self
+                .input_card_queue
+                .iter()
+                .any(|card| matches!(card, QueuedInputCard::Extension(request) if request.id == id))
+    }
+
+    /// Make the FIFO's next Ask reachable without replacing another card's
+    /// answer or taking a second snapshot of the ordinary editor draft.
+    fn activate_ask_request(&mut self, request: AskUiRequest) {
+        self.autocomplete.close();
+        self.capture_preexisting_card_draft();
+        self.push_ask_card(&request, 0);
+        let card_entry = self.transcript.len().saturating_sub(1);
+        self.active_ask = Some(ActiveAsk {
+            request,
+            question_index: 0,
+            answers: Vec::new(),
+            selected: 0,
+            checked: Vec::new(),
+            card_entry,
+        });
+        self.refresh_ask_card();
+    }
+
     /// Render an extension UI prompt into the transcript and make it the
     /// active reply target.
     fn activate_ext_request(&mut self, request: ExtensionUiRequest) {
@@ -8319,7 +8744,30 @@ impl PiFtuiModel {
         let text = sanitize(card.trim_end()).into_owned();
         self.push_entry(EntryRole::Ask, text);
         self.scroll_from_tail = 0;
+        self.active_ext_navigation = match request.method.as_str() {
+            // Confirmations default to the safe, non-approving choice.
+            "confirm" => Some(ActiveExtNavigation {
+                request_id: request.id.clone(),
+                selected: 1,
+                card_entry: self.transcript.len().saturating_sub(1),
+            }),
+            "select"
+                if request
+                    .payload
+                    .get("options")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|options| !options.is_empty()) =>
+            {
+                Some(ActiveExtNavigation {
+                    request_id: request.id.clone(),
+                    selected: 0,
+                    card_entry: self.transcript.len().saturating_sub(1),
+                })
+            }
+            _ => None,
+        };
         self.active_ext = Some(request);
+        self.refresh_ext_card();
     }
 
     fn send_ext_reply(&self, response: ExtensionUiResponse) {
@@ -8334,6 +8782,7 @@ impl PiFtuiModel {
         let Some(request) = self.active_ext.take() else {
             return;
         };
+        self.prompt_viewport_focus = None;
         let raw = self.input.text();
         self.input.set_text("");
         match parse_extension_ui_response(&request, &raw) {
@@ -8352,27 +8801,45 @@ impl PiFtuiModel {
                 self.push_entry(EntryRole::Ask, echo);
                 self.scroll_from_tail = 0;
                 self.send_ext_reply(response);
-                self.maybe_activate_queued_ext();
+                self.active_ext_navigation = None;
+                self.activate_next_input_card();
             }
         }
     }
 
-    /// Activate a queued extension prompt once no ask card or prompt is
-    /// holding the input line.
-    fn maybe_activate_queued_ext(&mut self) {
+    /// Promote the oldest live request of either kind once the current card
+    /// releases the editor. Expiry never reorders the remaining requests.
+    fn activate_next_input_card(&mut self) {
         if self.active_ask.is_some() || self.active_ext.is_some() {
             return;
         }
-        if let Some(next) = self.ext_queue.pop_front() {
-            self.activate_ext_request(next);
-        } else {
-            self.restore_card_draft_after_cards_settle();
+        while let Some(next) = self.input_card_queue.pop_front() {
+            match next {
+                QueuedInputCard::Ask(request) => {
+                    if !self.ask_request_is_pending(&request.id) {
+                        continue;
+                    }
+                    self.activate_ask_request(request);
+                    return;
+                }
+                QueuedInputCard::Extension(request) => {
+                    if !self.extension_request_is_pending(&request.id) {
+                        self.ext_request_liveness.remove(&request.id);
+                        continue;
+                    }
+                    self.activate_ext_request(request);
+                    return;
+                }
+            }
         }
+        self.restore_card_draft_after_cards_settle();
     }
 
     /// Cancel the active extension prompt (escape path).
     fn cancel_active_ext(&mut self) {
         if let Some(request) = self.active_ext.take() {
+            self.active_ext_navigation = None;
+            self.prompt_viewport_focus = None;
             self.push_entry(EntryRole::Ask, String::from("  (cancelled)"));
             self.scroll_from_tail = 0;
             self.send_ext_reply(ExtensionUiResponse {
@@ -8381,7 +8848,7 @@ impl PiFtuiModel {
                 cancelled: true,
             });
             self.input.set_text("");
-            self.maybe_activate_queued_ext();
+            self.activate_next_input_card();
         }
     }
 
@@ -8418,14 +8885,14 @@ impl PiFtuiModel {
             .web_remote
             .as_ref()
             .map(|web| web.bridge.redaction_scope());
-        self.conversation_text_scoped(width, scope.as_ref())
+        self.conversation_text_scoped(width, scope.as_ref()).0
     }
 
     fn conversation_text_scoped(
         &self,
         width: u16,
         scope: Option<&WebRemoteRedactionScope>,
-    ) -> Text<'static> {
+    ) -> (Text<'static>, Option<usize>) {
         // Assistant output always renders as markdown, matching the glamour
         // treatment in the bubbletea stack (auto-detection would leave short
         // or mostly-plain replies unstyled). Tables are fitted to the body
@@ -8461,8 +8928,28 @@ impl PiFtuiModel {
             web.private_lines.borrow_mut().clear();
             web.sensitivity.borrow_mut().truncate(self.transcript.len());
         }
+        let mut focused_row = None;
         for (idx, entry) in self.transcript.iter().enumerate() {
             let first_line = lines.len();
+            if let Some(focus) = &self.prompt_viewport_focus
+                && entry.revision == focus.entry_revision
+                && entry.role == EntryRole::Ask
+            {
+                // Ask cards are plain role blocks with no prefix. Measure
+                // their preceding rows using the same Unicode-aware wrap
+                // path as the displayed block, including cached frames.
+                let preceding_rows: usize = entry
+                    .text
+                    .lines()
+                    .take(focus.line)
+                    .map(|line| {
+                        let line =
+                            ftui::text::Line::styled(line.to_string(), entry.role.style(&palette));
+                        wrap_body_line(&line, wrap_width, &theme).len()
+                    })
+                    .sum();
+                focused_row = Some(first_line + preceding_rows);
+            }
             let local_only = entry.local_only
                 || self
                     .web_remote
@@ -8570,7 +9057,7 @@ impl PiFtuiModel {
             lines.extend(tail);
             self.record_web_private_lines(true, first_line..lines.len());
         }
-        Text::from_lines(lines)
+        (Text::from_lines(lines), focused_row)
     }
 }
 
@@ -8654,7 +9141,7 @@ impl PiFtuiModel {
     fn web_sensitive_surface(&self) -> bool {
         self.active_ask.is_some()
             || self.active_ext.is_some()
-            || !self.ext_queue.is_empty()
+            || !self.input_card_queue.is_empty()
             || self.login_pending.is_some()
             || self.login_draft.is_some()
             || self.mcp_auth_request.is_some()
@@ -9012,11 +9499,17 @@ impl Model for PiFtuiModel {
 
     fn update(&mut self, msg: PiFtuiMsg) -> Cmd<PiFtuiMsg> {
         let probe = self.watchdog.start();
+        if matches!(&msg, PiFtuiMsg::Term(Event::Key(key)) if key.kind == ftui::KeyEventKind::Press)
+        {
+            self.program_status.resting = TerminalStatus::Idle;
+        }
         // Also inspect entry: a synchronous external editor recursively
         // updates after transiently handing ownership to the terminal.
         self.discard_stale_image_pastes();
         self.close_stale_autocomplete();
-        if self.prune_expired_ask_card()
+        let released_ask = self.prune_expired_ask_card();
+        let released_extension = self.prune_expired_extension_cards();
+        if (released_ask || released_extension)
             && matches!(
                 &msg,
                 PiFtuiMsg::Term(Event::Key(_) | Event::Paste(_) | Event::Mouse(_))
@@ -9027,6 +9520,7 @@ impl Model for PiFtuiModel {
             self.apply_pending_input_restores();
             self.discard_stale_image_pastes();
             self.close_stale_autocomplete();
+            self.refresh_program_status();
             self.watchdog.finish(LoopPhase::Input, probe);
             return Cmd::none();
         }
@@ -9059,8 +9553,10 @@ impl Model for PiFtuiModel {
                 | PiFtuiMsg::Agent(PiMsg::SetEditorText { .. })
         ) || matches!(
             &msg,
-            PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(request))
-                if request.method == "set_editor_text"
+            PiFtuiMsg::Agent(
+                PiMsg::ExtensionUiRequest(request)
+                    | PiMsg::ExtensionUiRequestTracked { request, .. }
+            ) if request.method == "set_editor_text"
         );
         let mut cmd = match msg {
             PiFtuiMsg::Term(event) => {
@@ -9078,6 +9574,7 @@ impl Model for PiFtuiModel {
             } => {
                 // The external editor has returned terminal ownership.
                 self.suspending = false;
+                self.program_resume.regained_terminal();
                 let cmd = self.handle_term(&Event::Resize { width, height });
                 match text {
                     Ok(text) => {
@@ -9121,11 +9618,13 @@ impl Model for PiFtuiModel {
             PiFtuiMsg::Resumed => {
                 self.input.reset_mouse_interaction();
                 self.suspending = false;
+                self.program_resume.regained_terminal();
                 Cmd::none()
             }
             PiFtuiMsg::SuspendFinished(result) => {
                 self.input.reset_mouse_interaction();
                 self.suspending = false;
+                self.program_resume.regained_terminal();
                 match result {
                     Ok((width, height)) => self.handle_term(&Event::Resize { width, height }),
                     Err(error) => {
@@ -9160,6 +9659,9 @@ impl Model for PiFtuiModel {
         if !self.suspending && std::mem::take(&mut self.heartbeat_parked) && self.heartbeat_needed()
         {
             cmd = Cmd::batch(vec![cmd, self.arm_heartbeat()]);
+        }
+        if !self.suspending {
+            self.refresh_program_status();
         }
         self.watchdog.finish(phase, probe);
         cmd
@@ -9415,15 +9917,29 @@ impl PiFtuiModel {
             // Conversation body with tail-follow scroll. `scroll_from_tail
             // == 0` sticks to the bottom; scrolling up pins an offset
             // measured from the tail so streaming appends don't yank the view.
-            let body_text = self.conversation_text_scoped(regions.body.width, scope);
+            let (body_text, focused_row) = self.conversation_text_scoped(regions.body.width, scope);
             let total_lines = body_text.lines().len();
             let visible = usize::from(regions.body.height).max(1);
             // Record the authoritative total for update()'s scroll clamping
             // (issue #206); see `rendered_total_lines`.
             self.rendered_total_lines.set(total_lines);
-            let from_tail = self
-                .scroll_from_tail
-                .min(total_lines.saturating_sub(visible));
+            let max_from_tail = total_lines.saturating_sub(visible);
+            let mut from_tail = self.scroll_from_tail.min(max_from_tail);
+            if let Some(focus) = &self.prompt_viewport_focus
+                && let Some(row) = focused_row.filter(|row| *row < total_lines)
+            {
+                let current = focus.from_tail.get().min(max_from_tail);
+                let offset = total_lines.saturating_sub(visible + current);
+                let offset = if row < offset {
+                    row
+                } else if row >= offset.saturating_add(visible) {
+                    row.saturating_add(1).saturating_sub(visible)
+                } else {
+                    offset
+                };
+                from_tail = max_from_tail.saturating_sub(offset);
+                focus.from_tail.set(from_tail);
+            }
             let offset = total_lines.saturating_sub(visible + from_tail);
             if let Some(web) = &self.web_remote {
                 let mut hidden = web.hidden_rows.borrow_mut();
@@ -9953,8 +10469,34 @@ const INLINE_MAX_HEIGHT: u16 = 15;
 /// Default budget for an extension UI prompt when the request carries none.
 const EXT_UI_TIMEOUT_MS: u64 = 300_000;
 
+struct FtuiPendingUiRequest {
+    caller_id: String,
+    sender: Option<asupersync::channel::oneshot::Sender<ExtensionUiResponse>>,
+    active: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FtuiPendingUiRequest {
+    fn new(
+        caller_id: String,
+        sender: asupersync::channel::oneshot::Sender<ExtensionUiResponse>,
+    ) -> Self {
+        Self {
+            caller_id,
+            sender: Some(sender),
+            active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }
+    }
+}
+
+impl Drop for FtuiPendingUiRequest {
+    fn drop(&mut self) {
+        self.active
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Driver-side extension UI surface (bd-1eoh4): forwards requests to the UI
-/// as `PiMsg::ExtensionUiRequest` and awaits the typed reply routed back over
+/// as `PiMsg::ExtensionUiRequestTracked` and awaits the typed reply routed back over
 /// the extension reply channel — the same oneshot-pending shape as
 /// `AskTool::install_channel_ui`.
 struct FtuiExtensionUiHandler {
@@ -9963,12 +10505,7 @@ struct FtuiExtensionUiHandler {
     // this reference weak so the routing slot cannot create an owner cycle.
     command_registry: std::sync::Weak<Mutex<Option<crate::extensions::ExtensionManager>>>,
     reply_channel_open: std::sync::atomic::AtomicBool,
-    pending: Mutex<
-        std::collections::HashMap<
-            String,
-            asupersync::channel::oneshot::Sender<ExtensionUiResponse>,
-        >,
-    >,
+    pending: Mutex<std::collections::HashMap<String, FtuiPendingUiRequest>>,
 }
 
 impl FtuiExtensionUiHandler {
@@ -9998,23 +10535,37 @@ impl FtuiExtensionUiHandler {
         }
     }
 
-    fn resolve(&self, response: ExtensionUiResponse) {
-        let cx = crate::agent_cx::AgentCx::for_current_or_request();
-        let sender = self
+    fn take_pending(&self, id: &str) -> Option<FtuiPendingUiRequest> {
+        let mut pending = self
             .pending
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&response.id);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending
+            .get(id)?
+            .active
+            .store(false, std::sync::atomic::Ordering::Release);
+        pending.remove(id)
+    }
+
+    fn resolve(&self, mut response: ExtensionUiResponse) {
+        let cx = crate::agent_cx::AgentCx::for_current_or_request();
+        let sender = self.take_pending(&response.id).and_then(|mut pending| {
+            response.id.clone_from(&pending.caller_id);
+            pending.sender.take()
+        });
         if let Some(sender) = sender {
             let _ = sender.send(cx.cx(), response);
         }
     }
 
     fn drop_pending(&self, id: &str) {
-        self.pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(id);
+        if self.take_pending(id).is_some() {
+            // The registry guard is gone before notifying the UI. Resolved
+            // requests were already removed and need no retirement event.
+            let _ = self
+                .agent_tx
+                .send(PiMsg::ExtensionUiRequestRetired { id: id.to_string() });
+        }
     }
 
     fn cancel_all_pending(&self) -> usize {
@@ -10025,12 +10576,20 @@ impl FtuiExtensionUiHandler {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.reply_channel_open
                 .store(false, std::sync::atomic::Ordering::Release);
+            for request in pending.values() {
+                request
+                    .active
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
             std::mem::take(&mut *pending)
         };
         let count = pending.len();
         let cx = crate::agent_cx::AgentCx::for_current_or_request();
-        for (id, sender) in pending {
-            let _ = sender.send(cx.cx(), Self::cancelled_response(id));
+        for (id, mut request) in pending {
+            if let Some(sender) = request.sender.take() {
+                let _ = sender.send(cx.cx(), Self::cancelled_response(request.caller_id.clone()));
+            }
+            let _ = self.agent_tx.send(PiMsg::ExtensionUiRequestRetired { id });
         }
         count
     }
@@ -10069,6 +10628,14 @@ impl crate::sdk::ExtensionUiHandler for FtuiExtensionUiHandler {
         }
         let timeout_ms = request.timeout_ms.unwrap_or(EXT_UI_TIMEOUT_MS);
         let (reply_tx, mut reply_rx) = asupersync::channel::oneshot::channel();
+        let caller_id = id;
+        // Callers can reuse IDs. Replies and lease retirement must identify
+        // this exact incarnation without changing the caller-visible ID.
+        let id = format!("ftui-ui-{}", uuid::Uuid::new_v4());
+        let mut request = request;
+        request.id.clone_from(&id);
+        let pending_request = FtuiPendingUiRequest::new(caller_id.clone(), reply_tx);
+        let active = Arc::clone(&pending_request.active);
         {
             let mut pending = self
                 .pending
@@ -10078,22 +10645,34 @@ impl crate::sdk::ExtensionUiHandler for FtuiExtensionUiHandler {
                 .reply_channel_open
                 .load(std::sync::atomic::Ordering::Acquire)
             {
-                return Ok(Some(Self::cancelled_response(id)));
+                return Ok(Some(Self::cancelled_response(caller_id)));
             }
-            pending.insert(id.clone(), reply_tx);
-            if self
-                .agent_tx
-                .send(PiMsg::ExtensionUiRequest(request))
-                .is_err()
-            {
-                pending.remove(&id);
-                return Ok(None);
-            }
+            pending.insert(id.clone(), pending_request);
         }
         let _pending_reply = FtuiPendingUiLease {
             handler: self,
             id: id.clone(),
         };
+        if self
+            .agent_tx
+            .send(PiMsg::ExtensionUiRequestTracked {
+                request,
+                pending: active,
+            })
+            .is_err()
+        {
+            return Ok(None);
+        }
+        if !self
+            .reply_channel_open
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            // Shutdown can retire admission before this publication. Repeat
+            // retirement afterward so a late request cannot reopen its card.
+            let _ = self
+                .agent_tx
+                .send(PiMsg::ExtensionUiRequestRetired { id: id.clone() });
+        }
         let waited = asupersync::time::timeout(
             asupersync::time::wall_now(),
             std::time::Duration::from_millis(timeout_ms),
@@ -10105,8 +10684,7 @@ impl crate::sdk::ExtensionUiHandler for FtuiExtensionUiHandler {
         } else {
             // UI gone or user never answered: report a cancel so the
             // extension gets a definitive answer instead of hanging.
-            self.drop_pending(&id);
-            Ok(Some(Self::cancelled_response(id)))
+            Ok(Some(Self::cancelled_response(caller_id)))
         }
     }
 }
@@ -10410,8 +10988,14 @@ fn poll_ask_reply(current_ask: &CurrentAsk, ask_reply_rx: &Receiver<AskUiReply>)
             let guard = current_ask
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(ask) = guard.as_ref() {
-                let _ = ask.respond_ui(&reply.request_id, reply.response);
+            if let Some(ask) = guard.as_ref()
+                && let Err(error) = ask.respond_ui(&reply.request_id, reply.response)
+            {
+                tracing::warn!(
+                    request_id = %reply.request_id,
+                    %error,
+                    "local Ask response rejected after UI validation"
+                );
             }
             AskReplyPoll::Resolved
         }
@@ -10524,37 +11108,54 @@ async fn run_tan_command(
     // Capture before spawning: a later /model command must not retarget work
     // the user has already delegated to this background child.
     let tools = handle.session().agent.shared_tools().snapshot();
+    let hub = match tools
+        .job_session_scope()
+        .agent_hub_for_session(&owner_session_id)
+    {
+        Ok(hub) => hub,
+        Err(error) => {
+            let _ = agent_tx.send(PiMsg::AgentError(format!("/tan: {error}")));
+            return;
+        }
+    };
     let parent_model = tools.model_scope().current();
     let cost_budget = tools.cost_scope().current();
     let tool = crate::subagents::SubagentTool::new(cwd)
+        .with_workspace(handle.workspace().unwrap_or_default())
+        .with_secrets_settings(config.secrets.as_ref())
         .with_role_model_selection(role_selection)
         .with_model_config(Some(config))
         .with_parent_model(parent_model)
         .with_cost_budget(cost_budget);
     // ubs:ignore Sender clone per background job — the task must own its sender
     let tx = agent_tx.clone();
-    runtime_handle.spawn(async move {
-        let message = match tool.run_background_tan(&work).await {
-            // Two deliveries, exactly as the classic stack does it
-            // (`completed_tan_event`): the summary is queued through the
-            // background-jobs seam for the parent AGENT to pick up at its next
-            // idle turn boundary, and the card is what the USER sees. The
-            // agent half needs nothing from this stack — `Agent` drains
-            // completion notices itself, so it already worked here.
-            Ok(completion) => {
-                crate::jobs::push_completion_notice(&owner_session_id, completion.follow_up_text())
-                    .map_or_else(
-                        |err| format!("(/tan failed to queue follow-up)\n{err}"),
-                        |()| completion.card_text(),
-                    )
-            }
-            Err(err) => format!("(/tan failed)\n{err}"),
-        };
-        let _ = tx.send(PiMsg::SessionSystemNote {
-            owner_session_id,
-            message,
-        });
-    });
+    runtime_handle.spawn(crate::agent_hub::with_registry(
+        Arc::clone(&hub),
+        async move {
+            let message = match tool.run_background_tan(&work).await {
+                // Two deliveries, exactly as the classic stack does it
+                // (`completed_tan_event`): the summary is queued through the
+                // background-jobs seam for the parent AGENT to pick up at its next
+                // idle turn boundary, and the card is what the USER sees. The
+                // agent half needs nothing from this stack — `Agent` drains
+                // completion notices itself, so it already worked here.
+                Ok(completion) => crate::jobs::push_completion_notice_in_hub(
+                    &owner_session_id,
+                    completion.follow_up_text(),
+                    &hub,
+                )
+                .map_or_else(
+                    |err| format!("(/tan failed to queue follow-up)\n{err}"),
+                    |()| completion.card_text(),
+                ),
+                Err(err) => format!("(/tan failed)\n{err}"),
+            };
+            let _ = tx.send(PiMsg::SessionSystemNote {
+                owner_session_id,
+                message,
+            });
+        },
+    ));
 }
 
 /// Run one prompt as a controlled turn (`session_control`): its control lane
@@ -12025,13 +12626,17 @@ fn adopt_stored_credentials(
 }
 
 /// Handle a model switch in the driver, reporting the outcome to the UI.
-async fn run_set_model_command(
+pub(crate) async fn run_set_model_command(
     handle: &mut crate::sdk::AgentSessionHandle,
     provider: &str,
     model: &str,
+    thinking: Option<crate::model::ThinkingLevel>,
     agent_tx: &Sender<PiMsg>,
 ) -> bool {
-    let result = handle.set_model(provider, model).await;
+    let result = match thinking {
+        Some(level) => handle.set_model_with_thinking(provider, model, level).await,
+        None => handle.set_model(provider, model).await,
+    };
     let selected = result.is_ok();
     let msg = match result {
         Ok(()) => {
@@ -12041,7 +12646,12 @@ async fn run_set_model_command(
                 || format!("{provider}/{model}"),
                 |entry| entry.model.display_label(),
             );
-            PiMsg::System(format!("model set to {label}"))
+            if thinking.is_some() {
+                let level = thinking_level_label(handle, handle.thinking_level());
+                PiMsg::System(format!("model set to {label}; thinking: {level}"))
+            } else {
+                PiMsg::System(format!("model set to {label}"))
+            }
         }
         Err(err) => PiMsg::AgentError(format!("model switch: {err}")),
     };
@@ -12076,12 +12686,12 @@ async fn run_prewalk_command(
 
 /// Handle `/compact` in the driver: run compaction with events translated to
 /// the UI, then replay the rewritten history into the transcript.
-/// `/compact`, or with `shake` OMP's `/shake` (drop bulky tool output, no
-/// model summary). The admitted request owns cancellation through the
+/// Supports ordinary/aggressive summaries and OMP's provider-free shake.
+/// The admitted request owns cancellation through the
 /// persistence boundary; only its terminal reply releases the UI owner.
 async fn run_compact_command(
     handle: &mut crate::sdk::AgentSessionHandle,
-    shake: bool,
+    mode: ManualCompactionMode,
     instructions: Option<&str>,
     request: CompactionRequest,
     agent_tx: &Sender<PiMsg>,
@@ -12090,7 +12700,7 @@ async fn run_compact_command(
 ) -> bool {
     run_compact_command_with_receipt(
         handle,
-        shake,
+        mode,
         instructions,
         request,
         agent_tx,
@@ -12106,7 +12716,7 @@ async fn run_compact_command(
 #[allow(clippy::too_many_arguments)]
 async fn run_compact_command_with_receipt(
     handle: &mut crate::sdk::AgentSessionHandle,
-    shake: bool,
+    mode: ManualCompactionMode,
     instructions: Option<&str>,
     request: CompactionRequest,
     agent_tx: &Sender<PiMsg>,
@@ -12117,10 +12727,10 @@ async fn run_compact_command_with_receipt(
     let _operation_abort =
         queued_compaction::OperationAbort::publish(turn_abort, turn_control, &request.abort);
     let signal = request.abort.signal();
-    let (label, done) = if shake {
-        ("shake", "conversation shaken: bulky tool output dropped")
-    } else {
-        ("compact", "conversation compacted")
+    let (label, done) = match mode {
+        ManualCompactionMode::Shake => ("shake", "conversation shaken: bulky tool output dropped"),
+        ManualCompactionMode::Aggressive => ("compact", "conversation compacted aggressively"),
+        ManualCompactionMode::Summary => ("compact", "conversation compacted"),
     };
     let owner = {
         let read = handle.with_session(|session| session.header.id.clone());
@@ -12139,13 +12749,9 @@ async fn run_compact_command_with_receipt(
                 let _ = tx.send(msg);
             });
             let on_event = progress.callback();
-            let result = if shake {
-                handle.shake_with_abort(signal, on_event).await
-            } else {
-                handle
-                    .compact_with_abort(instructions, signal, on_event)
-                    .await
-            };
+            let result = handle
+                .compact_in_mode_with_abort(mode, instructions, signal, on_event)
+                .await;
             drop(progress);
             match result {
                 // Once installation commits, refresh the durable result even
@@ -12286,20 +12892,14 @@ async fn new_session_command(
                 )));
                 return Err(issues);
             }
+            install_terminal_resume_forwarder(handle, &driver_bash_cwd(template), agent_tx);
             *current_ask
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = handle.ask_tool();
             if let Some(ask) = handle.ask_tool() {
                 drop(install_ask_forwarder(&ask, agent_tx, runtime_handle));
             }
-            let thinking_label = handle.state().await.ok().map_or_else(
-                || String::from("off"),
-                |state| {
-                    state
-                        .thinking_level
-                        .map_or_else(|| String::from("off"), |level| level.to_string())
-                },
-            );
+            let thinking_label = thinking_level_label(handle, handle.thinking_level());
             send_conversation_reset(
                 handle,
                 agent_tx,
@@ -12344,6 +12944,7 @@ async fn run_session_info_command(
         || format!("{}/{}", state.provider, state.model_id),
         |entry| crate::interactive::session_model_line(&entry),
     );
+    let thinking = thinking_level_label(handle, state.thinking_level);
     let info = handle
         .with_session(|session| {
             let file = session.path.as_ref().map_or_else(
@@ -12354,10 +12955,6 @@ async fn run_session_info_command(
             format!(
                 "Session info:\n  file: {file}\n  id: {id}\n  name: {name}\n  model: {model}\n  thinking: {thinking}\n  messageCount: {message_count}",
                 id = state.session_id.as_deref().unwrap_or("-"),
-                thinking = state
-                    .thinking_level
-                    .as_ref()
-                    .map_or_else(|| String::from("off"), ToString::to_string),
                 message_count = state.message_count,
             )
         })
@@ -12624,6 +13221,7 @@ fn write_private_file(
 /// request would carry as JSON to a private temp file.
 fn run_dump_command(handle: &mut crate::sdk::AgentSessionHandle) -> PiMsg {
     let (provider, model_id) = handle.model();
+    let thinking_label = thinking_level_label(handle, handle.thinking_level());
     let agent = &mut handle.session_mut().agent;
     if agent.messages().is_empty() {
         return PiMsg::System(String::from("No messages to dump yet."));
@@ -12644,7 +13242,7 @@ fn run_dump_command(handle: &mut crate::sdk::AgentSessionHandle) -> PiMsg {
         })
         .unwrap_or_default();
     let mut text = format!(
-        "Model: {provider}/{model_id}\nThinking: {thinking}\n{}Tools: {}\n\n",
+        "Model: {provider}/{model_id}\nThinking: {thinking_label}\n{}Tools: {}\n\n",
         service_tier
             .as_deref()
             .map_or_else(String::new, |tier| format!("Service tier: {tier}\n")),
@@ -12815,7 +13413,24 @@ fn run_fast_command(
     )
 }
 
-async fn run_set_thinking_command(
+/// Fixed reasoning has no configurable effort; the internal Off sentinel
+/// only omits the wire parameter and must not appear as disabled reasoning.
+fn thinking_level_label(
+    handle: &crate::sdk::AgentSessionHandle,
+    level: Option<crate::model::ThinkingLevel>,
+) -> String {
+    if handle
+        .session()
+        .current_model_entry()
+        .is_some_and(|entry| entry.has_fixed_reasoning())
+    {
+        String::from("fixed (always on)")
+    } else {
+        level.unwrap_or_default().to_string()
+    }
+}
+
+pub(crate) async fn run_set_thinking_command(
     handle: &mut crate::sdk::AgentSessionHandle,
     level: Option<crate::model::ThinkingLevel>,
     agent_tx: &Sender<PiMsg>,
@@ -12825,23 +13440,65 @@ async fn run_set_thinking_command(
         None => match handle.state().await {
             Ok(state) => PiMsg::System(format!(
                 "Thinking level: {}",
-                state
-                    .thinking_level
-                    .as_ref()
-                    .map_or_else(|| String::from("off"), ToString::to_string)
+                thinking_level_label(handle, state.thinking_level)
             )),
             Err(err) => PiMsg::AgentError(format!("thinking: {err}")),
         },
         Some(level) => match handle.set_thinking_level(level).await {
             Ok(()) => {
                 selected = true;
-                PiMsg::System(format!("Thinking level: {level}"))
+                let label = thinking_level_label(handle, handle.thinking_level());
+                PiMsg::System(format!("Thinking level: {label}"))
             }
             Err(err) => PiMsg::AgentError(format!("thinking: {err}")),
         },
     };
     let _ = agent_tx.send(msg);
     selected
+}
+
+/// Publish the first accepted save before a potentially long provider turn.
+/// The subscriber belongs to this handle; capturing only its store avoids a
+/// handle/listener ownership cycle. A busy store falls back to the next status
+/// snapshot instead of blocking the synchronous event callback.
+fn install_terminal_resume_forwarder(
+    handle: &crate::sdk::AgentSessionHandle,
+    cwd: &std::path::Path,
+    agent_tx: &Sender<PiMsg>,
+) {
+    let store = handle.session_store();
+    let save_enabled = handle.session().save_enabled();
+    let approval_state = handle.session().agent.approval_state();
+    let cwd = cwd.to_path_buf();
+    let tx = agent_tx.clone();
+    let _ = handle.subscribe(move |event| {
+        let crate::agent::AgentEvent::AgentStart { session_id } = event else {
+            return;
+        };
+        let Ok(session) = store.try_lock() else {
+            return;
+        };
+        if session.header.id.as_str() != session_id.as_ref() {
+            return;
+        }
+        let path = if save_enabled {
+            session
+                .persisted_resume_path()
+                .map(std::path::Path::to_path_buf)
+        } else {
+            None
+        };
+        let message = PiMsg::TerminalResume {
+            session_id: session.header.id.clone(),
+            path,
+            cwd: cwd.clone(),
+            approval_mode: approval_state
+                .as_ref()
+                .map(crate::approval::ApprovalState::mode),
+        };
+        drop(session);
+        let _ = tx.send(message);
+    });
 }
 
 /// Capture what the status line shows from the live session and send it to
@@ -12862,6 +13519,7 @@ async fn send_status_snapshot(
         crate::plan::PlanMode::Off => String::from("act"),
         other => other.as_str().to_string(),
     };
+    let save_enabled = handle.session().save_enabled();
     let totals = handle
         .with_session(|session| {
             let (_, usage) = crate::interactive::conversation_from_session(session);
@@ -12878,16 +13536,35 @@ async fn send_status_snapshot(
                     _ => None,
                 })
                 .unwrap_or(0);
-            (usage, last_prompt, session.get_name().unwrap_or_default())
+            (
+                usage,
+                last_prompt,
+                session.get_name().unwrap_or_default(),
+                session.header.id.clone(),
+                if save_enabled {
+                    session
+                        .persisted_resume_path()
+                        .map(std::path::Path::to_path_buf)
+                } else {
+                    None
+                },
+            )
         })
         .await;
-    let Ok((usage, last_prompt, session_name)) = totals else {
+    let Ok((usage, last_prompt, session_name, session_id, path)) = totals else {
         return;
     };
     let _ = agent_tx.send(PiMsg::StatusSnapshot(
         crate::interactive::FtuiStatusSnapshot {
             model,
-            thinking: handle.thinking_level().map(|level| level.to_string()),
+            thinking: if entry
+                .as_ref()
+                .is_some_and(crate::models::ModelEntry::has_fixed_reasoning)
+            {
+                Some(String::from("fixed"))
+            } else {
+                handle.thinking_level().map(|level| level.to_string())
+            },
             mode,
             cwd: home_relative(cwd),
             vcs: crate::interactive::read_vcs_info(cwd),
@@ -12897,6 +13574,17 @@ async fn send_status_snapshot(
             session_name,
         },
     ));
+    let _ = agent_tx.send(PiMsg::TerminalResume {
+        session_id,
+        path,
+        cwd: cwd.to_path_buf(),
+        approval_mode: handle
+            .session()
+            .agent
+            .approval_state()
+            .as_ref()
+            .map(crate::approval::ApprovalState::mode),
+    });
 }
 
 /// The powerline for the FTUI status row, fitted to `width` cells; segments
@@ -13114,7 +13802,7 @@ async fn run_cycle_model_command(
         )));
         return false;
     };
-    run_set_model_command(handle, provider, model, agent_tx).await
+    run_set_model_command(handle, provider, model, None, agent_tx).await
 }
 
 /// Handle `AppAction::CycleThinkingLevel` (shift+tab): step to the next
@@ -13130,7 +13818,17 @@ async fn run_cycle_thinking_command(
     let selected = matches!(&result, Ok(Some(_)));
     let msg = match result {
         Ok(Some(level)) => PiMsg::System(format!("Thinking level: {level}")),
-        Ok(None) => PiMsg::System(String::from("Current model does not support thinking")),
+        Ok(None) => PiMsg::System(String::from(
+            if handle
+                .session()
+                .current_model_entry()
+                .is_some_and(|entry| entry.has_fixed_reasoning())
+            {
+                "Thinking is fixed (always on); this model has no adjustable thinking level"
+            } else {
+                "Current model does not support thinking"
+            },
+        )),
         Err(err) => PiMsg::AgentError(format!("thinking: {err}")),
     };
     let _ = agent_tx.send(msg);
@@ -13671,6 +14369,7 @@ async fn resume_prepared_session(
     agent_tx: &Sender<PiMsg>,
     runtime_handle: &asupersync::runtime::RuntimeHandle,
 ) -> std::result::Result<bool, String> {
+    let resume_cwd = driver_bash_cwd(&options);
     match crate::sdk::create_agent_session_deferred_mcp(options).await {
         Ok(mut new_handle) => {
             if let Err(error) = prepared.retire_cost_for(&mut new_handle).await {
@@ -13698,6 +14397,7 @@ async fn resume_prepared_session(
                 )));
                 return Err(issues);
             }
+            install_terminal_resume_forwarder(handle, &resume_cwd, agent_tx);
             *current_ask
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = handle.ask_tool();
@@ -14556,6 +15256,7 @@ pub fn run(
                         &driver_command_registry,
                     ))
                     .await?;
+                install_terminal_resume_forwarder(&handle, &bash_cwd, &agent_tx);
                 if let Some(bridge) = &driver_web_bridge {
                     update_web_privacy(bridge, &handle);
                     driver_web_privacy_ready.store(true, std::sync::atomic::Ordering::Release);
@@ -14749,8 +15450,8 @@ pub fn run(
                             )
                             .await;
                         }
-                        Ok(UiCommand::SetModel { provider, model }) => {
-                            if run_set_model_command(&mut handle, &provider, &model, &agent_tx).await {
+                        Ok(UiCommand::SetModel { provider, model, thinking }) => {
+                            if run_set_model_command(&mut handle, &provider, &model, thinking, &agent_tx).await {
                                 plans.forget_model_restore();
                                 let (saved_provider, saved_model) = handle
                                     .session()
@@ -14859,12 +15560,13 @@ pub fn run(
                             .await;
                         }
                         Ok(UiCommand::Compact {
+                            mode,
                             instructions,
                             request,
                         }) => {
                             run_compact_command(
                                 &mut handle,
-                                false,
+                                mode,
                                 instructions.as_deref(),
                                 request,
                                 &agent_tx,
@@ -14885,18 +15587,6 @@ pub fn run(
                         }
                         Ok(UiCommand::Handoff { focus, request }) => {
                             run_handoff_command(&mut handle, &focus, request, &agent_tx).await;
-                        }
-                        Ok(UiCommand::Shake { request }) => {
-                            run_compact_command(
-                                &mut handle,
-                                true,
-                                None,
-                                request,
-                                &agent_tx,
-                                &driver_turn_control,
-                                &driver_turn_abort,
-                            )
-                            .await;
                         }
                         Ok(UiCommand::Plan { action }) => {
                             plans.run(&mut handle, &action, &agent_tx).await;
@@ -15571,6 +16261,10 @@ pub fn run(
         model.autocomplete.provider.set_workspace(workspace);
     }
     let terminal_failure = Arc::clone(&model.terminal_failure);
+    model.program_status.start();
+    model
+        .program_resume
+        .start(false, inline, disable_mouse_capture);
     // Inline mode preserves shell scrollback (bead acceptance #2): the UI
     // anchors at the bottom, auto-sized to content within bounds; alt-screen
     // remains the default.
@@ -16102,6 +16796,9 @@ mod tests {
             ),
             question_index: 0,
             answers: Vec::new(),
+            selected: 0,
+            checked: Vec::new(),
+            card_entry: 0,
         });
         model.input.set_text("local answer");
         for input in [web_key("y"), web_key("Enter"), WebRemoteInput::Abort] {
@@ -16991,7 +17688,7 @@ mod tests {
             assert_eq!(sim.model().state, AgentUiState::Working);
             assert_eq!(sim.model().active_ext.is_some(), extension);
             assert_eq!(sim.model().active_ask.is_some(), !extension);
-            assert_eq!(sim.model().ext_queue.len(), 1);
+            assert_eq!(sim.model().input_card_queue.len(), 1);
             assert_eq!(
                 sim.model().card_draft_snapshot.as_deref(),
                 Some("saved prompt")
@@ -18713,7 +19410,8 @@ mod tests {
                 answers: Vec::new(),
                 dismissed: true,
             },
-        );
+        )
+        .expect("dismissal is valid");
         sim.inject_event(mouse(MouseEventKind::Down(MouseButton::Left), 1, 9));
         assert!(sim.model().active_ask.is_none());
         assert_eq!(sim.model().input.text(), "original\ndraft");
@@ -19382,6 +20080,101 @@ mod tests {
         assert_eq!(context_percent(500_000, Some(128_000)), 100);
         assert_eq!(context_percent(10, Some(0)), 0);
         assert_eq!(context_percent(10, None), 0);
+    }
+
+    #[test]
+    fn fixed_reasoning_controls_report_always_on_without_mutation() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let directory = tempfile::tempdir().expect("tempdir");
+        runtime.block_on(async {
+            let mut entry = crate::models::ad_hoc_model_entry("morse", "amazon/ergo-1.0")
+                .expect("Morse entry");
+            entry.model.reasoning = true;
+            entry.compat = Some(
+                serde_json::from_value(serde_json::json!({
+                    "supportsReasoningEffort": false,
+                    "reasoningRequired": true,
+                    "thinkingLevelMap": {
+                        "off": null, "minimal": null, "low": null, "medium": null,
+                        "high": null, "xhigh": null, "max": null
+                    }
+                }))
+                .expect("fixed reasoning capabilities"),
+            );
+            let provider = crate::providers::create_provider(&entry, None).expect("Morse provider");
+            let agent = crate::agent::Agent::new(
+                provider,
+                crate::tools::ToolRegistry::from_tools(Vec::new()),
+                crate::agent::AgentConfig {
+                    stream_options: crate::provider::StreamOptions {
+                        thinking_level: Some(crate::model::ThinkingLevel::Off),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            let mut stored = crate::session::Session::in_memory();
+            stored.set_model_header(
+                Some(entry.model.provider.clone()),
+                Some(entry.model.id.clone()),
+                Some("off".to_string()),
+            );
+            let before_entries = serde_json::to_value(&stored.entries).unwrap();
+            let mut session = crate::agent::AgentSession::new(
+                agent,
+                Arc::new(asupersync::sync::Mutex::new(stored)),
+                false,
+                crate::compaction::ResolvedCompactionSettings::default(),
+            );
+            session.set_model_registry(
+                crate::models::ModelRegistry::from_entries_for_tests(vec![entry]),
+            );
+            let mut handle = crate::sdk::AgentSessionHandle::from_session_with_listeners(
+                session,
+                crate::sdk::EventListeners::default(),
+            );
+            let (sender, receiver) = mpsc::channel();
+            assert!(!run_set_thinking_command(&mut handle, None, &sender).await);
+            assert!(matches!(
+                receiver.try_recv().unwrap(),
+                PiMsg::System(text) if text == "Thinking level: fixed (always on)"
+            ));
+            assert!(!run_set_thinking_command(
+                &mut handle,
+                Some(crate::model::ThinkingLevel::High),
+                &sender,
+            )
+            .await);
+            assert!(matches!(
+                receiver.try_recv().unwrap(),
+                PiMsg::AgentError(text) if text.contains("fixed reasoning")
+            ));
+            assert!(!run_cycle_thinking_command(&mut handle, &sender).await);
+            assert!(matches!(
+                receiver.try_recv().unwrap(),
+                PiMsg::System(text) if text.contains("fixed (always on)")
+            ));
+            assert_eq!(handle.thinking_level(), Some(crate::model::ThinkingLevel::Off));
+            assert_eq!(
+                handle
+                    .with_session(|session| serde_json::to_value(&session.entries).unwrap())
+                    .await
+                    .unwrap(),
+                before_entries
+            );
+            run_session_info_command(&handle, &sender).await;
+            assert!(matches!(
+                receiver.try_recv().unwrap(),
+                PiMsg::System(text) if text.contains("thinking: fixed (always on)")
+            ));
+            send_status_snapshot(&handle, directory.path(), &sender).await;
+            let PiMsg::StatusSnapshot(snapshot) = receiver.try_recv().unwrap() else {
+                panic!("expected status snapshot");
+            };
+            assert_eq!(snapshot.thinking.as_deref(), Some("fixed"));
+        });
     }
 
     /// The driver builds the snapshot from the live session: the catalog
@@ -21079,6 +21872,7 @@ mod tests {
             UiCommand::SetModel {
                 provider: "openai".into(),
                 model: "gpt-5".into(),
+                thinking: None,
             }
         );
         // Bad spec: error entry, nothing sent.
@@ -21163,13 +21957,11 @@ mod tests {
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
         assert_eq!(
             submit_rx.try_iter().collect::<Vec<_>>(),
-            [
-                UiCommand::SetModel {
-                    provider: "anthropic".into(),
-                    model: "claude-sonnet-5".into(),
-                },
-                UiCommand::SetThinking(Some(crate::model::ThinkingLevel::Low)),
-            ]
+            [UiCommand::SetModel {
+                provider: "anthropic".into(),
+                model: "claude-sonnet-5".into(),
+                thinking: Some(crate::model::ThinkingLevel::Low),
+            }]
         );
         // OMP's `/models` alias takes the same selector.
         type_str(&mut sim, "/models sonnet");
@@ -21179,8 +21971,47 @@ mod tests {
             [UiCommand::SetModel {
                 provider: "anthropic".into(),
                 model: "claude-sonnet-5".into(),
+                thinking: None,
             }]
         );
+    }
+
+    #[test]
+    fn rejected_model_selector_cannot_apply_its_reasoning_to_the_old_model() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut handle = native_prompt_handle(Arc::new(NativePromptProbe::default()));
+            let original_model = handle.model();
+            let original_thinking = handle.thinking_level();
+            let (_agent_tx, rx) = mpsc::channel();
+            let (submit_tx, submit_rx) = mpsc::channel();
+            let mut model = PiFtuiModel::new(rx).with_submit_channel(submit_tx);
+            model.route_model_command("missing-provider/missing-model:high");
+            let UiCommand::SetModel {
+                provider,
+                model,
+                thinking,
+            } = submit_rx.try_recv().expect("selection reaches the driver")
+            else {
+                panic!("expected one combined selection");
+            };
+            assert_eq!(thinking, Some(crate::model::ThinkingLevel::High));
+            assert!(
+                submit_rx.try_recv().is_err(),
+                "reasoning must never be queued as an independent mutation"
+            );
+
+            let (events, receiver) = mpsc::channel();
+            assert!(
+                !run_set_model_command(&mut handle, &provider, &model, thinking, &events).await
+            );
+            assert_eq!(handle.model(), original_model);
+            assert_eq!(handle.thinking_level(), original_thinking);
+            assert!(matches!(receiver.try_recv().unwrap(), PiMsg::AgentError(_)));
+            assert!(receiver.try_recv().is_err());
+        });
     }
 
     /// OMP /queue: idle it is just a prompt; mid-turn it is a follow-up,
@@ -22101,7 +22932,8 @@ mod tests {
                 answers: Vec::new(),
                 dismissed: true,
             },
-        );
+        )
+        .expect("dismissal is valid");
         sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
             "successor",
             questions.clone(),
@@ -22126,7 +22958,8 @@ mod tests {
                 answers: Vec::new(),
                 dismissed: true,
             },
-        );
+        )
+        .expect("dismissal is valid");
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
         assert!(sim.model().active_ask.is_none());
         assert_eq!(sim.model().input.text(), "original draft");
@@ -22182,6 +23015,1180 @@ mod tests {
     }
 
     #[test]
+    fn ask_duplicate_typed_selections_roundtrip_as_unique_options() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+        let (ui_tx, mut ui_rx) = asupersync::channel::mpsc::channel(1);
+        tool.install_channel_ui(ui_tx);
+        let current = Arc::new(Mutex::new(Some(tool.clone())));
+        let (_agent_tx, agent_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<AskUiReply>();
+        let mut model = PiFtuiModel::new(agent_rx)
+            .with_current_ask(Arc::clone(&current))
+            .with_ask_reply_channel(reply_tx);
+        model.input.set_text("saved draft");
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        let mut pending = Box::pin(tool.prompt_installed(crate::ask::AskRequest {
+            questions: vec![question("Which choices?", &["A", "B", "C"], true)],
+        }));
+        let request = runtime.block_on(async {
+            assert!(futures::poll!(pending.as_mut()).is_pending());
+            ui_rx.try_recv().expect("real Ask reaches the UI")
+        });
+        let request_id = request.id.clone();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(request)));
+        type_str(&mut sim, "1,2,1");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+
+        assert!(sim.model().active_ask.is_none());
+        assert!(matches!(
+            poll_ask_reply(&current, &reply_rx),
+            AskReplyPoll::Resolved
+        ));
+        assert!(!tool.channel_ui_request_is_pending(&request_id));
+        let response = runtime.block_on(pending).expect("valid answer delivered");
+        assert!(!response.dismissed);
+        assert_eq!(response.answers.len(), 1);
+        assert_eq!(response.answers[0].question_id, "0");
+        assert_eq!(response.answers[0].selected, vec!["A", "B"]);
+        assert!(response.answers[0].other.is_none());
+        assert_eq!(sim.model().input.text(), "saved draft");
+        assert!(reply_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn program_status_tracks_the_foreground_through_questions_and_cancellation() {
+        let (_tx, rx) = mpsc::channel();
+        let mut sim = ProgramSimulator::new(PiFtuiModel::new(rx));
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        assert_eq!(
+            sim.model().program_status.reported(),
+            Some(TerminalStatus::Working)
+        );
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "choice",
+            vec![question("Private question", &["A", "B"], false)],
+        ))));
+        assert_eq!(
+            sim.model().program_status.reported(),
+            Some(TerminalStatus::Question)
+        );
+        sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
+        assert_eq!(
+            sim.model().program_status.reported(),
+            Some(TerminalStatus::Working)
+        );
+        for (reason, expected) in [
+            (StopReason::Aborted, TerminalStatus::Idle),
+            (StopReason::Error, TerminalStatus::Error),
+            (StopReason::Stop, TerminalStatus::Done),
+        ] {
+            sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+            sim.send(PiFtuiMsg::Agent(PiMsg::AgentDone {
+                usage: None,
+                stop_reason: reason,
+                error_message: None,
+            }));
+            assert_eq!(sim.model().program_status.reported(), Some(expected));
+            sim.send(PiFtuiMsg::Agent(PiMsg::SystemNote("unrelated note".into())));
+            assert_eq!(sim.model().program_status.reported(), Some(expected));
+        }
+        sim.inject_event(key(KeyCode::Char('a'), Modifiers::empty()));
+        assert_eq!(
+            sim.model().program_status.reported(),
+            Some(TerminalStatus::Idle)
+        );
+    }
+
+    #[test]
+    fn terminal_resume_first_save_is_published_before_provider_output() {
+        let reactor = asupersync::runtime::reactor::create_reactor().unwrap();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(reactor)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("first-turn.jsonl");
+            let mut stored = crate::session::Session::in_memory();
+            stored.path = Some(path.clone());
+            stored.session_dir = Some(directory.path().to_path_buf());
+            let owner = stored.header.id.clone();
+            assert!(stored.persisted_resume_path().is_none());
+            let provider = Arc::new(NativePromptProbe {
+                pause_after_record: true,
+                ..Default::default()
+            });
+            let mut handle = terminal_resume_test_handle(stored, true, Arc::clone(&provider));
+            let store = handle.session_store();
+            let (tx, rx) = mpsc::channel();
+            install_terminal_resume_forwarder(&handle, directory.path(), &tx);
+            let controls: TurnControlSlot = Arc::default();
+            let mut turn = Box::pin(run_prompt_turn(
+                &mut handle,
+                "keep this first saved turn".into(),
+                Vec::new(),
+                &tx,
+                &controls,
+            ));
+            let entered = futures::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(turn.as_mut(), cx).is_pending());
+                if provider.calls.lock().unwrap().len() == 1 {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            });
+            asupersync::time::timeout(
+                asupersync::time::wall_now(),
+                Duration::from_secs(5),
+                entered,
+            )
+            .await
+            .expect("first turn must reach its paused provider");
+
+            let mut reports = 0;
+            for message in rx.try_iter() {
+                assert!(
+                    !matches!(&message, PiMsg::AgentDone { .. } | PiMsg::TextDelta(_)),
+                    "restoration must be available before any provider output"
+                );
+                if let PiMsg::TerminalResume {
+                    session_id,
+                    path: reported,
+                    cwd,
+                    ..
+                } = message
+                {
+                    assert_eq!(session_id, owner);
+                    assert_eq!(reported.as_deref(), Some(path.as_path()));
+                    assert_eq!(cwd, directory.path());
+                    reports += 1;
+                }
+            }
+            assert_eq!(
+                reports, 1,
+                "the first save must not wait for turn completion"
+            );
+            assert_eq!(
+                store.try_lock().unwrap().persisted_resume_path(),
+                Some(path.as_path())
+            );
+            assert!(
+                std::fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("keep this first saved turn")
+            );
+            assert!(controls.lock().unwrap().current.as_ref().unwrap().abort());
+            asupersync::time::timeout(asupersync::time::wall_now(), Duration::from_secs(5), turn)
+                .await
+                .expect("paused turn must drain after cancellation");
+        });
+    }
+
+    #[test]
+    fn terminal_resume_forwarder_refuses_unsaved_ephemeral_and_foreign_sessions() {
+        let reactor = asupersync::runtime::reactor::create_reactor().unwrap();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(reactor)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for (persisted, save_enabled) in [(false, true), (true, false), (true, true)] {
+                let directory = tempfile::tempdir().unwrap();
+                let mut stored = crate::session::Session::create_with_dir(Some(
+                    directory.path().join("sessions"),
+                ));
+                stored.header.cwd = directory.path().display().to_string();
+                stored.reserve_persistence_path().unwrap();
+                let path = stored.session_file().unwrap().to_path_buf();
+                assert!(stored.persisted_resume_path().is_none());
+                if persisted {
+                    stored.append_message(crate::session::SessionMessage::User {
+                        content: crate::model::UserContent::Text(String::from("saved input")),
+                        timestamp: Some(0),
+                    });
+                    stored.save().await.unwrap();
+                }
+                let owner = stored.header.id.clone();
+                let handle = terminal_resume_test_handle(
+                    stored,
+                    save_enabled,
+                    Arc::new(NativePromptProbe::default()),
+                );
+                let store = handle.session_store();
+                let (tx, rx) = mpsc::channel();
+                install_terminal_resume_forwarder(&handle, directory.path(), &tx);
+                handle
+                    .listeners()
+                    .notify(&crate::agent::AgentEvent::AgentStart {
+                        session_id: Arc::from("foreign session"),
+                    });
+                assert!(
+                    rx.try_recv().is_err(),
+                    "foreign event cannot publish this store"
+                );
+                let start = crate::agent::AgentEvent::AgentStart {
+                    session_id: Arc::from(owner.as_str()),
+                };
+                let guard = store.try_lock().unwrap();
+                handle.listeners().notify(&start);
+                assert!(
+                    rx.try_recv().is_err(),
+                    "busy store must never block event delivery"
+                );
+                drop(guard);
+                // The ordinary completion snapshot is the fallback when the
+                // first-save callback observes a contended store.
+                send_status_snapshot(&handle, directory.path(), &tx).await;
+                assert!(matches!(rx.try_recv().unwrap(), PiMsg::StatusSnapshot(_)));
+                for callback in [false, true] {
+                    if callback {
+                        handle.listeners().notify(&start);
+                    }
+                    let PiMsg::TerminalResume {
+                        session_id,
+                        path: reported,
+                        cwd,
+                        ..
+                    } = rx.try_recv().unwrap()
+                    else {
+                        panic!("current session must publish explicit resume eligibility");
+                    };
+                    assert_eq!(session_id, owner);
+                    assert_eq!(cwd, directory.path());
+                    assert_eq!(
+                        reported.as_deref(),
+                        (persisted && save_enabled).then_some(path.as_path()),
+                        "reserved names and ephemeral sessions are not resumable"
+                    );
+                }
+                assert!(rx.try_recv().is_err());
+            }
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn terminal_resume_refreshes_live_approval_even_when_journaling_fails() {
+        use crate::approval::ApprovalMode;
+
+        let reactor = asupersync::runtime::reactor::create_reactor().unwrap();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(reactor)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for quarantine in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let mut stored = crate::session::Session::in_memory();
+                stored.path = Some(directory.path().join("approval.jsonl"));
+                stored.session_dir = Some(directory.path().to_path_buf());
+                stored.append_message(crate::session::SessionMessage::User {
+                    content: crate::model::UserContent::Text(String::from("saved input")),
+                    timestamp: Some(0),
+                });
+                stored.save().await.unwrap();
+                let owner = stored.header.id.clone();
+                let mut handle = terminal_resume_test_handle(
+                    stored,
+                    true,
+                    Arc::new(NativePromptProbe::default()),
+                );
+                let state = handle.session().agent.approval_state().unwrap();
+                state.set_mode(ApprovalMode::Yolo);
+                let (tx, rx) = mpsc::channel();
+                install_terminal_resume_forwarder(&handle, directory.path(), &tx);
+                let (_unused, mut model) = new_model();
+                model.displayed_session_id = Some(owner.clone());
+                send_status_snapshot(&handle, directory.path(), &tx).await;
+                for message in rx.try_iter() {
+                    let _ = model.handle_agent(message);
+                }
+                assert_eq!(
+                    model.program_resume.approval_mode(),
+                    Some(ApprovalMode::Yolo)
+                );
+                assert_eq!(model.program_resume.target_session(), Some(owner.as_str()));
+
+                if quarantine {
+                    handle
+                        .session()
+                        .provider_admission_gate()
+                        .block(String::from("fixture approval journal unavailable"));
+                }
+                workspace_commands::run(
+                    workspace_commands::WorkspaceCommand::Approval,
+                    "always-ask",
+                    &mut handle,
+                    directory.path(),
+                    None,
+                    None,
+                    &tx,
+                )
+                .await;
+                assert_eq!(state.mode(), ApprovalMode::AlwaysAsk);
+                let result = rx.try_recv().unwrap();
+                assert_eq!(matches!(result, PiMsg::AgentError(_)), quarantine);
+                // The driver reaches this snapshot for both success and an
+                // approval journal error. The effective policy is already live.
+                send_status_snapshot(&handle, directory.path(), &tx).await;
+                for message in rx.try_iter() {
+                    let _ = model.handle_agent(message);
+                }
+                assert_eq!(
+                    model.program_resume.approval_mode(),
+                    Some(ApprovalMode::AlwaysAsk)
+                );
+                assert_eq!(model.program_resume.target_session(), Some(owner.as_str()));
+
+                handle
+                    .listeners()
+                    .notify(&crate::agent::AgentEvent::AgentStart {
+                        session_id: Arc::from(owner.as_str()),
+                    });
+                assert!(
+                    matches!(
+                        rx.try_recv().unwrap(),
+                        PiMsg::TerminalResume {
+                            approval_mode: Some(ApprovalMode::AlwaysAsk),
+                            ..
+                        }
+                    ),
+                    "the first-save subscriber must read live state, not its initial mode"
+                );
+                let _ = model.handle_agent(PiMsg::TerminalResume {
+                    session_id: String::from("previous session"),
+                    path: Some(directory.path().join("stale.jsonl")),
+                    cwd: directory.path().to_path_buf(),
+                    approval_mode: Some(ApprovalMode::Yolo),
+                });
+                assert_eq!(
+                    model.program_resume.approval_mode(),
+                    Some(ApprovalMode::AlwaysAsk),
+                    "stale session metadata cannot relax the current resume command"
+                );
+            }
+        });
+    }
+
+    fn terminal_resume_test_handle(
+        stored: crate::session::Session,
+        save_enabled: bool,
+        provider: Arc<NativePromptProbe>,
+    ) -> crate::sdk::AgentSessionHandle {
+        let session_id = stored.header.id.clone();
+        let agent = crate::agent::Agent::new(
+            provider,
+            crate::tools::ToolRegistry::from_tools(Vec::new()),
+            crate::agent::AgentConfig {
+                stream_options: crate::provider::StreamOptions {
+                    session_id: Some(session_id),
+                    ..Default::default()
+                },
+                approval_state: Some(crate::approval::ApprovalState::default()),
+                ..Default::default()
+            },
+        );
+        let session = crate::agent::AgentSession::new(
+            agent,
+            Arc::new(asupersync::sync::Mutex::new(stored)),
+            save_enabled,
+            crate::compaction::ResolvedCompactionSettings {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        crate::sdk::AgentSessionHandle::from_session_with_listeners(
+            session,
+            crate::sdk::EventListeners::default(),
+        )
+    }
+
+    #[test]
+    fn terminal_resume_tracks_only_the_displayed_saved_session() {
+        let (_tx, model) = new_model();
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        let cwd = std::env::temp_dir();
+        let report = |id: &str, saved: bool| {
+            PiFtuiMsg::Agent(PiMsg::TerminalResume {
+                session_id: id.to_string(),
+                path: saved.then(|| cwd.join(format!("{id}.jsonl"))),
+                cwd: cwd.clone(),
+                approval_mode: Some(crate::approval::ApprovalMode::AlwaysAsk),
+            })
+        };
+        let reset = |id: &str| {
+            PiFtuiMsg::Agent(PiMsg::ConversationReset {
+                session_id: id.to_string(),
+                messages: Vec::new(),
+                usage: crate::model::Usage::default(),
+                status: None,
+            })
+        };
+        sim.send(reset("first"));
+        sim.send(report("first", false));
+        assert!(sim.model().program_resume.target_session().is_none());
+        sim.send(report("first", true));
+        assert_eq!(sim.model().program_resume.target_session(), Some("first"));
+        sim.send(report("foreign", true));
+        assert_eq!(sim.model().program_resume.target_session(), Some("first"));
+        sim.send(reset("replacement"));
+        assert!(sim.model().program_resume.target_session().is_none());
+        sim.send(report("first", true));
+        assert!(sim.model().program_resume.target_session().is_none());
+        sim.send(report("replacement", true));
+        assert_eq!(
+            sim.model().program_resume.target_session(),
+            Some("replacement")
+        );
+        sim.send(report("replacement", false));
+        assert!(sim.model().program_resume.target_session().is_none());
+    }
+
+    #[test]
+    fn terminal_resume_retains_terminal_loss_and_clears_only_user_exit() {
+        for exit in [
+            "terminal-failed",
+            "bridge-closed",
+            "restart",
+            "quit",
+            "ctrl-c",
+            "ctrl-d",
+        ] {
+            let (_tx, mut model) = new_model();
+            let restart = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            model.restart_request = Some(Arc::clone(&restart));
+            model.displayed_session_id = Some(String::from("saved"));
+            let cwd = std::env::temp_dir();
+            model
+                .program_resume
+                .refresh("saved", Some(&cwd.join("saved.jsonl")), &cwd);
+            let mut sim = ProgramSimulator::new(model);
+            sim.init();
+            match exit {
+                "terminal-failed" => {
+                    sim.send(PiFtuiMsg::TerminalFailed(String::from(
+                        "terminal unavailable",
+                    )));
+                }
+                "bridge-closed" => {
+                    sim.send(PiFtuiMsg::Agent(PiMsg::UiShutdown));
+                }
+                "restart" | "quit" => {
+                    sim.model_mut().input.set_text(&format!("/{exit}"));
+                    sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+                }
+                "ctrl-c" => {
+                    sim.inject_event(key(KeyCode::Char('c'), Modifiers::CTRL));
+                    sim.inject_event(key(KeyCode::Char('c'), Modifiers::CTRL));
+                }
+                "ctrl-d" => {
+                    sim.inject_event(key(KeyCode::Char('d'), Modifiers::CTRL));
+                }
+                _ => unreachable!(),
+            }
+            if matches!(exit, "terminal-failed" | "bridge-closed" | "restart") {
+                assert_eq!(
+                    sim.model().program_resume.target_session(),
+                    Some("saved"),
+                    "{exit}"
+                );
+            } else {
+                assert!(
+                    sim.model().program_resume.target_session().is_none(),
+                    "{exit}"
+                );
+                sim.send(PiFtuiMsg::Agent(PiMsg::TerminalResume {
+                    session_id: String::from("saved"),
+                    path: Some(cwd.join("late-save.jsonl")),
+                    cwd: cwd.clone(),
+                    approval_mode: Some(crate::approval::ApprovalMode::AlwaysAsk),
+                }));
+                assert!(
+                    sim.model().program_resume.target_session().is_none(),
+                    "a late save cannot rearm an explicit {exit}"
+                );
+            }
+            assert_eq!(
+                restart.load(std::sync::atomic::Ordering::SeqCst),
+                exit == "restart"
+            );
+        }
+    }
+
+    #[test]
+    fn ask_empty_remapped_submit_keeps_the_question_reachable() {
+        let (_agent_tx, agent_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<AskUiReply>();
+        let mut model = PiFtuiModel::new(agent_rx)
+            .with_ask_reply_channel(reply_tx)
+            .with_keybindings(keybindings_from_json(r#"{"submit": ["f6"]}"#));
+        model.input.set_text("saved draft");
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "empty-submit",
+            vec![question("Which option?", &["A", "B"], false)],
+        ))));
+
+        for blank in ["", "   ", "\n\t"] {
+            sim.model_mut().input.set_text(blank);
+            sim.inject_event(key(KeyCode::F(6), Modifiers::empty()));
+            let card = sim
+                .model()
+                .active_ask
+                .as_ref()
+                .expect("question remains active");
+            assert_eq!(card.request.id, "empty-submit");
+            assert_eq!(card.question_index, 0);
+            assert!(card.answers.is_empty());
+            assert!(reply_rx.try_recv().is_err(), "blank is not an Other answer");
+            assert_eq!(
+                sim.model().card_draft_snapshot.as_deref(),
+                Some("saved draft")
+            );
+        }
+
+        type_str(&mut sim, "2");
+        sim.inject_event(key(KeyCode::F(6), Modifiers::empty()));
+        let reply = reply_rx
+            .try_recv()
+            .expect("corrected answer submits normally");
+        assert!(!reply.response.dismissed);
+        assert_eq!(reply.response.answers[0].selected, vec!["B"]);
+        assert!(reply.response.answers[0].other.is_none());
+        assert!(sim.model().active_ask.is_none());
+        assert_eq!(sim.model().input.text(), "saved draft");
+        assert!(sim.model().card_draft_snapshot.is_none());
+    }
+
+    #[test]
+    fn ask_keyboard_navigation_and_multiselect_preserve_numeric_input() {
+        let (_tx, rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<AskUiReply>();
+        let model = PiFtuiModel::new(rx).with_ask_reply_channel(reply_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "keyboard",
+            vec![
+                question("Pick?", &["one", "two", "three"], false),
+                question("Several?", &["alpha", "beta", "gamma"], true),
+            ],
+        ))));
+        sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+        assert_eq!(sim.model().active_ask.as_ref().unwrap().selected, 1);
+        let card =
+            &sim.model().transcript[sim.model().active_ask.as_ref().unwrap().card_entry].text;
+        assert!(card.contains("> 2) two"), "{card}");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert_eq!(sim.model().active_ask.as_ref().unwrap().question_index, 1);
+        sim.inject_event(key(KeyCode::Char(' '), Modifiers::empty()));
+        sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+        sim.inject_event(key(KeyCode::Char(' '), Modifiers::empty()));
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let reply = reply_rx.try_recv().expect("keyboard answer");
+        assert_eq!(reply.response.answers[0].selected, vec!["two"]);
+        assert_eq!(reply.response.answers[1].selected, vec!["alpha", "beta"]);
+        assert!(sim.model().active_ask.is_none());
+    }
+
+    #[test]
+    fn ask_cursor_stays_visible_through_long_wrapped_options_and_resize() {
+        let (_agent_tx, agent_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<AskUiReply>();
+        let model = PiFtuiModel::new(agent_rx).with_ask_reply_channel(reply_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        let mut prompt = question(
+            "Choose?\n  1) question text, not an option",
+            &["first", "second", "third", "fourth", "fifth"],
+            false,
+        );
+        prompt.header = Some("section\n  1) header text, not an option".to_string());
+        for option in &mut prompt.options {
+            option.description = Some(format!(
+                "{}\n  2) description text, not an option",
+                "漢字 wide description and more context ".repeat(6)
+            ));
+        }
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "long-ask",
+            vec![prompt],
+        ))));
+        for (width, height) in [(32, 12), (20, 8)] {
+            sim.inject_event(Event::Resize { width, height });
+            let rendered = buffer_text(sim.capture_frame(width, height), width, height);
+            assert!(rendered.contains("> 1) first"), "{rendered:?}");
+        }
+        for (index, label) in ["second", "third", "fourth", "fifth"].iter().enumerate() {
+            sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+            let rendered = buffer_text(sim.capture_frame(20, 8), 20, 8);
+            assert!(
+                rendered.contains(&format!("> {}) {label}", index + 2)),
+                "{rendered:?}"
+            );
+            assert!(reply_rx.try_recv().is_err(), "navigation must not answer");
+        }
+        let card =
+            &sim.model().transcript[sim.model().active_ask.as_ref().unwrap().card_entry].text;
+        assert!(card.contains("  1) header text, not an option"));
+        assert!(card.contains("  2) description text, not an option"));
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let reply = reply_rx.try_recv().expect("selected answer");
+        assert_eq!(reply.response.answers[0].selected, vec!["fifth"]);
+        assert!(sim.model().prompt_viewport_focus.is_none());
+    }
+
+    #[test]
+    fn prompt_cursor_yields_to_history_scroll_and_returns_on_navigation() {
+        let (_agent_tx, agent_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<AskUiReply>();
+        let mut model = PiFtuiModel::new(agent_rx).with_ask_reply_channel(reply_tx);
+        for index in 0..30 {
+            model.push_entry(EntryRole::System, format!("earlier context {index}"));
+        }
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.inject_event(Event::Resize {
+            width: 32,
+            height: 10,
+        });
+        let mut prompt = question("Choose?", &["first", "second", "third"], false);
+        for option in &mut prompt.options {
+            option.description = Some("long explanation ".repeat(20));
+        }
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "scrollable",
+            vec![prompt],
+        ))));
+        let rendered = buffer_text(sim.capture_frame(32, 10), 32, 10);
+        assert!(rendered.contains("> 1) first"), "{rendered:?}");
+        let focused_offset = sim
+            .model()
+            .prompt_viewport_focus
+            .as_ref()
+            .unwrap()
+            .from_tail
+            .get();
+        assert!(focused_offset > 0);
+        sim.inject_event(key(KeyCode::PageUp, Modifiers::empty()));
+        assert!(sim.model().prompt_viewport_focus.is_none());
+        assert!(
+            sim.model().scroll_from_tail > focused_offset,
+            "PageUp must start from the displayed prompt, not the hidden tail"
+        );
+        // PageUp keeps a one-row overlap; a second page leaves the option
+        // entirely behind while the operator reads preceding context.
+        sim.inject_event(key(KeyCode::PageUp, Modifiers::empty()));
+        let pinned = sim.model().scroll_from_tail;
+        let rendered = buffer_text(sim.capture_frame(32, 10), 32, 10);
+        assert!(!rendered.contains("> 1) first"), "{rendered:?}");
+        sim.inject_event(Event::Tick);
+        let _ = sim.capture_frame(32, 10);
+        assert_eq!(sim.model().scroll_from_tail, pinned);
+
+        sim.inject_event(key(KeyCode::End, Modifiers::empty()));
+        assert!(sim.model().prompt_viewport_focus.is_none());
+        assert_eq!(sim.model().scroll_from_tail, 0);
+        sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+        let rendered = buffer_text(sim.capture_frame(32, 10), 32, 10);
+        assert!(rendered.contains("> 2) second"), "{rendered:?}");
+        sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
+        assert!(reply_rx.try_recv().unwrap().response.dismissed);
+        assert!(sim.model().prompt_viewport_focus.is_none());
+        assert_eq!(sim.model().scroll_from_tail, 0);
+    }
+
+    #[test]
+    fn extension_cursor_follows_long_lists_and_leaves_parse_errors_visible() {
+        let (_agent_tx, agent_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<ExtensionUiResponse>();
+        let model = PiFtuiModel::new(agent_rx).with_ext_reply_channel(reply_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.inject_event(Event::Resize {
+            width: 32,
+            height: 10,
+        });
+        let options: Vec<_> = (1..=24)
+            .map(|index| {
+                serde_json::json!({
+                    "label": format!("choice-{index} {}", "extended label ".repeat(3)),
+                    "value": index
+                })
+            })
+            .collect();
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(
+            ExtensionUiRequest::new(
+                "long-select",
+                "select",
+                serde_json::json!({
+                    "title": "Choose a target",
+                    "message": "Context\n  1) message text, not an option",
+                    "options": options
+                }),
+            ),
+        )));
+        let rendered = buffer_text(sim.capture_frame(32, 10), 32, 10);
+        assert!(rendered.contains("> 1) choice-1"), "{rendered:?}");
+        sim.inject_event(key(KeyCode::Up, Modifiers::empty()));
+        let rendered = buffer_text(sim.capture_frame(32, 10), 32, 10);
+        assert!(rendered.contains("> 24) choice-24"), "{rendered:?}");
+        assert!(reply_rx.try_recv().is_err());
+        type_str(&mut sim, "missing choice");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert!(sim.model().active_ext.is_some());
+        assert!(sim.model().prompt_viewport_focus.is_none());
+        let rendered = buffer_text(sim.capture_frame(32, 10), 32, 10);
+        assert!(rendered.contains("Invalid selection."), "{rendered:?}");
+
+        sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+        let rendered = buffer_text(sim.capture_frame(20, 8), 20, 8);
+        assert!(rendered.contains("> 1) choice-1"), "{rendered:?}");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert_eq!(
+            reply_rx.try_recv().unwrap().value,
+            Some(serde_json::json!(1))
+        );
+        assert!(sim.model().prompt_viewport_focus.is_none());
+    }
+
+    #[test]
+    fn long_confirmation_keeps_its_safe_default_visible() {
+        let (_agent_tx, agent_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<ExtensionUiResponse>();
+        let model = PiFtuiModel::new(agent_rx).with_ext_reply_channel(reply_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(
+            ExtensionUiRequest::new(
+                "long-confirm",
+                "confirm",
+                serde_json::json!({
+                    "title": "Approve tool execution?",
+                    "message": "Read the requested operation carefully. ".repeat(40)
+                }),
+            ),
+        )));
+        for (width, height) in [(20, 8), (32, 10)] {
+            sim.inject_event(Event::Resize { width, height });
+            let rendered = buffer_text(sim.capture_frame(width, height), width, height);
+            assert!(rendered.contains("> 2) No"), "{rendered:?}");
+            assert!(reply_rx.try_recv().is_err(), "rendering must never approve");
+        }
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let response = reply_rx.try_recv().expect("explicit denial");
+        assert_eq!(response.value, Some(serde_json::json!(false)));
+        assert!(!response.cancelled);
+        assert!(sim.model().prompt_viewport_focus.is_none());
+    }
+
+    #[test]
+    fn prompt_card_identity_survives_an_earlier_read_group_collapse() {
+        for extension in [false, true] {
+            let (_agent_tx, agent_rx) = mpsc::channel();
+            let mut sim = ProgramSimulator::new(PiFtuiModel::new(agent_rx));
+            sim.init();
+            for tool_id in ["read-first", "read-second"] {
+                sim.send(PiFtuiMsg::Agent(PiMsg::ToolStart {
+                    name: "read".into(),
+                    tool_id: tool_id.into(),
+                }));
+                if tool_id == "read-first" {
+                    sim.send(PiFtuiMsg::Agent(PiMsg::ToolEnd {
+                        name: "read".into(),
+                        tool_id: tool_id.into(),
+                        is_error: false,
+                        output: Some("first result".into()),
+                    }));
+                }
+            }
+            if extension {
+                sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(
+                    ExtensionUiRequest::new(
+                        "selection",
+                        "select",
+                        serde_json::json!({"title": "Choose?", "options": ["first", "second"]}),
+                    ),
+                )));
+            } else {
+                sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+                    "question",
+                    vec![question("Choose?", &["first", "second"], false)],
+                ))));
+            }
+            sim.send(PiFtuiMsg::Agent(PiMsg::System("later notice".into())));
+            let original_card = if extension {
+                sim.model()
+                    .active_ext_navigation
+                    .as_ref()
+                    .unwrap()
+                    .card_entry
+            } else {
+                sim.model().active_ask.as_ref().unwrap().card_entry
+            };
+            sim.send(PiFtuiMsg::Agent(PiMsg::ToolEnd {
+                name: "read".into(),
+                tool_id: "read-second".into(),
+                is_error: false,
+                output: Some("second result".into()),
+            }));
+            let current_card = if extension {
+                sim.model()
+                    .active_ext_navigation
+                    .as_ref()
+                    .unwrap()
+                    .card_entry
+            } else {
+                sim.model().active_ask.as_ref().unwrap().card_entry
+            };
+            assert_eq!(current_card + 1, original_card);
+            sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+            assert_eq!(sim.model().transcript.last().unwrap().text, "later notice");
+            assert!(
+                sim.model().transcript[current_card]
+                    .text
+                    .contains("> 2) second")
+            );
+            let rendered = buffer_text(sim.capture_frame(32, 10), 32, 10);
+            assert!(rendered.contains("> 2) second"), "{rendered:?}");
+        }
+    }
+
+    #[test]
+    fn ask_multiselect_keyboard_wraps_and_requires_a_checked_option() {
+        let (_agent_tx, agent_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<AskUiReply>();
+        let model = PiFtuiModel::new(agent_rx).with_ask_reply_channel(reply_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "multi-wrap",
+            vec![question("Choose?", &["first", "second", "third"], true)],
+        ))));
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert!(
+            reply_rx.try_recv().is_err(),
+            "empty selection is not a response"
+        );
+        sim.inject_event(key(KeyCode::Up, Modifiers::empty()));
+        assert_eq!(sim.model().active_ask.as_ref().unwrap().selected, 2);
+        sim.inject_event(key(KeyCode::Char(' '), Modifiers::empty()));
+        sim.inject_event(key(KeyCode::Char(' '), Modifiers::empty()));
+        assert!(
+            sim.model().active_ask.as_ref().unwrap().checked.is_empty(),
+            "Space toggles off"
+        );
+        sim.inject_event(key(KeyCode::Char(' '), Modifiers::empty()));
+        sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+        assert_eq!(sim.model().active_ask.as_ref().unwrap().selected, 0);
+        sim.inject_event(key(KeyCode::Char(' '), Modifiers::empty()));
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let reply = reply_rx.try_recv().expect("selected reply");
+        assert_eq!(reply.response.answers[0].selected, vec!["first", "third"]);
+    }
+
+    #[test]
+    fn ask_keyboard_keeps_custom_text_and_escape_cancels() {
+        let (_tx, rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<AskUiReply>();
+        let model = PiFtuiModel::new(rx).with_ask_reply_channel(reply_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "other",
+            vec![question("Choose?", &["yes", "no"], false)],
+        ))));
+        type_str(&mut sim, "custom answer");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let reply = reply_rx.try_recv().expect("custom answer");
+        assert_eq!(
+            reply.response.answers[0].other.as_deref(),
+            Some("custom answer")
+        );
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "escape",
+            vec![question("Choose?", &["yes", "no"], false)],
+        ))));
+        sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
+        assert!(
+            reply_rx
+                .try_recv()
+                .expect("escape reply")
+                .response
+                .dismissed
+        );
+    }
+
+    #[test]
+    fn extension_confirm_arrow_navigation_defaults_to_no_and_esc_cancels() {
+        let (_agent_tx, agent_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<ExtensionUiResponse>();
+        let model = PiFtuiModel::new(agent_rx).with_ext_reply_channel(reply_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        let confirm = |id| {
+            ExtensionUiRequest::new(
+                id,
+                "confirm",
+                serde_json::json!({"title":"Run a command?","message":"Approve?"}),
+            )
+        };
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(confirm("deny"))));
+        let nav = sim
+            .model()
+            .active_ext_navigation
+            .as_ref()
+            .expect("confirm has focus");
+        assert_eq!(nav.selected, 1, "confirm must default to No");
+        assert!(
+            sim.model().transcript[nav.card_entry]
+                .text
+                .contains("> 2) No")
+        );
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let denied = reply_rx.try_recv().expect("no response");
+        assert_eq!(denied.value, Some(serde_json::Value::Bool(false)));
+        assert!(!denied.cancelled);
+
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(confirm(
+            "allow",
+        ))));
+        sim.inject_event(key(KeyCode::Up, Modifiers::empty()));
+        assert_eq!(
+            sim.model().active_ext_navigation.as_ref().unwrap().selected,
+            0
+        );
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let allowed = reply_rx.try_recv().expect("yes response");
+        assert_eq!(allowed.value, Some(serde_json::Value::Bool(true)));
+
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(confirm(
+            "escape",
+        ))));
+        sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
+        assert!(reply_rx.try_recv().expect("escape reply").cancelled);
+        assert!(sim.model().active_ext_navigation.is_none());
+    }
+
+    #[test]
+    fn extension_select_keyboard_navigation_preserves_typed_choices_and_editor() {
+        let (_agent_tx, agent_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<ExtensionUiResponse>();
+        let model = PiFtuiModel::new(agent_rx).with_ext_reply_channel(reply_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+        let select = |id| {
+            ExtensionUiRequest::new(
+                id,
+                "select",
+                serde_json::json!({
+                    "title":"Target",
+                    "options":[{"label":"Staging","value":"stage"},{"label":"Production","value":"prod"}]
+                }),
+            )
+        };
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(select("arrow"))));
+        sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+        let nav = sim.model().active_ext_navigation.as_ref().unwrap();
+        assert!(
+            sim.model().transcript[nav.card_entry]
+                .text
+                .contains("> 2) Production")
+        );
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert_eq!(
+            reply_rx.try_recv().unwrap().value,
+            Some(serde_json::json!("prod"))
+        );
+
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(select("typed"))));
+        type_str(&mut sim, "1");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert_eq!(
+            reply_rx.try_recv().unwrap().value,
+            Some(serde_json::json!("stage"))
+        );
+
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(
+            ExtensionUiRequest::new("free", "input", serde_json::json!({"title":"Text"})),
+        )));
+        assert!(sim.model().active_ext_navigation.is_none());
+        type_str(&mut sim, "custom input");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert_eq!(
+            reply_rx.try_recv().unwrap().value,
+            Some(serde_json::json!("custom input"))
+        );
+    }
+
+    #[test]
+    fn ask_modal_keys_preserve_typed_answers_and_drafts_with_remapped_editor() {
+        let (_agent_tx, agent_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<AskUiReply>();
+        let mut model = PiFtuiModel::new(agent_rx)
+            .with_ask_reply_channel(reply_tx)
+            .with_keybindings(keybindings_from_json(r#"{"submit": [], "interrupt": []}"#));
+        model.input.set_text("parked draft");
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+
+        for (id, raw, multi, selected, other) in [
+            ("number", "2", false, vec!["two"], None),
+            ("multiple", "1, 3", true, vec!["one", "three"], None),
+            (
+                "other",
+                "custom answer",
+                false,
+                Vec::new(),
+                Some("custom answer"),
+            ),
+        ] {
+            sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+                id,
+                vec![question("Choose?", &["one", "two", "three"], multi)],
+            ))));
+            assert!(sim.model().input.is_empty());
+            type_str(&mut sim, raw);
+            sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+            let reply = reply_rx
+                .try_recv()
+                .expect("physical Enter answers the card");
+            assert_eq!(reply.request_id, id);
+            assert!(!reply.response.dismissed);
+            assert_eq!(reply.response.answers[0].selected, selected);
+            assert_eq!(reply.response.answers[0].other.as_deref(), other);
+            assert_eq!(sim.model().input.text(), "parked draft");
+        }
+
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "cancel",
+            vec![question("Choose?", &["one", "two"], false)],
+        ))));
+        type_str(&mut sim, "unfinished answer");
+        sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
+        let reply = reply_rx
+            .try_recv()
+            .expect("physical Escape cancels the card");
+        assert!(reply.response.dismissed);
+        assert!(reply.response.answers.is_empty());
+        assert!(sim.model().active_ask.is_none());
+        assert_eq!(sim.model().input.text(), "parked draft");
+        assert!(reply_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn extension_modal_keys_preserve_typed_choices_with_remapped_editor() {
+        let (_agent_tx, agent_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<ExtensionUiResponse>();
+        let mut model = PiFtuiModel::new(agent_rx)
+            .with_ext_reply_channel(reply_tx)
+            .with_keybindings(keybindings_from_json(r#"{"submit": [], "interrupt": []}"#));
+        model.input.set_text("parked draft");
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+
+        for (method, payload, expected) in [
+            (
+                "confirm",
+                serde_json::json!({"title": "Approve?"}),
+                serde_json::json!(false),
+            ),
+            (
+                "select",
+                serde_json::json!({
+                    "title": "Target",
+                    "options": [
+                        {"label": "Staging", "value": "stage"},
+                        {"label": "Production", "value": "prod"}
+                    ]
+                }),
+                serde_json::json!("prod"),
+            ),
+        ] {
+            sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(
+                ExtensionUiRequest::new(method, method, payload),
+            )));
+            type_str(&mut sim, "2");
+            sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+            let reply = reply_rx.try_recv().expect("typed choice submitted");
+            assert_eq!(reply.value, Some(expected));
+            assert!(!reply.cancelled);
+            assert_eq!(sim.model().input.text(), "parked draft");
+        }
+
+        for method in ["confirm", "select", "input", "editor"] {
+            sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(
+                ExtensionUiRequest::new(
+                    method,
+                    method,
+                    serde_json::json!({"title": "Cancel?", "options": ["one", "two"]}),
+                ),
+            )));
+            type_str(&mut sim, "unfinished reply");
+            sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
+            let reply = reply_rx
+                .try_recv()
+                .expect("Escape cancels every prompt kind");
+            assert!(reply.cancelled);
+            assert!(reply.value.is_none());
+            assert!(sim.model().active_ext.is_none());
+            assert!(sim.model().active_ext_navigation.is_none());
+            assert_eq!(sim.model().input.text(), "parked draft");
+        }
+    }
+
+    #[test]
+    fn prompt_navigation_waits_until_the_visible_picker_closes() {
+        for close_key in [KeyCode::Enter, KeyCode::Escape] {
+            let (_agent_tx, agent_rx) = mpsc::channel();
+            let (reply_tx, reply_rx) = mpsc::channel::<AskUiReply>();
+            let mut model = PiFtuiModel::new(agent_rx).with_ask_reply_channel(reply_tx);
+            model.picker = Some(PickerOverlay::new(
+                "Theme",
+                vec!["dark".to_string(), "light".to_string()],
+                Vec::new(),
+                PickerKind::Theme,
+            ));
+            let mut sim = ProgramSimulator::new(model);
+            sim.init();
+            sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+                "under-picker",
+                vec![question("Choose?", &["one", "two"], false)],
+            ))));
+            sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+            assert_eq!(sim.model().picker.as_ref().unwrap().selected, 1);
+            assert_eq!(sim.model().active_ask.as_ref().unwrap().selected, 0);
+            sim.inject_event(key(close_key, Modifiers::empty()));
+            assert!(sim.model().picker.is_none());
+            assert!(sim.model().active_ask.is_some());
+            assert!(
+                reply_rx.try_recv().is_err(),
+                "picker keys must not answer the question"
+            );
+
+            sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+            sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+            let reply = reply_rx
+                .try_recv()
+                .expect("question regains keyboard focus");
+            assert_eq!(reply.response.answers[0].selected, vec!["two"]);
+        }
+    }
+
+    #[test]
     fn ask_cancel_dismisses() {
         let (agent_tx, agent_rx) = mpsc::channel();
         let (reply_tx, reply_rx) = mpsc::channel::<AskUiReply>();
@@ -22203,7 +24210,7 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_ask_is_dismissed_without_replacing_active_card() {
+    fn overlapping_asks_wait_for_each_explicit_answer_in_arrival_order() {
         let (agent_tx, agent_rx) = mpsc::channel();
         let (reply_tx, reply_rx) = mpsc::channel::<AskUiReply>();
         let model = PiFtuiModel::new(agent_rx).with_ask_reply_channel(reply_tx);
@@ -22226,19 +24233,42 @@ mod tests {
                 .as_ref()
                 .map(|ask| ask.request.id.as_str()),
             Some("ask-active"),
-            "overlap must not replace the reachable card"
+            "the first request keeps the editor until it is answered"
         );
-        let dismissed = reply_rx.try_recv().expect("overlap receives dismissal");
-        assert_eq!(dismissed.request_id, "ask-overlap");
-        assert!(dismissed.response.dismissed);
-        assert!(dismissed.response.answers.is_empty());
+        assert_eq!(sim.model().input_card_queue.len(), 1);
+        assert!(reply_rx.try_recv().is_err(), "waiting is not dismissal");
+
+        sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let first = reply_rx.try_recv().expect("first answer");
+        assert_eq!(first.request_id, "ask-active");
+        assert!(!first.response.dismissed);
+        assert_eq!(first.response.answers[0].selected, vec!["b"]);
+        assert_eq!(
+            sim.model().active_ask.as_ref().unwrap().request.id,
+            "ask-overlap"
+        );
+        assert_eq!(sim.model().active_ask.as_ref().unwrap().selected, 0);
+        assert!(
+            reply_rx.try_recv().is_err(),
+            "successor still needs an answer"
+        );
+
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let second = reply_rx.try_recv().expect("second answer");
+        assert_eq!(second.request_id, "ask-overlap");
+        assert!(!second.response.dismissed);
+        assert_eq!(second.response.answers[0].selected, vec!["c"]);
+        assert!(sim.model().active_ask.is_none());
+        assert!(sim.model().input_card_queue.is_empty());
+        assert!(reply_rx.try_recv().is_err());
     }
 
     #[test]
-    fn ask_overlapping_active_extension_is_dismissed_without_replacement() {
+    fn ask_waits_behind_active_extension_until_the_extension_answers() {
         let (_agent_tx, rx) = mpsc::channel();
         let (ask_tx, ask_rx) = mpsc::channel::<AskUiReply>();
-        let (ext_tx, _ext_rx) = mpsc::channel::<ExtensionUiResponse>();
+        let (ext_tx, ext_rx) = mpsc::channel::<ExtensionUiResponse>();
         let model = PiFtuiModel::new(rx)
             .with_ask_reply_channel(ask_tx)
             .with_ext_reply_channel(ext_tx);
@@ -22262,9 +24292,205 @@ mod tests {
             Some("ext-active")
         );
         assert!(sim.model().active_ask.is_none());
-        let dismissed = ask_rx.try_recv().expect("overlap receives dismissal");
-        assert_eq!(dismissed.request_id, "ask-overlap");
-        assert!(dismissed.response.dismissed);
+        assert_eq!(sim.model().input_card_queue.len(), 1);
+        assert!(ask_rx.try_recv().is_err());
+
+        sim.inject_event(key(KeyCode::Up, Modifiers::empty()));
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let extension = ext_rx.try_recv().expect("extension answer");
+        assert_eq!(extension.id, "ext-active");
+        assert!(!extension.cancelled);
+        assert_eq!(extension.value, Some(serde_json::json!(true)));
+        assert!(sim.model().active_ext.is_none());
+        assert_eq!(
+            sim.model().active_ask.as_ref().unwrap().request.id,
+            "ask-overlap"
+        );
+        assert!(ask_rx.try_recv().is_err());
+
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let ask = ask_rx.try_recv().expect("queued ask answer");
+        assert_eq!(ask.request_id, "ask-overlap");
+        assert!(!ask.response.dismissed);
+        assert_eq!(ask.response.answers[0].selected, vec!["a"]);
+        assert!(sim.model().active_ask.is_none());
+        assert!(sim.model().input_card_queue.is_empty());
+    }
+
+    #[test]
+    fn held_terminal_keys_do_not_answer_or_cancel_a_successor_prompt() {
+        for successor in ["ask", "confirm", "input", "editor"] {
+            let (_agent_tx, rx) = mpsc::channel();
+            let (ask_tx, ask_rx) = mpsc::channel::<AskUiReply>();
+            let (ext_tx, ext_rx) = mpsc::channel::<ExtensionUiResponse>();
+            let model = PiFtuiModel::new(rx)
+                .with_ask_reply_channel(ask_tx)
+                .with_ext_reply_channel(ext_tx);
+            let mut sim = ProgramSimulator::new(model);
+            sim.init();
+            sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+                "first",
+                vec![question("First?", &["yes", "no"], false)],
+            ))));
+            if successor == "ask" {
+                sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+                    "next",
+                    vec![question("Next?", &["yes", "no"], false)],
+                ))));
+            } else {
+                sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(ext_request(
+                    "next",
+                    successor,
+                    serde_json::json!({"title": "Next?"}),
+                ))));
+            }
+            sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+            assert_eq!(ask_rx.try_recv().expect("first answer").request_id, "first");
+            if matches!(successor, "input" | "editor") {
+                type_str(&mut sim, "unfinished answer");
+            }
+            let input = sim.model().input.text().clone();
+
+            for code in [KeyCode::Enter, KeyCode::Escape] {
+                sim.inject_event(Event::Key(KeyEvent {
+                    code,
+                    modifiers: Modifiers::empty(),
+                    kind: KeyEventKind::Repeat,
+                }));
+                assert!(ask_rx.try_recv().is_err(), "{successor}");
+                assert!(ext_rx.try_recv().is_err(), "{successor}");
+                assert_eq!(sim.model().input.text(), input, "{successor}");
+                assert!(
+                    sim.model().active_ask.is_some() || sim.model().active_ext.is_some(),
+                    "repeat must leave {successor} pending"
+                );
+            }
+
+            let finish = if successor == "editor" {
+                KeyCode::Escape
+            } else {
+                KeyCode::Enter
+            };
+            sim.inject_event(key(finish, Modifiers::empty()));
+            if successor == "ask" {
+                let reply = ask_rx.try_recv().expect("fresh press answers next Ask");
+                assert_eq!(reply.request_id, "next");
+                assert!(!reply.response.dismissed);
+            } else {
+                let reply = ext_rx
+                    .try_recv()
+                    .expect("fresh press settles next extension");
+                assert_eq!(reply.id, "next");
+                assert_eq!(reply.cancelled, successor == "editor");
+            }
+            assert!(sim.model().active_ask.is_none());
+            assert!(sim.model().active_ext.is_none());
+        }
+    }
+
+    #[test]
+    fn repeated_arrows_move_focus_without_repeated_space_toggling() {
+        let (_agent_tx, rx) = mpsc::channel();
+        let (ask_tx, ask_rx) = mpsc::channel::<AskUiReply>();
+        let model = PiFtuiModel::new(rx).with_ask_reply_channel(ask_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "multi",
+            vec![question("Pick several", &["a", "b", "c"], true)],
+        ))));
+        sim.inject_event(key(KeyCode::Char(' '), Modifiers::empty()));
+        sim.inject_event(Event::Key(KeyEvent {
+            code: KeyCode::Char(' '),
+            modifiers: Modifiers::empty(),
+            kind: KeyEventKind::Repeat,
+        }));
+        assert_eq!(sim.model().active_ask.as_ref().unwrap().checked, vec![0]);
+        sim.inject_event(Event::Key(KeyEvent {
+            code: KeyCode::Down,
+            modifiers: Modifiers::empty(),
+            kind: KeyEventKind::Repeat,
+        }));
+        assert_eq!(sim.model().active_ask.as_ref().unwrap().selected, 1);
+        sim.inject_event(key(KeyCode::Char(' '), Modifiers::empty()));
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert_eq!(
+            ask_rx
+                .try_recv()
+                .expect("selected options")
+                .response
+                .answers[0]
+                .selected,
+            vec!["a", "b"]
+        );
+    }
+
+    #[test]
+    fn prompt_duplicates_and_cross_kind_ids_preserve_the_original_queue() {
+        let (_agent_tx, rx) = mpsc::channel();
+        let (ask_tx, ask_rx) = mpsc::channel::<AskUiReply>();
+        let (ext_tx, ext_rx) = mpsc::channel::<ExtensionUiResponse>();
+        let model = PiFtuiModel::new(rx)
+            .with_ask_reply_channel(ask_tx)
+            .with_ext_reply_channel(ext_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "first",
+            vec![question("First?", &["original", "other"], false)],
+        ))));
+        let original = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequestTracked {
+            request: ext_request(
+                "shared",
+                "confirm",
+                serde_json::json!({"title": "Extension"}),
+            ),
+            pending: Arc::clone(&original),
+        }));
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "shared",
+            vec![question("Separate Ask", &["original", "other"], false)],
+        ))));
+        for id in ["first", "shared"] {
+            sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+                id,
+                vec![question("Duplicate", &["replacement"], false)],
+            ))));
+        }
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequestTracked {
+            request: ext_request(
+                "shared",
+                "confirm",
+                serde_json::json!({"title": "Duplicate"}),
+            ),
+            pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }));
+        assert_eq!(sim.model().input_card_queue.len(), 2);
+        assert!(Arc::ptr_eq(
+            sim.model().ext_request_liveness.get("shared").unwrap(),
+            &original
+        ));
+        assert!(ask_rx.try_recv().is_err());
+        assert!(ext_rx.try_recv().is_err());
+
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequestRetired {
+            id: String::from("shared"),
+        }));
+        assert_eq!(sim.model().input_card_queue.len(), 1);
+        for id in ["first", "shared"] {
+            assert_eq!(sim.model().active_ask.as_ref().unwrap().request.id, id);
+            sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+            let reply = ask_rx.try_recv().expect("original Ask remains reachable");
+            assert_eq!(reply.request_id, id);
+            assert!(!reply.response.dismissed);
+            assert_eq!(reply.response.answers[0].selected, vec!["original"]);
+        }
+        assert!(sim.model().input_card_queue.is_empty());
+        assert!(sim.model().active_ask.is_none());
+        assert!(sim.model().active_ext.is_none());
+        assert!(ask_rx.try_recv().is_err());
+        assert!(ext_rx.try_recv().is_err());
     }
 
     #[test]
@@ -22312,6 +24538,15 @@ mod tests {
     fn ext_request(id: &str, method: &str, payload: serde_json::Value) -> ExtensionUiRequest {
         ExtensionUiRequest::new(id, method, payload)
             .with_extension_id(Some(String::from("demo-ext")))
+    }
+
+    fn take_tracked_ext_request(
+        receiver: &Receiver<PiMsg>,
+    ) -> (ExtensionUiRequest, Arc<std::sync::atomic::AtomicBool>) {
+        match receiver.try_recv().expect("published extension request") {
+            PiMsg::ExtensionUiRequestTracked { request, pending } => (request, pending),
+            _ => panic!("expected a tracked extension request"),
+        }
     }
 
     fn send_ui_effect(
@@ -22913,7 +25148,10 @@ mod tests {
             .pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(String::from("startup-prompt"), pending_tx);
+            .insert(
+                String::from("startup-prompt"),
+                FtuiPendingUiRequest::new(String::from("startup-prompt"), pending_tx),
+            );
         let (ext_reply_tx, ext_reply_rx) = mpsc::channel::<ExtensionUiResponse>();
         drop(ext_reply_tx);
 
@@ -22941,6 +25179,10 @@ mod tests {
             .expect("pending prompt receives cancellation");
         assert_eq!(cancelled.id, "startup-prompt");
         assert!(cancelled.cancelled);
+        assert!(matches!(
+            agent_rx.try_recv(),
+            Ok(PiMsg::ExtensionUiRequestRetired { id }) if id == "startup-prompt"
+        ));
 
         let mut late_request = ext_request(
             "late-prompt",
@@ -23013,11 +25255,9 @@ mod tests {
                 &handler, request,
             ));
             assert!(futures::poll!(attempt.as_mut()).is_pending());
-            assert!(matches!(
-                agent_rx.try_recv(),
-                Ok(PiMsg::ExtensionUiRequest(request))
-                    if request.id == "cancelled-ftui-request"
-            ));
+            let (request, active) = take_tracked_ext_request(&agent_rx);
+            assert_ne!(request.id, "cancelled-ftui-request");
+            assert!(active.load(std::sync::atomic::Ordering::Acquire));
             assert_eq!(
                 handler
                     .pending
@@ -23037,6 +25277,166 @@ mod tests {
                     .is_empty(),
                 "cancelling the outer future must release its pending lease"
             );
+            assert!(
+                !active.load(std::sync::atomic::Ordering::Acquire),
+                "dropping the future revokes keyboard authority immediately"
+            );
+            assert!(matches!(
+                agent_rx.try_recv(),
+                Ok(PiMsg::ExtensionUiRequestRetired { id }) if id == request.id
+            ));
+            handler.resolve(ExtensionUiResponse {
+                id: request.id,
+                value: Some(serde_json::Value::Bool(true)),
+                cancelled: false,
+            });
+            assert!(
+                agent_rx.try_recv().is_err(),
+                "a late reply cannot reopen the request"
+            );
+        });
+    }
+
+    #[test]
+    fn ftui_extension_timeout_retires_the_published_request() {
+        asupersync::test_utils::run_test(|| async {
+            let (agent_tx, agent_rx) = mpsc::channel();
+            let handler = FtuiExtensionUiHandler::new(agent_tx);
+            let mut request = ext_request(
+                "expired-ftui-request",
+                "input",
+                serde_json::json!({"title": "Expired question"}),
+            );
+            request.timeout_ms = Some(0);
+
+            let response = crate::sdk::ExtensionUiHandler::request_ui(&handler, request)
+                .await
+                .expect("timeout returns a typed response")
+                .expect("timeout returns cancellation");
+            assert_eq!(response.id, "expired-ftui-request");
+            assert!(response.cancelled);
+            assert!(
+                handler
+                    .pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty()
+            );
+            let (request, active) = take_tracked_ext_request(&agent_rx);
+            assert_ne!(request.id, response.id);
+            assert!(
+                !active.load(std::sync::atomic::Ordering::Acquire),
+                "timeout revokes keyboard authority before retirement delivery"
+            );
+            assert!(matches!(
+                agent_rx.try_recv(),
+                Ok(PiMsg::ExtensionUiRequestRetired { id }) if id == request.id
+            ));
+            assert!(agent_rx.try_recv().is_err(), "retirement is emitted once");
+        });
+    }
+
+    #[test]
+    fn ftui_extension_resolved_request_restores_its_caller_id() {
+        asupersync::test_utils::run_test(|| async {
+            let (agent_tx, agent_rx) = mpsc::channel();
+            let handler = FtuiExtensionUiHandler::new(agent_tx);
+            let request = ext_request(
+                "resolved-ftui-request",
+                "confirm",
+                serde_json::json!({"title": "Continue?"}),
+            );
+            let mut attempt = Box::pin(crate::sdk::ExtensionUiHandler::request_ui(
+                &handler, request,
+            ));
+            assert!(futures::poll!(attempt.as_mut()).is_pending());
+            let (request, active) = take_tracked_ext_request(&agent_rx);
+            assert_ne!(request.id, "resolved-ftui-request");
+            assert_eq!(request.extension_id.as_deref(), Some("demo-ext"));
+            handler.resolve(ExtensionUiResponse {
+                id: request.id,
+                value: Some(serde_json::Value::Bool(true)),
+                cancelled: false,
+            });
+            assert!(!active.load(std::sync::atomic::Ordering::Acquire));
+            let response = attempt
+                .await
+                .expect("resolved request")
+                .expect("typed answer");
+            assert_eq!(response.id, "resolved-ftui-request");
+            assert!(!response.cancelled);
+            assert_eq!(response.value, Some(serde_json::Value::Bool(true)));
+            assert!(
+                agent_rx.try_recv().is_err(),
+                "normal replies and custom polls need no extra UI events"
+            );
+        });
+    }
+
+    #[test]
+    fn reused_extension_caller_id_isolates_old_leases_and_late_replies() {
+        asupersync::test_utils::run_test(|| async {
+            let (agent_tx, agent_rx) = mpsc::channel();
+            let handler = FtuiExtensionUiHandler::new(agent_tx);
+            let request = || {
+                ext_request(
+                    "reused-caller-id",
+                    "confirm",
+                    serde_json::json!({"title": "Continue?"}),
+                )
+            };
+            let mut first = Box::pin(crate::sdk::ExtensionUiHandler::request_ui(
+                &handler,
+                request(),
+            ));
+            assert!(futures::poll!(first.as_mut()).is_pending());
+            let (first_request, first_active) = take_tracked_ext_request(&agent_rx);
+            handler.resolve(ExtensionUiResponse {
+                id: first_request.id.clone(),
+                value: Some(serde_json::Value::Bool(true)),
+                cancelled: false,
+            });
+            assert!(!first_active.load(std::sync::atomic::Ordering::Acquire));
+
+            // The old future has received its reply but has not been polled
+            // to completion. A new incarnation is admitted before its lease drops.
+            let mut second = Box::pin(crate::sdk::ExtensionUiHandler::request_ui(
+                &handler,
+                request(),
+            ));
+            assert!(futures::poll!(second.as_mut()).is_pending());
+            let (second_request, second_active) = take_tracked_ext_request(&agent_rx);
+            assert_ne!(first_request.id, second_request.id);
+            drop(first);
+            for id in [first_request.id, String::from("reused-caller-id")] {
+                handler.resolve(ExtensionUiResponse {
+                    id,
+                    value: Some(serde_json::Value::Bool(false)),
+                    cancelled: true,
+                });
+            }
+            assert!(second_active.load(std::sync::atomic::Ordering::Acquire));
+            assert!(futures::poll!(second.as_mut()).is_pending());
+            assert_eq!(
+                handler
+                    .pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .len(),
+                1
+            );
+            assert!(agent_rx.try_recv().is_err());
+
+            handler.resolve(ExtensionUiResponse {
+                id: second_request.id,
+                value: Some(serde_json::Value::Bool(true)),
+                cancelled: false,
+            });
+            let response = second.await.expect("second result").expect("second answer");
+            assert_eq!(response.id, "reused-caller-id");
+            assert!(!response.cancelled);
+            assert_eq!(response.value, Some(serde_json::Value::Bool(true)));
+            assert!(!second_active.load(std::sync::atomic::Ordering::Acquire));
         });
     }
 
@@ -23114,6 +25514,437 @@ mod tests {
     }
 
     #[test]
+    fn extension_retirement_advances_dialog_and_preserves_the_draft() {
+        let (_agent_tx, rx) = mpsc::channel();
+        let (ext_tx, ext_rx) = mpsc::channel::<ExtensionUiResponse>();
+        let model = PiFtuiModel::new(rx).with_ext_reply_channel(ext_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        type_str(&mut sim, "saved extension draft");
+        for id in ["expired", "live", "expired-queued"] {
+            sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(ext_request(
+                id,
+                "confirm",
+                serde_json::json!({"title": id}),
+            ))));
+        }
+        type_str(&mut sim, "partial expired answer");
+
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequestRetired {
+            id: "expired".to_string(),
+        }));
+
+        assert_eq!(
+            sim.model()
+                .active_ext
+                .as_ref()
+                .map(|request| request.id.as_str()),
+            Some("live")
+        );
+        assert!(sim.model().input.text().is_empty());
+        assert_eq!(
+            sim.model().card_draft_snapshot.as_deref(),
+            Some("saved extension draft")
+        );
+        assert!(
+            ext_rx.try_recv().is_err(),
+            "retirement sends no stale answer"
+        );
+
+        type_str(&mut sim, "yes");
+        for id in ["expired-queued", "expired", "unknown"] {
+            sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequestRetired {
+                id: id.to_string(),
+            }));
+        }
+        assert!(sim.model().input_card_queue.is_empty());
+        assert_eq!(sim.model().input.text(), "yes");
+        assert_eq!(
+            sim.model()
+                .active_ext
+                .as_ref()
+                .map(|request| request.id.as_str()),
+            Some("live")
+        );
+
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let response = ext_rx.try_recv().expect("live dialog receives its answer");
+        assert_eq!(response.id, "live");
+        assert!(!response.cancelled);
+        assert_eq!(response.value, Some(serde_json::Value::Bool(true)));
+        assert_eq!(sim.model().input.text(), "saved extension draft");
+        assert!(sim.model().card_draft_snapshot.is_none());
+
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequestRetired {
+            id: "live".to_string(),
+        }));
+        assert_eq!(sim.model().input.text(), "saved extension draft");
+        assert!(ext_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn unknown_extension_retirement_does_not_restore_a_parked_draft() {
+        let (_agent_tx, rx) = mpsc::channel();
+        let model = PiFtuiModel::new(rx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.model_mut().card_draft_snapshot = Some(String::from("parked draft"));
+
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequestRetired {
+            id: String::from("unrelated-request"),
+        }));
+
+        assert!(sim.model().input.text().is_empty());
+        assert_eq!(
+            sim.model().card_draft_snapshot.as_deref(),
+            Some("parked draft")
+        );
+    }
+
+    #[test]
+    fn queued_extension_retirement_does_not_disturb_an_active_ask() {
+        let (_agent_tx, rx) = mpsc::channel();
+        let (ask_tx, ask_rx) = mpsc::channel::<AskUiReply>();
+        let (ext_tx, ext_rx) = mpsc::channel::<ExtensionUiResponse>();
+        let model = PiFtuiModel::new(rx)
+            .with_ask_reply_channel(ask_tx)
+            .with_ext_reply_channel(ext_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        type_str(&mut sim, "saved ask draft");
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "active-ask",
+            vec![question("Pick?", &["a", "b"], false)],
+        ))));
+        for id in ["expired-queued", "live-queued"] {
+            sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(ext_request(
+                id,
+                "confirm",
+                serde_json::json!({"title": id}),
+            ))));
+        }
+        type_str(&mut sim, "1");
+
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequestRetired {
+            id: "expired-queued".to_string(),
+        }));
+
+        assert_eq!(sim.model().input.text(), "1");
+        assert!(sim.model().active_ask.is_some());
+        assert!(sim.model().active_ext.is_none());
+        assert_eq!(sim.model().input_card_queue.len(), 1);
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert_eq!(
+            ask_rx.try_recv().expect("original ask answer").request_id,
+            "active-ask"
+        );
+        assert_eq!(
+            sim.model()
+                .active_ext
+                .as_ref()
+                .map(|request| request.id.as_str()),
+            Some("live-queued")
+        );
+        assert!(sim.model().input.text().is_empty());
+
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequestRetired {
+            id: "live-queued".to_string(),
+        }));
+        assert!(sim.model().active_ext.is_none());
+        assert_eq!(sim.model().input.text(), "saved ask draft");
+        assert!(ext_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn expired_extension_card_consumes_the_key_before_queued_retirement_arrives() {
+        let (_agent_tx, rx) = mpsc::channel();
+        let (ext_tx, ext_rx) = mpsc::channel::<ExtensionUiResponse>();
+        let model = PiFtuiModel::new(rx).with_ext_reply_channel(ext_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        type_str(&mut sim, "saved keyboard draft");
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequestTracked {
+            request: ext_request(
+                "dead-on-arrival",
+                "confirm",
+                serde_json::json!({"title": "Never show this"}),
+            ),
+            pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }));
+        assert!(sim.model().active_ext.is_none());
+        assert_eq!(sim.model().input.text(), "saved keyboard draft");
+
+        let expired = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let queued = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        for (id, pending) in [
+            ("expired-active", Arc::clone(&expired)),
+            ("expired-queued", Arc::clone(&queued)),
+            (
+                "live-next",
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            ),
+        ] {
+            sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequestTracked {
+                request: ext_request(id, "confirm", serde_json::json!({"title": id})),
+                pending,
+            }));
+        }
+        type_str(&mut sim, "yes");
+        expired.store(false, std::sync::atomic::Ordering::Release);
+        queued.store(false, std::sync::atomic::Ordering::Release);
+
+        // No retirement message has been delivered: this key belonged to
+        // the expired card and must not answer the newly promoted dialog.
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+
+        assert!(ext_rx.try_recv().is_err());
+        assert!(sim.model().input.text().is_empty());
+        assert!(sim.model().input_card_queue.is_empty());
+        assert_eq!(
+            sim.model()
+                .active_ext
+                .as_ref()
+                .map(|request| request.id.as_str()),
+            Some("live-next")
+        );
+        assert_eq!(
+            sim.model().card_draft_snapshot.as_deref(),
+            Some("saved keyboard draft")
+        );
+        for id in ["expired-active", "expired-queued"] {
+            sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequestRetired {
+                id: id.to_string(),
+            }));
+        }
+        type_str(&mut sim, "yes");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert_eq!(ext_rx.try_recv().expect("live reply").id, "live-next");
+        assert_eq!(sim.model().input.text(), "saved keyboard draft");
+    }
+
+    #[test]
+    fn expired_queued_extension_does_not_consume_the_active_ask_answer() {
+        let (_agent_tx, rx) = mpsc::channel();
+        let (ask_tx, ask_rx) = mpsc::channel::<AskUiReply>();
+        let model = PiFtuiModel::new(rx).with_ask_reply_channel(ask_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        type_str(&mut sim, "saved ask keyboard draft");
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "live-ask",
+            vec![question("Pick?", &["a", "b"], false)],
+        ))));
+        let expired = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequestTracked {
+            request: ext_request(
+                "expired-queued",
+                "confirm",
+                serde_json::json!({"title": "Expired"}),
+            ),
+            pending: Arc::clone(&expired),
+        }));
+        type_str(&mut sim, "1");
+        expired.store(false, std::sync::atomic::Ordering::Release);
+
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+
+        assert_eq!(
+            ask_rx.try_recv().expect("live ask reply").request_id,
+            "live-ask"
+        );
+        assert!(sim.model().active_ask.is_none());
+        assert!(sim.model().active_ext.is_none());
+        assert!(sim.model().input_card_queue.is_empty());
+        assert_eq!(sim.model().input.text(), "saved ask keyboard draft");
+    }
+
+    #[test]
+    fn mixed_queue_expiry_consumes_only_the_expired_active_cards_key() {
+        for first_ask in [true, false] {
+            let (_agent_tx, rx) = mpsc::channel();
+            let (ask_tx, ask_rx) = mpsc::channel::<AskUiReply>();
+            let (ext_tx, ext_rx) = mpsc::channel::<ExtensionUiResponse>();
+            let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+            let current = Arc::new(Mutex::new(Some(tool.clone())));
+            let model = PiFtuiModel::new(rx)
+                .with_current_ask(current)
+                .with_ask_reply_channel(ask_tx)
+                .with_ext_reply_channel(ext_tx);
+            let mut sim = ProgramSimulator::new(model);
+            sim.init();
+            type_str(&mut sim, "saved mixed draft");
+            let liveness = [
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            ];
+            for (index, id) in ["expired-active", "expired-queued", "live-next"]
+                .into_iter()
+                .enumerate()
+            {
+                let is_ask = if first_ask { index != 1 } else { index == 1 };
+                if is_ask {
+                    tool.register_channel_ui_request_for_tests(id);
+                    sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+                        id,
+                        vec![question(id, &["a", "b"], false)],
+                    ))));
+                } else {
+                    sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequestTracked {
+                        request: ext_request(id, "confirm", serde_json::json!({"title": id})),
+                        pending: Arc::clone(&liveness[index]),
+                    }));
+                }
+            }
+            assert_eq!(sim.model().input_card_queue.len(), 2);
+            type_str(&mut sim, "unfinished answer");
+            tool.respond_ui(
+                if first_ask {
+                    "expired-active"
+                } else {
+                    "expired-queued"
+                },
+                AskResponse {
+                    answers: Vec::new(),
+                    dismissed: true,
+                },
+            )
+            .expect("dismissal is valid");
+            liveness[0].store(false, std::sync::atomic::Ordering::Release);
+            liveness[1].store(false, std::sync::atomic::Ordering::Release);
+
+            // Retirement has not reached the UI. This Enter still belongs to
+            // the old owner even when promotion skips another expired kind.
+            sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+            assert!(ask_rx.try_recv().is_err());
+            assert!(ext_rx.try_recv().is_err());
+            assert!(sim.model().input.text().is_empty());
+            assert!(sim.model().input_card_queue.is_empty());
+            assert_eq!(
+                sim.model().card_draft_snapshot.as_deref(),
+                Some("saved mixed draft")
+            );
+            if first_ask {
+                assert_eq!(
+                    sim.model().active_ask.as_ref().unwrap().request.id,
+                    "live-next"
+                );
+            } else {
+                assert_eq!(sim.model().active_ext.as_ref().unwrap().id, "live-next");
+            }
+
+            sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+            if first_ask {
+                let reply = ask_rx.try_recv().expect("live Ask answer");
+                assert_eq!(reply.request_id, "live-next");
+                assert!(!reply.response.dismissed);
+            } else {
+                let reply = ext_rx.try_recv().expect("live extension answer");
+                assert_eq!(reply.id, "live-next");
+                assert!(!reply.cancelled);
+            }
+            assert_eq!(sim.model().input.text(), "saved mixed draft");
+            assert!(sim.model().card_draft_snapshot.is_none());
+        }
+    }
+
+    #[test]
+    fn expired_queued_ask_does_not_consume_the_active_extension_answer() {
+        let (_agent_tx, rx) = mpsc::channel();
+        let (ask_tx, ask_rx) = mpsc::channel::<AskUiReply>();
+        let (ext_tx, ext_rx) = mpsc::channel::<ExtensionUiResponse>();
+        let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+        tool.register_channel_ui_request_for_tests("expired-queued");
+        let current = Arc::new(Mutex::new(Some(tool.clone())));
+        let model = PiFtuiModel::new(rx)
+            .with_current_ask(current)
+            .with_ask_reply_channel(ask_tx)
+            .with_ext_reply_channel(ext_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        type_str(&mut sim, "saved draft");
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(ext_request(
+            "live-extension",
+            "input",
+            serde_json::json!({"title": "Reply"}),
+        ))));
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "expired-queued",
+            vec![question("Expired", &["a", "b"], false)],
+        ))));
+        type_str(&mut sim, "live answer");
+        tool.respond_ui(
+            "expired-queued",
+            AskResponse {
+                answers: Vec::new(),
+                dismissed: true,
+            },
+        )
+        .expect("dismissal is valid");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let reply = ext_rx
+            .try_recv()
+            .expect("live extension answer survives pruning");
+        assert_eq!(reply.id, "live-extension");
+        assert_eq!(reply.value, Some(serde_json::json!("live answer")));
+        assert!(ask_rx.try_recv().is_err());
+        assert!(sim.model().active_ask.is_none());
+        assert!(sim.model().active_ext.is_none());
+        assert!(sim.model().input_card_queue.is_empty());
+        assert_eq!(sim.model().input.text(), "saved draft");
+    }
+
+    #[test]
+    fn retired_queries_preserve_custom_keys_and_live_polls_do_not_accumulate() {
+        let (_agent_tx, rx) = mpsc::channel();
+        let (ext_tx, ext_rx) = mpsc::channel::<ExtensionUiResponse>();
+        let model = PiFtuiModel::new(rx).with_ext_reply_channel(ext_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        send_ui_effect(
+            &mut sim,
+            "setWidget",
+            serde_json::json!({"widgetKey": EXT_CUSTOM_OVERLAY_KEY, "lines": ["component"]}),
+        );
+        sim.inject_event(key(KeyCode::Char('x'), Modifiers::empty()));
+        let entries = sim.model().transcript.len();
+        for (id, method, payload) in [
+            ("dead-poll", "custom", serde_json::json!({"mode": "poll"})),
+            ("dead-close", "custom", serde_json::json!({"mode": "close"})),
+            (
+                "dead-theme",
+                "setTheme",
+                serde_json::json!({"name": "light"}),
+            ),
+        ] {
+            sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequestTracked {
+                request: ext_request(id, method, payload),
+                pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }));
+        }
+        assert!(ext_rx.try_recv().is_err());
+        assert_eq!(sim.model().transcript.len(), entries);
+        assert!(sim.model().custom_overlay_open());
+        assert!(sim.model().ext_request_liveness.is_empty());
+
+        for index in 0..32 {
+            let id = format!("live-poll-{index}");
+            sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequestTracked {
+                request: ext_request(&id, "custom", serde_json::json!({"mode": "poll"})),
+                pending: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            }));
+            let reply = ext_rx.try_recv().expect("live custom poll");
+            assert_eq!(reply.id, id);
+            if index == 0 {
+                assert_eq!(reply.value.as_ref().unwrap()["key"], serde_json::json!("x"));
+            }
+            assert!(sim.model().ext_request_liveness.is_empty());
+            sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequestRetired { id }));
+            assert!(sim.model().custom_overlay_open());
+        }
+    }
+
+    #[test]
     fn extension_prompt_escape_cancels_and_queue_advances() {
         let (_agent_tx, rx) = mpsc::channel();
         let (ext_tx, ext_rx) = mpsc::channel::<ExtensionUiResponse>();
@@ -23130,7 +25961,11 @@ mod tests {
             "confirm",
             serde_json::json!({"title": "Second?"}),
         ))));
-        assert_eq!(sim.model().ext_queue.len(), 1, "second request not queued");
+        assert_eq!(
+            sim.model().input_card_queue.len(),
+            1,
+            "second request not queued"
+        );
         sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
         let reply = ext_rx.try_recv().expect("cancel routed");
         assert_eq!(reply.id, "ext-a");
@@ -23190,7 +26025,7 @@ mod tests {
             serde_json::json!({"title": "Later?"}),
         ))));
         assert!(sim.model().active_ext.is_none(), "ext jumped the ask");
-        assert_eq!(sim.model().ext_queue.len(), 1);
+        assert_eq!(sim.model().input_card_queue.len(), 1);
         // Answer the ask; the queued extension prompt activates.
         type_str(&mut sim, "1");
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
@@ -23203,8 +26038,8 @@ mod tests {
     #[test]
     fn mixed_card_burst_restores_only_the_preexisting_draft() {
         let (_agent_tx, rx) = mpsc::channel();
-        let (ask_tx, _ask_rx) = mpsc::channel::<AskUiReply>();
-        let (ext_tx, _ext_rx) = mpsc::channel::<ExtensionUiResponse>();
+        let (ask_tx, ask_rx) = mpsc::channel::<AskUiReply>();
+        let (ext_tx, ext_rx) = mpsc::channel::<ExtensionUiResponse>();
         let model = PiFtuiModel::new(rx)
             .with_ask_reply_channel(ask_tx)
             .with_ext_reply_channel(ext_tx);
@@ -23214,7 +26049,10 @@ mod tests {
         sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
         sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
             "ask-first",
-            vec![question("Pick?", &["a", "b"], false)],
+            vec![
+                question("Pick?", &["a", "b"], false),
+                question("And then?", &["c", "d"], false),
+            ],
         ))));
         assert!(sim.model().input.text().is_empty());
         sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(ext_request(
@@ -23222,9 +26060,36 @@ mod tests {
             "confirm",
             serde_json::json!({"title": "Continue?"}),
         ))));
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "ask-third",
+            vec![question("Last choice?", &["e", "f"], false)],
+        ))));
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(ext_request(
+            "ext-fourth",
+            "input",
+            serde_json::json!({"title": "Final answer?"}),
+        ))));
+        assert_eq!(sim.model().input_card_queue.len(), 3);
+        assert!(ask_rx.try_recv().is_err());
 
         type_str(&mut sim, "1");
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert_eq!(
+            sim.model().active_ask.as_ref().unwrap().request.id,
+            "ask-first"
+        );
+        assert_eq!(sim.model().active_ask.as_ref().unwrap().question_index, 1);
+        assert!(sim.model().active_ext.is_none());
+        assert!(
+            ask_rx.try_recv().is_err(),
+            "all questions keep one queue slot"
+        );
+        sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let first = ask_rx.try_recv().expect("complete first Ask");
+        assert_eq!(first.request_id, "ask-first");
+        assert_eq!(first.response.answers[0].selected, vec!["a"]);
+        assert_eq!(first.response.answers[1].selected, vec!["d"]);
         assert_eq!(
             sim.model()
                 .active_ext
@@ -23238,9 +26103,37 @@ mod tests {
         );
         type_str(&mut sim, "yes");
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert_eq!(
+            ext_rx.try_recv().expect("second card reply").id,
+            "ext-second"
+        );
+        assert_eq!(
+            sim.model().active_ask.as_ref().unwrap().request.id,
+            "ask-third"
+        );
+        assert!(sim.model().input.text().is_empty());
+        assert_eq!(
+            sim.model().card_draft_snapshot.as_deref(),
+            Some("keep this draft")
+        );
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert_eq!(
+            ask_rx.try_recv().expect("third card reply").request_id,
+            "ask-third"
+        );
+        assert_eq!(sim.model().active_ext.as_ref().unwrap().id, "ext-fourth");
+        assert!(sim.model().input.text().is_empty());
+        type_str(&mut sim, "final response");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        let fourth = ext_rx.try_recv().expect("fourth card reply");
+        assert_eq!(fourth.id, "ext-fourth");
+        assert_eq!(fourth.value, Some(serde_json::json!("final response")));
 
         assert_eq!(sim.model().input.text(), "keep this draft");
         assert!(sim.model().card_draft_snapshot.is_none());
+        assert!(sim.model().input_card_queue.is_empty());
+        assert!(ask_rx.try_recv().is_err());
+        assert!(ext_rx.try_recv().is_err());
     }
 
     #[test]
@@ -23297,7 +26190,7 @@ mod tests {
             Some("ask-hold")
         );
         assert!(sim.model().active_ext.is_none());
-        assert!(sim.model().ext_queue.is_empty());
+        assert!(sim.model().input_card_queue.is_empty());
         assert!(ext_rx.try_recv().is_err(), "notification has no reply");
         assert!(
             sim.model()
@@ -23308,7 +26201,7 @@ mod tests {
         );
     }
 
-    fn assert_terminal_event_dismisses_ask_and_queued_extension(event: PiMsg) {
+    fn assert_terminal_event_dismisses_mixed_prompt_queue(event: PiMsg) {
         let (_agent_tx, rx) = mpsc::channel();
         let (ask_tx, ask_rx) = mpsc::channel::<AskUiReply>();
         let (ext_tx, ext_rx) = mpsc::channel::<ExtensionUiResponse>();
@@ -23328,36 +26221,56 @@ mod tests {
             "confirm",
             serde_json::json!({"title": "Later?"}),
         ))));
+        sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(ask_request(
+            "ask-queued",
+            vec![question("Another?", &["c", "d"], false)],
+        ))));
+        sim.send(PiFtuiMsg::Agent(PiMsg::ExtensionUiRequest(ext_request(
+            "ext-last",
+            "input",
+            serde_json::json!({"title": "Last?"}),
+        ))));
+        assert_eq!(sim.model().input_card_queue.len(), 3);
+        assert!(ask_rx.try_recv().is_err());
+        assert!(ext_rx.try_recv().is_err());
         type_str(&mut sim, "draft");
 
         sim.send(PiFtuiMsg::Agent(event));
 
         assert!(sim.model().active_ask.is_none());
         assert!(sim.model().active_ext.is_none());
-        assert!(sim.model().ext_queue.is_empty());
+        assert!(sim.model().input_card_queue.is_empty());
         assert_eq!(sim.model().input.text(), "saved draft");
         assert!(sim.model().card_draft_snapshot.is_none());
         let ask_reply = ask_rx.try_recv().expect("active Ask receives dismissal");
         assert_eq!(ask_reply.request_id, "ask-stale");
         assert!(ask_reply.response.dismissed);
-        let ext_reply = ext_rx
-            .try_recv()
-            .expect("queued extension prompt receives cancellation");
-        assert_eq!(ext_reply.id, "ext-stale");
-        assert!(ext_reply.cancelled);
+        let queued_ask = ask_rx.try_recv().expect("queued Ask receives dismissal");
+        assert_eq!(queued_ask.request_id, "ask-queued");
+        assert!(queued_ask.response.dismissed);
+        assert!(queued_ask.response.answers.is_empty());
+        for id in ["ext-stale", "ext-last"] {
+            let ext_reply = ext_rx
+                .try_recv()
+                .expect("queued extension receives cancellation");
+            assert_eq!(ext_reply.id, id);
+            assert!(ext_reply.cancelled);
+        }
+        assert!(ask_rx.try_recv().is_err());
+        assert!(ext_rx.try_recv().is_err());
     }
 
     #[test]
     fn terminal_agent_events_invalidate_turn_owned_interactions() {
-        assert_terminal_event_dismisses_ask_and_queued_extension(PiMsg::AgentDone {
+        assert_terminal_event_dismisses_mixed_prompt_queue(PiMsg::AgentDone {
             usage: None,
             stop_reason: StopReason::Stop,
             error_message: None,
         });
-        assert_terminal_event_dismisses_ask_and_queued_extension(PiMsg::AgentError(String::from(
+        assert_terminal_event_dismisses_mixed_prompt_queue(PiMsg::AgentError(String::from(
             "turn failed",
         )));
-        assert_terminal_event_dismisses_ask_and_queued_extension(PiMsg::ConversationReset {
+        assert_terminal_event_dismisses_mixed_prompt_queue(PiMsg::ConversationReset {
             session_id: String::from("replacement"),
             messages: Vec::new(),
             usage: crate::model::Usage::default(),
@@ -23391,12 +26304,114 @@ mod tests {
         }));
 
         assert!(sim.model().active_ext.is_none());
-        assert!(sim.model().ext_queue.is_empty());
+        assert!(sim.model().input_card_queue.is_empty());
         let first = ext_rx.try_recv().expect("active prompt cancelled");
         let second = ext_rx.try_recv().expect("queued prompt cancelled");
         assert_eq!(first.id, "ext-active");
         assert_eq!(second.id, "ext-queued");
         assert!(first.cancelled && second.cancelled);
+    }
+
+    #[test]
+    fn concurrent_tool_approvals_roundtrip_through_the_prompt_fifo() {
+        use crate::agent::{ToolApprovalDecision, ToolApprovalRequest};
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+        let (ask_ui_tx, mut ask_ui_rx) = asupersync::channel::mpsc::channel::<AskUiRequest>(4);
+        tool.install_channel_ui(ask_ui_tx);
+        let handler = crate::ask::approval_handler_via_ask(
+            tool.clone(),
+            crate::approval::ApprovalState::default(),
+        );
+        let current = Arc::new(Mutex::new(Some(tool.clone())));
+        let (_model_tx, model_rx) = mpsc::channel();
+        let (forward_tx, forward_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let model = PiFtuiModel::new(model_rx)
+            .with_current_ask(Arc::clone(&current))
+            .with_ask_reply_channel(reply_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        type_str(&mut sim, "draft before approvals");
+        sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+
+        runtime.block_on(async {
+            let mut approvals = ["allowed", "denied", "dismissed"].map(|id| {
+                handler(ToolApprovalRequest {
+                    tool_call_id: id.to_string(),
+                    tool_name: String::from("web_search"),
+                    arguments: serde_json::json!({"query": id}),
+                })
+            });
+            // Real approval futures all reach the channel before any answer.
+            for approval in &mut approvals {
+                assert!(futures::poll!(approval.as_mut()).is_pending());
+            }
+            let cx = crate::agent_cx::AgentCx::for_request();
+            let mut ids = Vec::new();
+            for _ in 0..approvals.len() {
+                let request = ask_ui_rx.recv(&cx).await.expect("pending approval request");
+                assert!(tool.channel_ui_request_is_pending(&request.id));
+                ids.push(request.id.clone());
+                assert!(forward_ask_ui_request(&tool, &forward_tx, request));
+                sim.send(PiFtuiMsg::Agent(
+                    forward_rx.try_recv().expect("forwarded approval"),
+                ));
+            }
+            assert_eq!(sim.model().input_card_queue.len(), 2);
+            assert!(matches!(
+                poll_ask_reply(&current, &reply_rx),
+                AskReplyPoll::Empty
+            ));
+            for approval in &mut approvals {
+                assert!(futures::poll!(approval.as_mut()).is_pending());
+            }
+
+            for (index, approval) in approvals.iter_mut().enumerate() {
+                assert_eq!(
+                    sim.model().active_ask.as_ref().unwrap().request.id,
+                    ids[index]
+                );
+                if index == 1 {
+                    sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
+                }
+                let code = if index == 2 {
+                    KeyCode::Escape
+                } else {
+                    KeyCode::Enter
+                };
+                sim.inject_event(key(code, Modifiers::empty()));
+                assert!(matches!(
+                    poll_ask_reply(&current, &reply_rx),
+                    AskReplyPoll::Resolved
+                ));
+                let decision = approval.as_mut().await;
+                match index {
+                    0 => assert_eq!(decision, ToolApprovalDecision::Allow),
+                    1 => assert!(matches!(
+                        decision,
+                        ToolApprovalDecision::Deny { reason } if reason.contains("user denied")
+                    )),
+                    _ => assert!(matches!(
+                        decision,
+                        ToolApprovalDecision::Deny { reason } if reason.contains("user dismissed")
+                    )),
+                }
+                assert!(!tool.channel_ui_request_is_pending(&ids[index]));
+                assert!(matches!(
+                    poll_ask_reply(&current, &reply_rx),
+                    AskReplyPoll::Empty
+                ));
+            }
+            assert!(sim.model().active_ask.is_none());
+            assert!(sim.model().input_card_queue.is_empty());
+            assert_eq!(sim.model().input.text(), "draft before approvals");
+            assert!(sim.model().card_draft_snapshot.is_none());
+            assert_eq!(tool.close_channel_ui(), 0, "all real waiters settled");
+        });
     }
 
     #[test]
@@ -23582,7 +26597,12 @@ mod tests {
     }
 
     fn recovery_text_delta(text: &str) -> crate::agent::AgentEvent {
-        let assistant = Arc::new(crate::model::AssistantMessage::default());
+        let assistant = Arc::new(crate::model::AssistantMessage {
+            content: vec![crate::model::ContentBlock::Text(
+                crate::model::TextContent::new(text),
+            )],
+            ..Default::default()
+        });
         crate::agent::AgentEvent::MessageUpdate {
             message: crate::model::Message::Assistant(Arc::clone(&assistant)),
             assistant_message_event: crate::model::AssistantMessageEvent::TextDelta {
@@ -23593,9 +26613,12 @@ mod tests {
         }
     }
 
-    fn recovery_message_end(stop_reason: StopReason) -> crate::agent::AgentEvent {
+    fn recovery_message_end(stop_reason: StopReason, text: &str) -> crate::agent::AgentEvent {
         crate::agent::AgentEvent::MessageEnd {
             message: crate::model::Message::Assistant(Arc::new(crate::model::AssistantMessage {
+                content: vec![crate::model::ContentBlock::Text(
+                    crate::model::TextContent::new(text),
+                )],
                 stop_reason,
                 ..Default::default()
             })),
@@ -23608,12 +26631,15 @@ mod tests {
 
         let (bridge, receiver, mut sim) = progress_ui_fixture(Some("retry-session"));
         bridge.observe(&recovery_text_delta("completed response"));
-        bridge.observe(&recovery_message_end(StopReason::Stop));
+        bridge.observe(&recovery_message_end(
+            StopReason::Stop,
+            "completed response",
+        ));
         bridge.observe(&E::MessageStart {
             message: crate::model::Message::Assistant(Arc::default()),
         });
         bridge.observe(&recovery_text_delta("failed fragment"));
-        bridge.observe(&recovery_message_end(StopReason::Error));
+        bridge.observe(&recovery_message_end(StopReason::Error, "failed fragment"));
         drain_progress_ui(&receiver, &mut sim);
         assert_eq!(sim.model().streaming, "failed fragment");
         sim.send(PiFtuiMsg::Agent(PiMsg::ThinkingDelta(
@@ -23637,7 +26663,7 @@ mod tests {
         );
 
         bridge.observe(&recovery_text_delta("successful retry"));
-        bridge.observe(&recovery_message_end(StopReason::Stop));
+        bridge.observe(&recovery_message_end(StopReason::Stop, "successful retry"));
         drain_progress_ui(&receiver, &mut sim);
         let answers: Vec<_> = sim
             .model()
@@ -23665,7 +26691,10 @@ mod tests {
             },
         )));
         bridge.observe(&recovery_text_delta("failed primary fragment"));
-        bridge.observe(&recovery_message_end(StopReason::Error));
+        bridge.observe(&recovery_message_end(
+            StopReason::Error,
+            "failed primary fragment",
+        ));
         bridge.observe(&E::FailoverStart {
             from_provider: "primary".to_string(),
             from_model: "model-a".to_string(),
@@ -24785,6 +27814,7 @@ mod tests {
             UiCommand::SetModel {
                 provider: "deepseek".into(),
                 model: "deepseek-v4-pro".into(),
+                thinking: None,
             }
         );
     }
@@ -24817,6 +27847,7 @@ mod tests {
             UiCommand::SetModel {
                 provider: "anthropic".into(),
                 model: "claude-opus-5".into(),
+                thinking: None,
             }
         );
         assert!(sim.model().picker.is_none());
@@ -24866,6 +27897,7 @@ mod tests {
             UiCommand::SetModel {
                 provider: "anthropic".into(),
                 model: "claude-opus-5".into(),
+                thinking: None,
             }
         );
         assert!(sim.model().picker.is_none());
@@ -25599,6 +28631,7 @@ mod tests {
             UiCommand::SetModel {
                 provider: "anthropic".into(),
                 model: "claude-opus-5".into(),
+                thinking: None,
             }
         );
         assert!(submit_rx.try_recv().is_err(), "exactly one selection");
@@ -25705,12 +28738,14 @@ mod tests {
         type_str(&mut sim, "/compact");
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
         let UiCommand::Compact {
+            mode,
             instructions,
             request,
         } = submit_rx.try_recv().expect("routed")
         else {
             panic!("compact route");
         };
+        assert_eq!(mode, ManualCompactionMode::Summary);
         assert!(instructions.is_none());
         assert_eq!(request.owner_session_id, "compact-owner");
         assert!(!request.abort.signal().is_aborted());
@@ -25767,15 +28802,50 @@ mod tests {
     /// As in OMP and on the classic stack, the text steers the summary.
     #[test]
     fn slash_compact_passes_focus_text_as_instructions() {
-        for (typed, expected_instructions, shake) in [
+        for (typed, expected_instructions, expected_mode) in [
             (
                 "/compact keep the Auth decision",
                 Some("keep the Auth decision"),
-                false,
+                ManualCompactionMode::Summary,
             ),
-            ("/COMPACT", None, false),
-            ("/compact shake", None, true),
-            ("/shake", None, true),
+            ("/COMPACT", None, ManualCompactionMode::Summary),
+            ("/compact shake", None, ManualCompactionMode::Shake),
+            ("/shake", None, ManualCompactionMode::Shake),
+            (
+                "/compact aggressive",
+                None,
+                ManualCompactionMode::Aggressive,
+            ),
+            (
+                "/compact --aggressive Keep Auth",
+                Some("Keep Auth"),
+                ManualCompactionMode::Aggressive,
+            ),
+            (
+                "/compact AGGRESSIVE\tKeep  Spacing",
+                Some("Keep  Spacing"),
+                ManualCompactionMode::Aggressive,
+            ),
+            (
+                "/compact shake Keep Auth",
+                Some("Keep Auth"),
+                ManualCompactionMode::Shake,
+            ),
+            (
+                "/compact --shake Keep Auth",
+                Some("Keep Auth"),
+                ManualCompactionMode::Shake,
+            ),
+            (
+                "/shake Keep Auth",
+                Some("Keep Auth"),
+                ManualCompactionMode::Shake,
+            ),
+            (
+                "/compact aggressively preserve this",
+                Some("aggressively preserve this"),
+                ManualCompactionMode::Summary,
+            ),
         ] {
             let (_agent_tx, rx) = mpsc::channel();
             let (submit_tx, submit_rx) = mpsc::channel::<UiCommand>();
@@ -25783,19 +28853,18 @@ mod tests {
             model.displayed_session_id = Some("compact-owner".into());
             let mut sim = ProgramSimulator::new(model);
             sim.init();
-            type_str(&mut sim, typed);
+            sim.model_mut().input.set_text(typed);
             sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
-            let request = match submit_rx.try_recv().expect("compact command") {
-                UiCommand::Compact {
-                    instructions,
-                    request,
-                } if !shake => {
-                    assert_eq!(instructions.as_deref(), expected_instructions, "{typed}");
-                    request
-                }
-                UiCommand::Shake { request } if shake => request,
-                command => panic!("unexpected route for {typed}: {command:?}"),
+            let UiCommand::Compact {
+                mode,
+                instructions,
+                request,
+            } = submit_rx.try_recv().expect("compact command")
+            else {
+                panic!("unexpected route for {typed}");
             };
+            assert_eq!(mode, expected_mode, "{typed}");
+            assert_eq!(instructions.as_deref(), expected_instructions, "{typed}");
             assert_eq!(request.owner_session_id, "compact-owner");
             assert!(!request.abort.signal().is_aborted());
         }
@@ -26791,12 +29860,10 @@ mod tests {
             sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
             let command = submit_rx.try_recv().expect("routed");
             let reply = match &command {
-                UiCommand::Compact { request, .. } | UiCommand::Shake { request } => {
-                    PiMsg::CompactionFinished {
-                        request_id: request.id.clone(),
-                        event: Box::new(PiMsg::System("done".into())),
-                    }
-                }
+                UiCommand::Compact { request, .. } => PiMsg::CompactionFinished {
+                    request_id: request.id.clone(),
+                    event: Box::new(PiMsg::System("done".into())),
+                },
                 _ => PiMsg::System("done".into()),
             };
             sim.send(PiFtuiMsg::Agent(reply));
@@ -26826,7 +29893,13 @@ mod tests {
         );
         assert_eq!(send("/fresh"), UiCommand::Fresh);
         assert_eq!(send("/retry"), UiCommand::Retry);
-        assert!(matches!(send("/shake"), UiCommand::Shake { .. }));
+        assert!(matches!(
+            send("/shake"),
+            UiCommand::Compact {
+                mode: ManualCompactionMode::Shake,
+                ..
+            }
+        ));
         assert_eq!(
             send("/template"),
             UiCommand::Info(info_commands::InfoCommand::Templates)
@@ -26838,7 +29911,13 @@ mod tests {
                 args: String::from("src/a.rs")
             }
         );
-        assert!(matches!(send("/compact shake"), UiCommand::Shake { .. }));
+        assert!(matches!(
+            send("/compact shake"),
+            UiCommand::Compact {
+                mode: ManualCompactionMode::Shake,
+                ..
+            }
+        ));
         assert_eq!(
             send("/checkpoint before-refactor risky part"),
             UiCommand::Checkpoint {
@@ -27221,7 +30300,8 @@ mod tests {
                     answers: Vec::new(),
                     dismissed: true,
                 },
-            );
+            )
+            .expect("dismissal is valid");
             sim.inject_event(event);
             assert!(sim.model().active_ask.is_none());
             assert_eq!(sim.model().input.text(), "returned prompt\n\nsaved draft");
@@ -27823,7 +30903,7 @@ mod tests {
         assert!(ext.cancelled);
         assert!(sim.model().active_ask.is_none());
         assert!(sim.model().active_ext.is_none());
-        assert!(sim.model().ext_queue.is_empty());
+        assert!(sim.model().input_card_queue.is_empty());
         assert!(sim.model().card_draft_snapshot.is_none());
         assert_eq!(sim.model().input.text(), "private-code");
         sim.send(login_state(None));
@@ -27875,7 +30955,7 @@ mod tests {
             assert!(sim.model().input.is_empty());
             assert!(sim.model().active_ask.is_none());
             assert!(sim.model().active_ext.is_none());
-            assert!(sim.model().ext_queue.is_empty());
+            assert!(sim.model().input_card_queue.is_empty());
             assert!(sim.model().card_draft_snapshot.is_none());
             if first == "ask" {
                 assert!(ask_rx.try_recv().unwrap().response.dismissed);
@@ -29444,11 +32524,14 @@ mod tests {
                     "input",
                     serde_json::json!({"title": "Reply"}),
                 )))),
-                "queued" => sim.model_mut().ext_queue.push_back(ext_request(
-                    "completion-owner",
-                    "input",
-                    serde_json::json!({"title": "Reply"}),
-                )),
+                "queued" => sim
+                    .model_mut()
+                    .input_card_queue
+                    .push_back(QueuedInputCard::Extension(ext_request(
+                        "completion-owner",
+                        "input",
+                        serde_json::json!({"title": "Reply"}),
+                    ))),
                 "picker" => sim.send(PiFtuiMsg::Agent(PiMsg::MessagePicker {
                     fork: false,
                     messages: vec![(String::from("choice"), String::from("entry"))],
@@ -29488,7 +32571,7 @@ mod tests {
                 "ask" | "extension" | "picker" => {
                     sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
                 }
-                "queued" => sim.model_mut().ext_queue.clear(),
+                "queued" => sim.model_mut().input_card_queue.clear(),
                 "custom" => send_ui_effect(
                     &mut sim,
                     "setWidget",
@@ -30844,6 +33927,9 @@ mod tests {
                             ),
                             question_index: 0,
                             answers: Vec::new(),
+                            selected: 0,
+                            checked: Vec::new(),
+                            card_entry: 0,
                         });
                     }
                     "extension" => {
@@ -30961,6 +34047,150 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
+    fn native_model_picker_refreshes_after_login_and_session_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let auth_path = directory.path().join("auth.json");
+        let entry = |provider: &str, name: &str, needs_key: bool| crate::models::ModelEntry {
+            model: crate::provider::Model {
+                id: "chat".to_string(),
+                name: name.to_string(),
+                api: "openai-completions".to_string(),
+                provider: provider.to_string(),
+                base_url: "https://catalog.invalid/v1".to_string(),
+                reasoning: false,
+                input: vec![crate::provider::InputType::Text],
+                cost: crate::provider::ModelCost::default(),
+                context_window: 32_000,
+                max_tokens: 1024,
+                headers: std::collections::HashMap::new(),
+            },
+            api_key: None,
+            headers: std::collections::HashMap::new(),
+            auth_header: needs_key,
+            compat: None,
+            oauth_config: None,
+        };
+        let ready = entry("native-catalog-ready", "Ready model", false);
+        let pinned = entry("native-catalog-pinned", "Explicit launch model", true);
+        let login = entry("native-catalog-login", "Newly connected model", true);
+        let hidden = entry("native-catalog-hidden", "Disabled model", true);
+        let mut handle = native_prompt_handle(Arc::new(NativePromptProbe::default()));
+        assert!(handle.extension_manager().is_none());
+        handle
+            .session_mut()
+            .set_auth_storage(crate::auth::AuthStorage::empty_at(auth_path.clone()));
+        handle.session_mut().set_model_registry(
+            crate::models::ModelRegistry::from_entries_for_tests(vec![
+                login.clone(),
+                hidden,
+                ready,
+                pinned,
+            ]),
+        );
+        let config = crate::config::Config {
+            disabled_providers: Some(vec!["native-catalog-hidden".to_string()]),
+            ..Default::default()
+        };
+        let (sender, receiver) = mpsc::channel();
+        let (_ui_sender, ui_receiver) = mpsc::channel();
+        let mut ui = PiFtuiModel::new(ui_receiver);
+        let mut admitted = vec![
+            "native-catalog-pinned/chat".to_string(),
+            "native-catalog-ready/chat".to_string(),
+        ];
+        let mut previous = None;
+        refresh_live_models(
+            &handle,
+            &mut admitted,
+            &mut previous,
+            &config,
+            directory.path(),
+            &sender,
+        );
+        let _ = ui.handle_agent(receiver.try_recv().expect("native catalog is published"));
+        assert_eq!(ui.available_models, admitted);
+        assert_eq!(admitted[0], "native-catalog-pinned/chat");
+        assert_eq!(admitted.len(), 2, "unready models are not newly admitted");
+
+        let mut auth = crate::auth::AuthStorage::empty_at(auth_path);
+        for provider in ["native-catalog-login", "native-catalog-hidden"] {
+            auth.set(
+                provider,
+                crate::auth::AuthCredential::ApiKey {
+                    key: "catalog-fixture-key".to_string(),
+                },
+            );
+        }
+        // This is the same live adoption used after the login flow completes.
+        handle.adopt_auth_storage(auth);
+        refresh_live_models(
+            &handle,
+            &mut admitted,
+            &mut previous,
+            &config,
+            directory.path(),
+            &sender,
+        );
+        let _ = ui.handle_agent(
+            receiver
+                .try_recv()
+                .expect("login refresh reaches the picker"),
+        );
+        assert_eq!(
+            ui.available_models,
+            vec![
+                "native-catalog-pinned/chat",
+                "native-catalog-ready/chat",
+                "native-catalog-login/chat",
+            ]
+        );
+        assert_eq!(
+            ui.model_names["native-catalog-login/chat"],
+            "Newly connected model"
+        );
+        refresh_live_models(
+            &handle,
+            &mut admitted,
+            &mut previous,
+            &config,
+            directory.path(),
+            &sender,
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "unchanged snapshots stay cached"
+        );
+
+        // A native replacement must remove retired rows and refresh names,
+        // even when neither the outgoing nor incoming session has extensions.
+        let mut replacement = login;
+        replacement.api_key = Some("replacement-key".to_string());
+        replacement.model.name = "Replacement display name".to_string();
+        handle.session_mut().set_model_registry(
+            crate::models::ModelRegistry::from_entries_for_tests(vec![replacement]),
+        );
+        refresh_live_models(
+            &handle,
+            &mut admitted,
+            &mut previous,
+            &config,
+            directory.path(),
+            &sender,
+        );
+        let _ = ui.handle_agent(
+            receiver
+                .try_recv()
+                .expect("replacement removes retired rows"),
+        );
+        assert_eq!(ui.available_models, vec!["native-catalog-login/chat"]);
+        assert_eq!(
+            ui.model_names["native-catalog-login/chat"],
+            "Replacement display name"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
     fn model_picker_tracks_late_provider_replacement_and_unload() {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
@@ -31036,6 +34266,7 @@ mod tests {
                     UiCommand::SetModel {
                         provider: "late-ftui".to_string(),
                         model: id.to_string(),
+                        thinking: None,
                     }
                 );
                 refresh_live_models(
@@ -31072,11 +34303,16 @@ mod tests {
                 "an open picker cannot retain retired models"
             );
             ui.route_model_command("late-ftui/replacement");
-            let UiCommand::SetModel { provider, model } = commands.try_recv().unwrap() else {
+            let UiCommand::SetModel {
+                provider,
+                model,
+                thinking,
+            } = commands.try_recv().unwrap()
+            else {
                 panic!("explicit model names are validated by the driver");
             };
             assert!(
-                !run_set_model_command(&mut handle, &provider, &model, &sender).await,
+                !run_set_model_command(&mut handle, &provider, &model, thinking, &sender).await,
                 "a retired model cannot be installed from stale or explicit input"
             );
             let _ = handle.shutdown_owned_resources().await;
@@ -31995,7 +35231,11 @@ mod tests {
             for command in [
                 "/compact",
                 "/compact keep decisions",
+                "/compact aggressive keep decisions",
+                "/compact --aggressive keep decisions",
                 "/compact shake",
+                "/compact shake keep decisions",
+                "/compact --shake keep decisions",
                 "/shake",
             ] {
                 let provider = Arc::new(NativePromptProbe::default());
@@ -32018,13 +35258,13 @@ mod tests {
                 sim.init();
                 type_str(&mut sim, command);
                 sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
-                let (shake, instructions, request) = match submit_rx.try_recv().unwrap() {
-                    UiCommand::Compact {
-                        instructions,
-                        request,
-                    } => (false, instructions, request),
-                    UiCommand::Shake { request } => (true, None, request),
-                    command => panic!("unexpected compaction route: {command:?}"),
+                let UiCommand::Compact {
+                    mode,
+                    instructions,
+                    request,
+                } = submit_rx.try_recv().unwrap()
+                else {
+                    panic!("unexpected compaction route");
                 };
                 let signal = request.abort.signal();
                 // A previous turn and unrelated notices can arrive after UI
@@ -32063,7 +35303,7 @@ mod tests {
                 assert!(sim.model().compaction_request.is_some());
                 run_compact_command(
                     &mut handle,
-                    shake,
+                    mode,
                     instructions.as_deref(),
                     request,
                     &tx,
@@ -32080,7 +35320,7 @@ mod tests {
                 assert!(sim.model().busy.is_none());
                 assert_eq!(sim.model().state, AgentUiState::Ready);
                 assert_eq!(sim.model().input.text(), "waiting draft");
-                let cancelled = if shake {
+                let cancelled = if mode == ManualCompactionMode::Shake {
                     "shake cancelled"
                 } else {
                     "compact cancelled"
@@ -32136,6 +35376,199 @@ mod tests {
         )
     }
 
+    fn compaction_mode_handle(provider: Arc<NativePromptProbe>) -> crate::sdk::AgentSessionHandle {
+        use crate::compaction::{
+            AutoCompactionMethod, AutoCompactionMode, ResolvedCompactionSettings,
+        };
+        use crate::model::{
+            AssistantMessage, ContentBlock, ImageContent, TextContent, ToolCall, UserContent,
+        };
+        use crate::session::SessionMessage;
+
+        let mut stored = crate::session::Session::in_memory();
+        for index in 0..4 {
+            let mut content = vec![ContentBlock::Text(TextContent::new(
+                format!("question {index} with important decisions ").repeat(40),
+            ))];
+            if index == 3 {
+                content.push(ContentBlock::Image(ImageContent {
+                    data: "aGVsbG8=".into(),
+                    mime_type: "image/png".into(),
+                }));
+            }
+            stored.append_message(SessionMessage::User {
+                content: UserContent::Blocks(content),
+                timestamp: Some(index),
+            });
+            stored.append_message(SessionMessage::Assistant {
+                message: AssistantMessage {
+                    content: vec![ContentBlock::ToolCall(ToolCall {
+                        id: format!("read-{index}"),
+                        name: "read".into(),
+                        arguments: serde_json::json!({"path": format!("notes-{index}.txt")}),
+                        thought_signature: None,
+                    })],
+                    stop_reason: StopReason::ToolUse,
+                    ..Default::default()
+                },
+            });
+            stored.append_message(SessionMessage::ToolResult {
+                tool_call_id: format!("read-{index}"),
+                tool_name: "read".into(),
+                content: vec![ContentBlock::Text(TextContent::new(
+                    format!("bulky-tool-{index} output line\n").repeat(100),
+                ))],
+                details: None,
+                is_error: false,
+                timestamp: Some(index),
+            });
+            stored.append_message(SessionMessage::Assistant {
+                message: AssistantMessage {
+                    content: vec![ContentBlock::Text(TextContent::new(format!(
+                        "answer {index}"
+                    )))],
+                    stop_reason: StopReason::Stop,
+                    ..Default::default()
+                },
+            });
+        }
+        // Put the ordinary budget inside the penultimate user's text. This
+        // selects two complete turns with either the heuristic or BPE counter;
+        // half that budget selects only the latest turn, including its image.
+        let messages = stored.to_messages_for_current_path();
+        let keep_recent_tokens = u32::try_from(
+            crate::compaction::estimate_model_context_tokens(&messages[8..])
+                - crate::compaction::estimate_model_context_tokens(&messages[8..9]) / 2,
+        )
+        .unwrap();
+        let mut agent = crate::agent::Agent::new(
+            provider,
+            crate::tools::ToolRegistry::from_tools(Vec::new()),
+            crate::agent::AgentConfig::default(),
+        );
+        agent.replace_messages(messages);
+        crate::sdk::AgentSessionHandle::from_session_with_listeners(
+            crate::agent::AgentSession::new(
+                agent,
+                Arc::new(asupersync::sync::Mutex::new(stored)),
+                false,
+                ResolvedCompactionSettings {
+                    enabled: false,
+                    keep_recent_tokens,
+                    mode: AutoCompactionMode::Aggressive,
+                    method_order: Some(vec![
+                        AutoCompactionMethod::Shake,
+                        AutoCompactionMethod::Soft,
+                    ]),
+                    ..Default::default()
+                },
+            ),
+            crate::sdk::EventListeners::default(),
+        )
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn native_compaction_modes_keep_safe_tails_and_invocation_only_settings() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for (command, expected_cut, shake) in [
+                ("/compact Keep  migration IDs", 8, false),
+                ("/compact --aggressive Keep  migration IDs", 12, false),
+                ("/compact --shake Keep  migration IDs", 8, true),
+                ("/shake Keep  migration IDs", 8, true),
+            ] {
+                let provider = Arc::new(NativePromptProbe::default());
+                let mut handle = compaction_mode_handle(Arc::clone(&provider));
+                let settings = format!("{:?}", handle.compaction_settings());
+                let (owner, original, first_kept) = handle
+                    .with_session(|session| {
+                        (
+                            session.header.id.clone(),
+                            session.to_messages_for_current_path(),
+                            session.entries[expected_cut].base_id().unwrap().clone(),
+                        )
+                    })
+                    .await
+                    .unwrap();
+                let (submit, commands) = mpsc::channel();
+                let (_, model) = new_model();
+                let mut model = model.with_submit_channel(submit);
+                model.displayed_session_id = Some(owner);
+                model.input.set_text(command);
+                model.submit_input();
+                let UiCommand::Compact {
+                    mode,
+                    instructions,
+                    request,
+                } = commands.try_recv().unwrap()
+                else {
+                    panic!("manual command must reach its native driver");
+                };
+                let (tx, rx) = mpsc::channel();
+                let controls: TurnControlSlot = Arc::default();
+                let aborts: TurnAbortSlot = Arc::default();
+                assert!(
+                    run_compact_command(
+                        &mut handle,
+                        mode,
+                        instructions.as_deref(),
+                        request,
+                        &tx,
+                        &controls,
+                        &aborts,
+                    )
+                    .await,
+                    "{command}"
+                );
+                assert_eq!(format!("{:?}", handle.compaction_settings()), settings);
+                assert!(aborts.lock().unwrap().is_none());
+                assert!(rx.try_iter().any(|event| matches!(event,
+                    PiMsg::CompactionFinished { event, .. }
+                        if matches!(*event, PiMsg::ConversationReset { .. })
+                )));
+                handle
+                    .with_session(|session| {
+                        let crate::session::SessionEntry::Compaction(entry) =
+                            session.entries.last().unwrap()
+                        else {
+                            panic!("native compaction must install a checkpoint");
+                        };
+                        assert_eq!(entry.first_kept_entry_id, first_kept, "{command}");
+                        let active = session.to_messages_for_current_path();
+                        let tail = &original[expected_cut..];
+                        assert_eq!(
+                            serde_json::to_value(&active[active.len() - tail.len()..]).unwrap(),
+                            serde_json::to_value(tail).unwrap(),
+                            "authored text, native image and complete tool pairs survive {command}",
+                        );
+                        if shake {
+                            assert!(entry.summary.contains("Context Checkpoint (shake)"));
+                            assert!(entry.summary.contains("bytes dropped; re-run if needed"));
+                            assert!(entry.summary.contains("question 0"));
+                            assert!(!entry.summary.contains("bulky-tool-0 output line"));
+                        }
+                    })
+                    .await
+                    .unwrap();
+                let calls = provider.calls.lock().unwrap();
+                if shake {
+                    assert!(
+                        calls.is_empty(),
+                        "shake with notes never invokes the summarizer"
+                    );
+                } else {
+                    assert_eq!(calls.len(), 1);
+                    let prompt = serde_json::to_string(&calls[0].content).unwrap();
+                    assert!(prompt.contains("Keep  migration IDs"));
+                    assert!(!prompt.contains("--aggressive Keep"));
+                }
+            }
+        });
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn idle_compaction_cancels_session_admission_and_summary_on_escape_or_shutdown() {
@@ -32143,7 +35576,13 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            for (shake, lock_session) in [(false, true), (true, true), (false, false)] {
+            for (mode, lock_session) in [
+                (ManualCompactionMode::Summary, true),
+                (ManualCompactionMode::Shake, true),
+                (ManualCompactionMode::Aggressive, true),
+                (ManualCompactionMode::Summary, false),
+                (ManualCompactionMode::Aggressive, false),
+            ] {
                 for shutdown in [false, true] {
                     let provider = Arc::new(NativePromptProbe {
                         pause_after_record: true,
@@ -32174,7 +35613,7 @@ mod tests {
                     let held = lock_session.then(|| store.try_lock().unwrap());
                     let mut operation = Box::pin(run_compact_command(
                         &mut handle,
-                        shake,
+                        mode,
                         Some("retain decisions"),
                         request,
                         &tx,
@@ -32201,10 +35640,10 @@ mod tests {
                     .await
                     .expect("compaction cancellation must not wait for its blocked source");
                     drop(held);
-                    assert!(
+                    assert_eq!(
                         crate::agent::SessionEditSnapshot::capture(&store.try_lock().unwrap())
-                            .unwrap()
-                            == before
+                            .unwrap(),
+                        before
                     );
                     assert!(aborts.lock().unwrap().is_none());
                     assert_eq!(
@@ -32268,7 +35707,7 @@ mod tests {
                 let (tx, rx) = mpsc::channel();
                 run_compact_command(
                     &mut handle,
-                    false,
+                    ManualCompactionMode::Summary,
                     Some("preserve decisions"),
                     request,
                     &tx,
@@ -32304,10 +35743,10 @@ mod tests {
                     }));
                 } else {
                     assert!(provider.calls.lock().unwrap().is_empty());
-                    assert!(
+                    assert_eq!(
                         crate::agent::SessionEditSnapshot::capture(&store.try_lock().unwrap())
-                            .unwrap()
-                            == before
+                            .unwrap(),
+                        before
                     );
                     if phase == "replaced" {
                         assert!(matches!(
@@ -32320,6 +35759,168 @@ mod tests {
                             terminal[0], PiMsg::System(message)
                                 if message == "compact cancelled"
                         ));
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn queued_and_recalled_compaction_preserve_mode_focus_and_native_input_order() {
+        use crate::model::{ContentBlock, ImageContent, TextContent, UserContent};
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for recall in [false, true] {
+                for (command, expected_cut, shake) in [
+                    ("/compact Keep  queued decisions", 8, false),
+                    ("/compact aggressive Keep  queued decisions", 12, false),
+                    ("/compact shake Keep  queued decisions", 8, true),
+                ] {
+                    let provider = Arc::new(NativePromptProbe::default());
+                    let mut handle = compaction_mode_handle(Arc::clone(&provider));
+                    let settings = format!("{:?}", handle.compaction_settings());
+                    let (owner, first_kept) = handle
+                        .with_session(|session| {
+                            (
+                                session.header.id.clone(),
+                                session.entries[expected_cut].base_id().unwrap().clone(),
+                            )
+                        })
+                        .await
+                        .unwrap();
+                    let turn = handle.prompt_controlled("initial".into(), |_| {});
+                    let control = turn.control();
+                    let controls = published_turn_control(control.clone());
+                    let aborts: TurnAbortSlot = Arc::default();
+                    let (submit, commands) = mpsc::channel();
+                    let (_, model) = new_model();
+                    let mut model = model
+                        .with_submit_channel(submit)
+                        .with_turn_control(Arc::clone(&controls))
+                        .with_turn_abort(Arc::clone(&aborts));
+                    model.displayed_session_id = Some(owner);
+                    control.follow_up("before").unwrap();
+                    assert!(model.queue_compaction_command(command));
+                    let after = UserContent::Blocks(vec![
+                        ContentBlock::Text(TextContent::new("prepared following input")),
+                        ContentBlock::Image(ImageContent {
+                            data: "d29ybGQ=".into(),
+                            mime_type: "image/png".into(),
+                        }),
+                    ]);
+                    control
+                        .follow_up_with_content(&after, "after @original.png")
+                        .unwrap();
+                    let UiCommand::QueuedCompact(request) = commands.try_recv().unwrap() else {
+                        panic!("native queued maintenance");
+                    };
+                    turn.await.unwrap();
+                    controls.lock().unwrap().current = None;
+                    assert!(request.is_pending());
+                    assert_eq!(
+                        provider.calls.lock().unwrap().len(),
+                        2,
+                        "earlier input completes while later input remains behind the barrier"
+                    );
+                    let (tx, rx) = mpsc::channel();
+                    if recall {
+                        let restored = model.take_queued_compaction().unwrap();
+                        assert_eq!(restored.text(), command);
+                        assert!(!control.has_yield_barrier());
+                        queued_compaction::run(&mut handle, request, &tx, &controls, &aborts).await;
+                        assert_eq!(
+                            provider.calls.lock().unwrap().len(),
+                            2,
+                            "the stale queued command cannot reclaim recalled input"
+                        );
+                        let (events, received) = mpsc::channel();
+                        goal_control::run_restored(
+                            &mut handle,
+                            restored,
+                            &tx,
+                            &events,
+                            &controls,
+                            Arc::clone(&aborts),
+                        )
+                        .await;
+                        assert_eq!(
+                            provider.calls.lock().unwrap().len(),
+                            if shake { 2 } else { 3 }
+                        );
+                        let goal_control::Event::Pending(following) = received.try_recv().unwrap()
+                        else {
+                            panic!("following input still requires separate review");
+                        };
+                        assert_eq!(following.text(), "after @original.png");
+                        assert!(received.try_recv().is_err());
+                        goal_control::run_restored(
+                            &mut handle,
+                            following,
+                            &tx,
+                            &events,
+                            &controls,
+                            Arc::clone(&aborts),
+                        )
+                        .await;
+                        assert!(received.try_recv().is_err());
+                    } else {
+                        queued_compaction::run(&mut handle, request, &tx, &controls, &aborts).await;
+                    }
+                    assert!(!control.has_yield_barrier());
+                    assert!(aborts.lock().unwrap().is_none());
+                    assert_eq!(format!("{:?}", handle.compaction_settings()), settings);
+                    assert!(!rx.try_iter().any(|event| matches!(
+                        event,
+                        PiMsg::AgentError(_) | PiMsg::RestorePreparedInput(_)
+                    )));
+                    handle
+                        .with_session(|session| {
+                            let checkpoints = session
+                                .entries
+                                .iter()
+                                .filter_map(|entry| match entry {
+                                    crate::session::SessionEntry::Compaction(entry) => Some(entry),
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>();
+                            assert_eq!(checkpoints.len(), 1);
+                            assert_eq!(
+                                checkpoints[0].first_kept_entry_id, first_kept,
+                                "{command}, recalled={recall}"
+                            );
+                            if shake {
+                                assert!(
+                                    checkpoints[0]
+                                        .summary
+                                        .contains("Context Checkpoint (shake)")
+                                );
+                                assert!(
+                                    !checkpoints[0].summary.contains("bulky-tool-0 output line")
+                                );
+                            }
+                        })
+                        .await
+                        .unwrap();
+                    let calls = provider.calls.lock().unwrap();
+                    assert_eq!(calls.len(), if shake { 3 } else { 4 });
+                    assert!(
+                        matches!(&calls[0].content, UserContent::Text(text) if text == "initial")
+                    );
+                    assert!(
+                        matches!(&calls[1].content, UserContent::Text(text) if text == "before")
+                    );
+                    assert_eq!(
+                        serde_json::to_value(&calls.last().unwrap().content).unwrap(),
+                        serde_json::to_value(&after).unwrap()
+                    );
+                    if !shake {
+                        let prompt = serde_json::to_string(&calls[2].content).unwrap();
+                        assert!(prompt.contains("Additional focus: Keep  queued decisions"));
+                        assert!(!prompt.contains(command));
                     }
                 }
             }

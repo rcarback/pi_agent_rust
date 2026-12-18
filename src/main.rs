@@ -748,8 +748,22 @@ fn default_log_filter_for(rust_log: Option<&str>) -> EnvFilter {
     }
 }
 
-fn handle_recover_blocking(
+fn read_recovery_report(
     source: &Path,
+    allow_torn_tail: bool,
+) -> Result<pi::session_recovery::RecoveryReport> {
+    use pi::session_recovery::{RecoveryTailPolicy, recover_session_text_with_policy};
+
+    let policy = if allow_torn_tail {
+        RecoveryTailPolicy::AllowTornTail
+    } else {
+        RecoveryTailPolicy::RequireComplete
+    };
+    Ok(recover_session_text_with_policy(source, policy)?)
+}
+
+fn handle_recover_blocking(
+    report: &pi::session_recovery::RecoveryReport,
     output: Option<&Path>,
     session_output: Option<&Path>,
     json_output: bool,
@@ -759,7 +773,10 @@ fn handle_recover_blocking(
 ) -> Result<()> {
     if let Some(destination) = session_output {
         let selected = if root { Some("") } else { branch };
-        let id = Session::fork_recovered_text(source, destination, selected)?;
+        let id = report.fork_text_session(destination, selected)?;
+        if let Some(tail) = report.torn_tail() {
+            let _ = writeln!(std::io::stderr().lock(), "{tail}");
+        }
         let _ = writeln!(
             std::io::stderr().lock(),
             "Created text-only recovery session {id}. Resume it with pi --session."
@@ -767,7 +784,6 @@ fn handle_recover_blocking(
         return Ok(());
     }
 
-    let report = Session::recover_text(source)?;
     let selection = match branch {
         Some(id) => pi::session_recovery::RecoverySelection::Branch(id),
         None if active => pi::session_recovery::RecoverySelection::Active,
@@ -814,6 +830,7 @@ fn main_impl() -> Result<()> {
     let Some((mut cli, extension_flags, raw_args)) = parse_cli_from_env()? else {
         return Ok(());
     };
+    pi::interactive::configure_terminal_resume_for_cli(&raw_args);
 
     validate_fetch_models_is_standalone(&cli, &extension_flags, &raw_args)?;
     if cli.version {
@@ -839,10 +856,12 @@ fn main_impl() -> Result<()> {
         active,
         branch,
         root,
+        allow_torn_tail,
     }) = &cli.command
     {
+        let report = read_recovery_report(source, *allow_torn_tail)?;
         handle_recover_blocking(
-            source,
+            &report,
             output.as_deref(),
             session_output.as_deref(),
             *json,
@@ -1160,6 +1179,9 @@ fn main_impl() -> Result<()> {
             "--wait-async requires print mode (-p, --mode text, or --mode json)",
         )
         .into());
+    }
+    if cli.worker_yield && early_mode != "rpc" {
+        return Err(pi::error::Error::validation("--worker-yield requires RPC mode").into());
     }
     if cli.command.is_none()
         && cli.fetch_models.is_none()
@@ -1969,6 +1991,18 @@ fn ftui_tool_selection(cli: &cli::Cli, enabled_tools: &[&str]) -> Option<Vec<Str
     })
 }
 
+fn initial_workspace(cli: &cli::Cli, cwd: &Path) -> Result<pi::workspace::WorkspaceHandle> {
+    let mut workspace = pi::workspace::WorkspaceHandle::single(cwd);
+    if let Some(path) = cli.workspace_roots_file.as_deref() {
+        // Native delegation supplies path authority, not project trust. Load
+        // all entries before publishing any root or discovering resources.
+        workspace
+            .load_child_workspace_roots(&invocation_path(path, cwd))
+            .map_err(|error| anyhow::anyhow!("--workspace-roots-file: {error}"))?;
+    }
+    Ok(workspace)
+}
+
 #[allow(
     clippy::too_many_lines,
     clippy::future_not_send,
@@ -2003,7 +2037,7 @@ async fn run(
     // @-file processing, the tool registry, and the interactive host so
     // /add-dir + /remove-dir mutate one live root set (the additional-roots
     // Arc<RwLock> is shared across clones).
-    let mut workspace = pi::workspace::WorkspaceHandle::single(&cwd);
+    let mut workspace = initial_workspace(&cli, &cwd)?;
 
     // Subcommands can use HTTP before the runtime configuration below. Normal
     // session startup installs the selected workspace's trusted proxy settings
@@ -2370,10 +2404,17 @@ async fn run(
     let shared_enabled_tools = cli.enabled_tools(&config);
     // A name the registry does not know is dropped without a word, so
     // `--tools read,bsah,edit` hands the model two tools and reports three.
+    let tool_selection_source = if cli.tools.is_some() {
+        "--tools"
+    } else {
+        "defaultTools"
+    };
     let unknown_tools = pi::tools::unknown_tool_names(&shared_enabled_tools);
     if !unknown_tools.is_empty() {
         for name in &unknown_tools {
-            eprintln!("Warning: --tools: \"{name}\" is not a tool pi provides; it is ignored");
+            eprintln!(
+                "Warning: {tool_selection_source}: \"{name}\" is not a tool pi provides; it is ignored"
+            );
         }
         // The constants group registry-built names ahead of host-coupled ones,
         // which is the right order to read the code in and the wrong one to
@@ -2385,16 +2426,19 @@ async fn run(
                 .map(|(name, _)| *name),
         );
         provided.sort_unstable();
-        eprintln!("Warning: --tools: pi provides {}", provided.join(", "));
+        eprintln!(
+            "Warning: {tool_selection_source}: pi provides {}",
+            provided.join(", ")
+        );
     }
     // A real tool the flag has no say over. Saying nothing invites the user to
     // conclude the tool is missing; saying "not a tool pi provides" — which is
     // what this printed before — tells them something false about a tool they
     // can actually have.
     for (name, how) in pi::tools::unselectable_tool_names(&shared_enabled_tools) {
-        eprintln!("Warning: --tools: \"{name}\": {how}");
+        eprintln!("Warning: {tool_selection_source}: \"{name}\": {how}");
     }
-    let shared_tools = pi::tools::SharedToolRegistry::new(if cli.builtin_tools_disabled() {
+    let shared_tools = pi::tools::SharedToolRegistry::new(if cli.builtin_tools_disabled(&config) {
         ToolRegistry::without_builtins(Some(&config))
     } else {
         let mut registry = ToolRegistry::with_builtin_tool_policy(
@@ -2405,11 +2449,14 @@ async fn run(
             Some(&workspace),
             workspace_trusted,
             Some(&workspace_trust_guard),
-            !cli.no_implicit_tools,
+            cli.implicit_tools_allowed(&config),
         );
         registry.promote_tools(&cli.explicit_tools());
         registry
     });
+    if cli.worker_yield {
+        pi::subagents::install_worker_yield_tool(&shared_tools)?;
+    }
     let startup_cost_budget = startup_session
         .as_ref()
         .map(|session| {
@@ -2755,7 +2802,15 @@ async fn run(
         None
     };
 
-    let enabled_tools = cli.enabled_tools(&config);
+    let enabled_tool_names = cli
+        .enabled_tools(&config)
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let enabled_tools = enabled_tool_names
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
     // Precedence: CLI flag > PI_MAX_TOOL_ITERATIONS env > settings.json
     // per-model / per-provider > models.json per-model / per-provider >
     // settings.json global > default. 0 (or "unlimited"/"off"/"none" via env)
@@ -3090,18 +3145,16 @@ async fn run(
         secrets: config.secrets.clone(),
     };
 
+    // The same registry the pre-warmed extension runtime resolves
+    // `pi.tool` hostcalls through (bd-4t6oz).
+    let mut agent = Agent::with_shared_tools(provider, shared_tools.clone(), agent_config);
+    agent.restore_session_plan_restrictions(&session)?;
     let session_arc = Arc::new(Mutex::new(session));
     let compaction_settings =
         config.resolved_compaction_settings(selection.model_entry.model.context_window);
-    let mut agent_session = AgentSession::new(
-        // The same registry the pre-warmed extension runtime resolves
-        // `pi.tool` hostcalls through (bd-4t6oz).
-        Agent::with_shared_tools(provider, shared_tools.clone(), agent_config),
-        session_arc,
-        !cli.no_session,
-        compaction_settings,
-    )
-    .with_runtime_handle(runtime_handle.clone());
+    let mut agent_session =
+        AgentSession::new(agent, session_arc, !cli.no_session, compaction_settings)
+            .with_runtime_handle(runtime_handle.clone());
     agent_session.set_child_fallback_policy(cli.subagent_fallback_policy.clone());
     agent_session.set_max_tool_iterations_policy(max_tool_iterations_policy);
     agent_session.set_api_key_override(cli.api_key.clone());
@@ -3195,39 +3248,6 @@ async fn run(
             )));
     }
 
-    // The /btw side-question client (bd-cv653.3.16): bound to the smol
-    // role when it resolves AND credentials exist; interactive-only.
-    let btw_client =
-        pi::app::resolve_role_model(pi::models::ModelRole::Smol, &cli, &config, &model_registry)
-            .and_then(|resolution| {
-                pi::btw::BtwClient::for_model_entry(
-                    &resolution.model_entry,
-                    &selection.model_entry,
-                    cli.api_key.as_deref(),
-                    &auth,
-                    config.secrets.as_ref(),
-                )
-            });
-    // Rebinding factory (bd-9jgrt): lets `/model smol <spec>` rebuild the
-    // /btw client mid-session against fresh on-disk credentials.
-    let btw_api_key = cli.api_key.clone();
-    let btw_primary_entry = selection.model_entry.clone();
-    let btw_secrets_settings = config.secrets.clone();
-    let btw_cwd = cwd.clone();
-    let btw_factory: pi::btw::BtwClientFactory = std::sync::Arc::new(move |entry| {
-        let Ok(mut auth) = pi::auth::AuthStorage::load(pi::config::Config::auth_path()) else {
-            return None;
-        };
-        auth.set_command_working_directory(&btw_cwd).ok()?;
-        pi::btw::BtwClient::for_model_entry(
-            entry,
-            &btw_primary_entry,
-            btw_api_key.as_deref(),
-            &auth,
-            btw_secrets_settings.as_ref(),
-        )
-    });
-
     // MCP client (bd-cv653.6.1): discover server configs (CLI > .pi >
     // .agents > global > foreign), eagerly connect already-acknowledged
     // servers under a bounded global budget, and mount their tools as
@@ -3297,6 +3317,7 @@ async fn run(
             "Resolved extension repair policy for runtime"
         );
         maybe_print_extension_policy_migration_notice(&resolved_ext_policy);
+        agent_session.set_extension_project_trust(&cwd, workspace_trusted);
         agent_session
             .enable_extensions_with_policy(
                 &enabled_tools,
@@ -3610,10 +3631,50 @@ async fn run(
             auth.clone(),
             cli.api_key.clone(),
         );
+        // The /btw side-question client (bd-cv653.3.16): bound to the smol
+        // role when it resolves AND credentials exist; interactive-only.
+        let btw_client = pi::app::resolve_role_model(
+            pi::models::ModelRole::Smol,
+            &cli,
+            &config,
+            &model_registry,
+        )
+        .and_then(|resolution| {
+            pi::btw::BtwClient::for_model_entry(
+                &resolution.model_entry,
+                &selection.model_entry,
+                cli.api_key.as_deref(),
+                &auth,
+                config.secrets.as_ref(),
+            )
+        });
+        // Rebinding factory (bd-9jgrt): lets `/model smol <spec>` rebuild the
+        // /btw client mid-session against fresh on-disk credentials.
+        let btw_api_key = cli.api_key.clone();
+        let btw_primary_entry = selection.model_entry.clone();
+        let btw_secrets_settings = config.secrets.clone();
+        let btw_cwd = cwd.clone();
+        let btw_factory: pi::btw::BtwClientFactory = std::sync::Arc::new(move |entry| {
+            let Ok(mut auth) = pi::auth::AuthStorage::load(pi::config::Config::auth_path()) else {
+                return None;
+            };
+            auth.set_command_working_directory(&btw_cwd).ok()?;
+            pi::btw::BtwClient::for_model_entry(
+                entry,
+                &btw_primary_entry,
+                btw_api_key.as_deref(),
+                &auth,
+                btw_secrets_settings.as_ref(),
+            )
+        });
 
         // Preserve launch role assignments in the classic command surface.
         // This is an in-memory view; command overrides never rewrite settings.
         let mut interactive_config = config.clone();
+        // Auth recovery retains the effective CLI/workspace/global scope even
+        // when no models match. Some(empty) also preserves --models '' clearing
+        // configured patterns; this overlay never rewrites the settings file.
+        interactive_config.enabled_models = Some(scoped_patterns.clone());
         let roles = interactive_config.model_roles.get_or_insert_default();
         roles.smol = cli.smol.clone().or_else(|| roles.smol.take());
         roles.slow = cli.slow.clone().or_else(|| roles.slow.take());
@@ -3952,9 +4013,11 @@ async fn handle_subcommand(
             active,
             branch,
             root,
+            allow_torn_tail,
         } => {
+            let report = read_recovery_report(&source, allow_torn_tail)?;
             handle_recover_blocking(
-                &source,
+                &report,
                 output.as_deref(),
                 session_output.as_deref(),
                 json,
@@ -6298,7 +6361,7 @@ async fn handle_handoff(
         } else {
             let index = pi::session_index::SessionIndex::new();
             let cwd_str = cwd.display().to_string();
-            let sessions = index.list_sessions(Some(&cwd_str))?;
+            let sessions = index.discover_sessions(&cwd_str);
             if let Some(matching) = sessions.iter().find(|s| s.id == spec) {
                 Session::open(&matching.path).await?
             } else {
@@ -6308,7 +6371,7 @@ async fn handle_handoff(
     } else {
         let index = pi::session_index::SessionIndex::new();
         let cwd_str = cwd.display().to_string();
-        let sessions = index.list_sessions(Some(&cwd_str))?;
+        let sessions = index.discover_sessions(&cwd_str);
         if let Some(latest) = sessions.first() {
             Session::open(&latest.path).await?
         } else {
@@ -6501,12 +6564,17 @@ fn handle_commit(
     // 1. If --all specified, stage untracked files
     if stage_all {
         let mut add_cmd = std::process::Command::new("git");
-        add_cmd.arg("add").arg("-A").current_dir(cwd);
+        add_cmd
+            .env_remove("OSC7577_TOKEN")
+            .arg("add")
+            .arg("-A")
+            .current_dir(cwd);
         let _ = add_cmd.status();
     }
 
     // 2. Query git status --porcelain
     let status_out = std::process::Command::new("git")
+        .env_remove("OSC7577_TOKEN")
         .arg("status")
         .arg("--porcelain")
         .current_dir(cwd)
@@ -6556,6 +6624,7 @@ fn handle_commit(
 
     // 4. Query git diff (staged + unstaged)
     let diff_out = std::process::Command::new("git")
+        .env_remove("OSC7577_TOKEN")
         .arg("diff")
         .arg("HEAD")
         .current_dir(cwd)
@@ -10028,8 +10097,6 @@ async fn run_rpc_mode(
 }
 
 async fn run_acp_mode(options: pi::acp::AcpOptions) -> Result<()> {
-    use futures::FutureExt;
-
     let (abort_handle, abort_signal) = AbortHandle::new();
     let abort_listener = abort_handle.clone();
     if let Err(err) = ctrlc::set_handler(move || {
@@ -10037,18 +10104,11 @@ async fn run_acp_mode(options: pi::acp::AcpOptions) -> Result<()> {
     }) {
         eprintln!("Warning: Failed to install Ctrl+C handler for ACP mode: {err}");
     }
-    let acp_task = pi::acp::run_stdio(options).fuse();
-    let signal_task = abort_signal.wait().fuse();
-
-    futures::pin_mut!(acp_task, signal_task);
-
-    match futures::future::select(acp_task, signal_task).await {
-        futures::future::Either::Left((result, _)) => match result {
-            Ok(()) => Ok(()),
-            Err(err) => Err(anyhow::Error::new(err)),
-        },
-        futures::future::Either::Right(((), _)) => Ok(()),
-    }
+    // ACP owns prompt persistence and final output delivery. A signal stops
+    // its dispatcher, then waits for those owners instead of dropping them.
+    pi::acp::run_stdio_with_shutdown(options, abort_signal)
+        .await
+        .map_err(anyhow::Error::new)
 }
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -10939,6 +10999,28 @@ fn render_print_tty_image(
     )
 }
 
+fn collect_print_tty_inline_images(
+    message: &AssistantMessage,
+    show_images: bool,
+    max_cols: usize,
+    protocol: pi::terminal_images::ImageProtocol,
+) -> Vec<String> {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Image(image) => Some(render_print_tty_image(
+                &image.data,
+                &image.mime_type,
+                show_images,
+                max_cols,
+                protocol,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
 fn finish_print_text_response(
     message: &AssistantMessage,
     stream_state: PrintTextStreamState,
@@ -10949,35 +11031,25 @@ fn finish_print_text_response(
         return ensure_print_command_response(message);
     }
 
+    let stdout_is_tty = std::io::IsTerminal::is_terminal(&io::stdout());
     if stream_state.should_render_final_message() {
         // When stdout is a terminal, render markdown with formatting.
         // When piped, emit plain text via output_final_text to avoid escape codes.
-        if std::io::IsTerminal::is_terminal(&io::stdout()) {
+        if stdout_is_tty {
             let show_images = config.terminal_show_images();
             let max_cols = print_tty_image_max_cols();
             let protocol = pi::terminal_images::detect_protocol();
             let mut markdown = String::new();
-            let mut inline_images = Vec::new();
             for block in &message.content {
-                match block {
-                    ContentBlock::Text(text) => {
-                        markdown.push_str(&text.text);
-                        if !markdown.ends_with('\n') {
-                            markdown.push('\n');
-                        }
+                if let ContentBlock::Text(text) = block {
+                    markdown.push_str(&text.text);
+                    if !markdown.ends_with('\n') {
+                        markdown.push('\n');
                     }
-                    ContentBlock::Image(image) => {
-                        inline_images.push(render_print_tty_image(
-                            &image.data,
-                            &image.mime_type,
-                            show_images,
-                            max_cols,
-                            protocol,
-                        ));
-                    }
-                    _ => {}
                 }
             }
+            let inline_images =
+                collect_print_tty_inline_images(message, show_images, max_cols, protocol);
 
             if !markdown.is_empty() {
                 let console = PiConsole::new();
@@ -10994,6 +11066,20 @@ fn finish_print_text_response(
     }
 
     emit_trailing_print_newline(stream_state)?;
+    // Even when text deltas already streamed live, any image blocks attached to
+    // the completed assistant message still need to be rendered on a TTY so
+    // multimodal replies do not silently drop inline images.
+    if stdout_is_tty {
+        let inline_images = collect_print_tty_inline_images(
+            message,
+            config.terminal_show_images(),
+            print_tty_image_max_cols(),
+            pi::terminal_images::detect_protocol(),
+        );
+        for rendered in inline_images {
+            emit_text_delta(&format!("{rendered}\n"))?;
+        }
+    }
     Ok(())
 }
 
@@ -12524,6 +12610,22 @@ mod tests {
 
     #[cfg(feature = "ftui")]
     #[test]
+    fn ftui_configured_tool_lists_do_not_become_launch_overrides() {
+        let cli = cli::Cli::try_parse_from(["pi"]).expect("settings-driven launch");
+        for names in [vec!["read", "grep"], Vec::new()] {
+            let config: Config = serde_json::from_value(json!({ "defaultTools": names }))
+                .expect("configured default tools");
+            let selected = cli.enabled_tools(&config);
+            assert_eq!(selected, names);
+            assert!(
+                ftui_tool_selection(&cli, &selected).is_none(),
+                "session replacements must resolve defaultTools again"
+            );
+        }
+    }
+
+    #[cfg(feature = "ftui")]
+    #[test]
     fn ftui_implicit_selection_reloads_settings_and_keeps_automatic_tools() {
         let root = TempDir::new().expect("tempdir");
         let cwd = root.path().join("workspace");
@@ -13998,6 +14100,105 @@ mod tests {
         assert!(parsed.0.crash_test, "--crash-test must bind");
         assert!(parsed.0.profile, "--profile must bind");
         assert!(parsed.0.print);
+    }
+
+    #[test]
+    fn parse_cli_args_keeps_native_child_workspace_manifest() {
+        let parsed = parse_cli_args(vec![
+            "pi".to_string(),
+            "--workspace-roots-file".to_string(),
+            "native roots.json".to_string(),
+            "--add-dir".to_string(),
+            "explicit-root".to_string(),
+            "--mode".to_string(),
+            "rpc".to_string(),
+        ])
+        .expect("parse native workspace input")
+        .expect("parsed CLI payload");
+        assert_eq!(
+            parsed.0.workspace_roots_file,
+            Some(PathBuf::from("native roots.json"))
+        );
+        assert_eq!(parsed.0.add_dir, vec![PathBuf::from("explicit-root")]);
+        assert!(!parsed.0.trust);
+        assert!(parsed.1.is_empty());
+    }
+
+    #[test]
+    fn native_child_manifest_reaches_tool_confinement_without_loading_root_configuration() {
+        use pi::tools::Tool as _;
+
+        run_cli_workdir_test(async {
+            let temporary = TempDir::new().expect("workspace fixture");
+            let primary = temporary.path().join("primary");
+            let sibling = temporary.path().join("sibling");
+            let outside = temporary.path().join("outside");
+            fs::create_dir(&primary).expect("primary");
+            fs::create_dir_all(sibling.join(".pi")).expect("additional root");
+            fs::create_dir(&outside).expect("outside root");
+            fs::write(sibling.join("data.txt"), "inherited workspace data")
+                .expect("permitted file");
+            fs::write(outside.join("data.txt"), "ungranted workspace data").expect("refused file");
+            // Additional roots carry access only; malformed executable
+            // configuration there is not a startup configuration source.
+            fs::write(sibling.join(".pi/settings.json"), "invalid configuration")
+                .expect("unused additional configuration");
+            let sibling = pi::extensions::safe_canonicalize(&sibling);
+            fs::write(
+                primary.join("roots.json"),
+                pi::workspace::encode_child_workspace_roots(std::slice::from_ref(&sibling))
+                    .expect("canonical parent manifest"),
+            )
+            .expect("manifest");
+            let cli = cli::Cli::parse_from([
+                "pi",
+                "--workspace-roots-file",
+                "roots.json",
+                "--mode",
+                "rpc",
+            ]);
+            let mut workspace = initial_workspace(&cli, &primary).expect("native startup roots");
+            assert!(!cli.trust);
+            let read = pi::tools::ReadTool::new(&primary).with_workspace(workspace.clone());
+            let result = read
+                .execute(
+                    "inherited-read",
+                    json!({"path":sibling.join("data.txt")}),
+                    None,
+                )
+                .await
+                .expect("read inherited root");
+            assert!(!result.is_error);
+            assert!(result.content.iter().any(|block| matches!(
+                block,
+                pi::model::ContentBlock::Text(text) if text.text.contains("inherited workspace data")
+            )));
+            assert!(
+                read.execute(
+                    "outside-read",
+                    json!({"path":outside.join("data.txt")}),
+                    None
+                )
+                .await
+                .is_err()
+            );
+            assert!(workspace.remove_root(&sibling));
+            assert!(
+                read.execute(
+                    "revoked-read",
+                    json!({"path":sibling.join("data.txt")}),
+                    None
+                )
+                .await
+                .is_err()
+            );
+            fs::write(
+                primary.join("roots.json"),
+                r#"{"schema":"unknown","roots":[]}"#,
+            )
+            .expect("malformed manifest");
+            assert!(initial_workspace(&cli, &primary).is_err());
+        });
     }
     #[test]
     fn apply_extension_cli_flags_ignores_unknown_flags() {
@@ -19567,5 +19768,60 @@ mod tests {
         );
         assert!(!unsupported.contains('\x1b'));
         assert_eq!(unsupported, "[image: image/png, 1x1]");
+
+        // Multimodal assistant replies (text + image) must collect inline images
+        // even when text deltas already streamed live, while honoring show_images.
+        let multimodal = AssistantMessage {
+            content: vec![
+                ContentBlock::Text(pi::model::TextContent::new("streamed caption")),
+                ContentBlock::Image(pi::model::ImageContent {
+                    data: png_b64,
+                    mime_type: "image/png".to_string(),
+                }),
+            ],
+            api: "test".to_string(),
+            provider: "test".to_string(),
+            model: "test-model".to_string(),
+            usage: pi::model::Usage::default(),
+            stop_reason: StopReason::Stop,
+            stop_details: None,
+            error_message: None,
+            timestamp: 0,
+        };
+        let shown = collect_print_tty_inline_images(
+            &multimodal,
+            true,
+            90,
+            pi::terminal_images::ImageProtocol::Kitty,
+        );
+        assert_eq!(shown.len(), 1);
+        assert!(
+            shown
+                .first()
+                .is_some_and(|s| s.starts_with("\x1b_Ga=T,f=100,c=90,")),
+            "expected Kitty escape sequence for streamed multimodal reply, got {shown:?}"
+        );
+
+        let suppressed = collect_print_tty_inline_images(
+            &multimodal,
+            false,
+            90,
+            pi::terminal_images::ImageProtocol::Kitty,
+        );
+        assert_eq!(suppressed, vec!["[image: image/png, 1x1]".to_string()]);
+
+        let text_only = AssistantMessage {
+            content: vec![ContentBlock::Text(pi::model::TextContent::new("plain"))],
+            ..multimodal
+        };
+        assert!(
+            collect_print_tty_inline_images(
+                &text_only,
+                true,
+                90,
+                pi::terminal_images::ImageProtocol::Kitty,
+            )
+            .is_empty()
+        );
     }
 }

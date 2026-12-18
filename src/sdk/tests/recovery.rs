@@ -1520,6 +1520,101 @@ fn aborting_at_retry_start_returns_abort_not_the_original_capacity_error() {
 }
 
 #[test]
+fn cancelling_retry_backoff_observes_owner_and_explicit_abort_without_replay() {
+    let runtime = RuntimeBuilder::current_thread()
+        .with_reactor(create_reactor().expect("create reactor"))
+        .build()
+        .expect("build runtime");
+    runtime.block_on(Box::pin(async {
+        for (explicit_abort, cancel_owner) in [(false, true), (true, true), (true, false)] {
+            let (handle, calls) = flaky_handle(1);
+            let mut handle = handle.with_retry(Some(crate::failover::RetryPolicy {
+                base_delay_ms: 60_000,
+                max_delay_ms: 60_000,
+                ..fast_retry_policy(1)
+            }));
+            let owner = crate::agent_cx::AgentCx::from_cx(
+                runtime.request_cx_with_budget(asupersync::Budget::new()),
+            );
+            let (abort, signal) = AbortHandle::new();
+            let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let observed = Arc::clone(&started);
+            let (events, callback) = event_log();
+            let on_event = move |event| {
+                if matches!(&event, AgentEvent::AutoRetryStart { .. }) {
+                    observed.store(true, Ordering::SeqCst);
+                }
+                callback(event);
+            };
+            let store = handle.session_store();
+            let gate = handle.session.provider_admission_gate();
+            let mut turn = Box::pin(owner.with_current(async {
+                if explicit_abort {
+                    handle
+                        .prompt_with_abort("keep this input", signal, on_event)
+                        .await
+                } else {
+                    handle.prompt("keep this input", on_event).await
+                }
+            }));
+            futures::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(turn.as_mut(), cx).is_pending());
+                if started.load(Ordering::SeqCst) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+            let before = serde_json::to_value(&store.try_lock().unwrap().entries).unwrap();
+            // Cancel after the timer has actually become pending, not from
+            // the retry-start callback before backoff begins.
+            if cancel_owner {
+                owner.cancel_with(
+                    asupersync::types::CancelKind::User,
+                    Some("cancel owner during retry backoff"),
+                );
+            } else {
+                abort.abort();
+            }
+            let result = asupersync::time::timeout(
+                asupersync::time::wall_now(),
+                Duration::from_secs(5),
+                turn.as_mut(),
+            )
+            .await
+            .expect("cancellation must settle without waiting through the sixty-second backoff");
+            assert!(matches!(result, Err(Error::Aborted)));
+            drop(turn);
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "no request after cancellation"
+            );
+            assert_eq!(
+                serde_json::to_value(&store.try_lock().unwrap().entries).unwrap(),
+                before,
+                "backoff cancellation must not rewind the failed response or accepted input"
+            );
+            assert_eq!(
+                lifecycle_names(&events.lock().unwrap()),
+                [
+                    "agent_start",
+                    "retry_start:1",
+                    "retry_end:1:false",
+                    "agent_end",
+                ]
+            );
+            gate.ensure_allowed()
+                .expect("cooperative cancellation is fully observed");
+            let resumed = handle.prompt("fresh request owner", |_| {}).await.unwrap();
+            assert_eq!(resumed.stop_reason, StopReason::Stop);
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        }
+    }));
+}
+
+#[test]
 fn a_public_continuation_restores_the_primary_before_provider_reentry() {
     let mut handle = handle_after_one_failover(0);
     let (abort, signal) = AbortHandle::new();
@@ -2022,6 +2117,131 @@ fn rejected_model_selection_keeps_the_previous_fallback_cycle() {
             .is_some()
     );
     assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
+}
+
+#[test]
+fn model_and_thinking_selection_commits_one_clamped_durable_transition() {
+    use crate::model::ThinkingLevel;
+    use crate::session::SessionEntry;
+
+    for (model, reasoning, expected) in [
+        ("selection-reasoning", true, ThinkingLevel::High),
+        ("selection-plain", false, ThinkingLevel::Off),
+    ] {
+        let dir = tempdir().unwrap();
+        let mut handle = saving_fallback_selection_handle(dir.path());
+        let mut entry = crate::models::ad_hoc_model_entry("openai", model).unwrap();
+        entry.model.reasoning = reasoning;
+        entry.api_key = Some("fixture-key".to_string()); // ubs:ignore test fixture credential
+        handle
+            .session
+            .set_model_registry(ModelRegistry::from_entries_for_tests(vec![entry]));
+        let (path, before) = {
+            let store = handle.session_store();
+            let session = store.try_lock().unwrap();
+            (session.path.clone().unwrap(), session.entries.len())
+        };
+
+        run_async(handle.set_model_with_thinking("openai", model, ThinkingLevel::High))
+            .expect("model and reasoning commit together");
+        assert_eq!(handle.model(), ("openai".to_string(), model.to_string()));
+        assert_eq!(handle.thinking_level(), Some(expected));
+        assert!(handle.failover_state.primary().is_none());
+
+        let saved = run_async(Session::open(&path.display().to_string())).unwrap();
+        assert_eq!(
+            saved.effective_model_for_current_path(),
+            Some(("openai".to_string(), model.to_string()))
+        );
+        assert_eq!(
+            saved.effective_thinking_level_for_current_path(),
+            Some(expected.to_string())
+        );
+        let added = &saved.entries[before..];
+        assert_eq!(
+            added
+                .iter()
+                .filter(|entry| matches!(entry, SessionEntry::ModelChange(_)))
+                .count(),
+            1,
+            "one requested model selection"
+        );
+        assert_eq!(
+            added
+                .iter()
+                .filter(|entry| matches!(entry, SessionEntry::ThinkingLevelChange(_)))
+                .count(),
+            usize::from(reasoning),
+            "no intermediate reasoning setting may be saved"
+        );
+        assert!(
+            saved
+                .active_failover_provenance_for_current_path()
+                .is_none()
+        );
+
+        run_async(handle.set_model_with_thinking("openai", model, ThinkingLevel::High))
+            .expect("repeated selection is idempotent");
+        let repeated = run_async(Session::open(&path.display().to_string())).unwrap();
+        assert_eq!(repeated.entries.len(), saved.entries.len());
+    }
+}
+
+#[test]
+fn rejected_combined_selection_preserves_model_thinking_and_fallback() {
+    use crate::model::ThinkingLevel;
+
+    for fail_save in [false, true] {
+        let dir = tempdir().unwrap();
+        let mut handle = saving_fallback_selection_handle(dir.path());
+        let mut entry = crate::models::ad_hoc_model_entry("openai", "selection-reasoning").unwrap();
+        entry.model.reasoning = true;
+        entry.api_key = Some("fixture-key".to_string()); // ubs:ignore test fixture credential
+        handle
+            .session
+            .set_model_registry(ModelRegistry::from_entries_for_tests(vec![entry]));
+        let original_model = handle.model();
+        let original_thinking = handle.thinking_level();
+        let path = handle
+            .session_store()
+            .try_lock()
+            .unwrap()
+            .path
+            .clone()
+            .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let before = handle.session_store().try_lock().unwrap().entries.len();
+        if fail_save {
+            let blocked = dir.path().join("blocked-combined-selection.jsonl");
+            std::fs::create_dir(&blocked).unwrap();
+            handle.session_store().try_lock().unwrap().path = Some(blocked);
+        }
+        let model = if fail_save {
+            "selection-reasoning"
+        } else {
+            "unregistered-selection"
+        };
+        let error = run_async(handle.set_model_with_thinking("openai", model, ThinkingLevel::High))
+            .expect_err("an incomplete combined selection must be refused");
+
+        assert_eq!(error.is_session_persistence(), fail_save);
+        assert_eq!(handle.model(), original_model);
+        assert_eq!(handle.thinking_level(), original_thinking);
+        assert_eq!(
+            handle.failover_state.lifecycle_id(),
+            Some("selection-fixture")
+        );
+        assert_eq!(handle.failover_state.chain_position(), 2);
+        assert_eq!(
+            handle.session_store().try_lock().unwrap().entries.len(),
+            before
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(
+            handle.session.ensure_provider_reentry_allowed().is_err(),
+            fail_save
+        );
+    }
 }
 
 fn assert_quarantined_entrypoints(handle: &mut AgentSessionHandle, calls: &AtomicUsize) {
@@ -6082,6 +6302,7 @@ fn explicit_model_selection_retires_child_role_but_automatic_changes_preserve_it
             "automatic",
             crate::model::ThinkingLevel::Off,
             &origin,
+            None,
         ))
         .unwrap()
     );

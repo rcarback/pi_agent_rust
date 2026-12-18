@@ -579,18 +579,29 @@ fn validate_action_request(input: &LspInput) -> Result<()> {
     Ok(())
 }
 
+fn kind_within(kind: &str, parent: &str) -> bool {
+    kind == parent
+        || kind
+            .strip_prefix(parent)
+            .is_some_and(|tail| tail.starts_with('.'))
+}
+
 fn matches_action_kind(action: &Value, only: &[String]) -> bool {
     action
         .get("kind")
         .and_then(Value::as_str)
-        .is_some_and(|kind| {
-            only.iter().any(|requested| {
-                kind == requested.as_str()
-                    || kind
-                        .strip_prefix(requested.as_str())
-                        .is_some_and(|suffix| suffix.starts_with('.'))
-            })
+        .is_some_and(|kind| only.iter().any(|requested| kind_within(kind, requested)))
+}
+
+fn needs_fresh_diagnostics(only: Option<&[String]>) -> bool {
+    // An unrestricted listing or an unfamiliar kind may contain a diagnostic
+    // fix. A server can compute an explicitly requested refactor or organize
+    // imports action without a separate diagnostic request or replacement push.
+    only.is_none_or(|kinds| {
+        kinds.iter().any(|kind| {
+            !kind_within(kind, "refactor") && !kind_within(kind, "source.organizeImports")
         })
+    })
 }
 
 impl LspTool {
@@ -631,26 +642,28 @@ impl LspTool {
             // Retire old action handles before requesting a new diagnostic
             // baseline. A failed refresh must not leave old quick fixes usable.
             lock(&self.actions.cache).clear();
+            let budget = super::AnalysisBudget::new(self.request_timeout(input));
+            budget.remaining()?;
             let path = resolve_tool_path(file, &self.cwd).canonicalize()?;
             let hash = file_hash(&path)?;
             let range = Self::code_action_range(input, &path)?;
-            let (uri, entry) = self
-                .synced_with_timeout(&path, self.request_timeout(input))
-                .await?;
+            let (uri, entry) = self.synced_for_analysis(&path, &budget).await?;
             let snapshot = Arc::new(refactor::RefactorSnapshot::capture(&entry, &path, hash)?);
-            let pulls_diagnostics = entry
-                .client
-                .capabilities()
-                .raw
-                .get("diagnosticProvider")
-                .is_some_and(Value::is_object);
+            let needs_report = needs_fresh_diagnostics(input.only.as_deref());
+            let pulls_diagnostics = needs_report
+                && entry
+                    .client
+                    .capabilities()
+                    .raw
+                    .get("diagnosticProvider")
+                    .is_some_and(Value::is_object);
             let diagnostics = if pulls_diagnostics {
                 // Pull-only servers never populate the push cache by opening
                 // a document. Obtain a real report before asking for quick fixes.
                 // An explicit empty report is valid; a failed pull is not one.
                 entry
                     .client
-                    .refresh_document_diagnostics(&uri, self.request_timeout(input))
+                    .refresh_document_diagnostics(&uri, budget.remaining()?)
                     .await?;
                 snapshot.verify_request_source(&entry)?;
                 // Read the freshly accepted report without a second pull or
@@ -660,12 +673,12 @@ impl LspTool {
                     .document_diagnostics(&uri, std::time::Duration::ZERO)
                     .await?
             } else {
-                entry
+                let report = entry
                     .client
-                    .diagnostics_snapshot()
-                    .get(&uri)
-                    .cloned()
-                    .unwrap_or_default()
+                    .cached_code_action_diagnostics(&uri, needs_report, budget.remaining()?)
+                    .await?;
+                snapshot.verify_request_source(&entry)?;
+                report
             };
             let diagnostic_count = diagnostics.len();
             let mut context = json!({"diagnostics":diagnostics,"triggerKind":1});
@@ -680,10 +693,11 @@ impl LspTool {
                         "textDocument":{"uri":uri},"range":range,
                         "context":context
                     }),
-                    self.request_timeout(input),
+                    budget.remaining()?,
                 )
                 .await?;
             snapshot.verify_request_source(&entry)?;
+            budget.remaining()?;
             let mut actions = if result.is_null() {
                 Vec::new()
             } else {

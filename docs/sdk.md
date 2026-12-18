@@ -14,11 +14,11 @@ and `docs/evidence/` are retired records, not active release gates.
 
 ```toml
 [dependencies]
-pi = { package = "pi_agent_rust", version = "0.8.0" }
+pi = { package = "pi_agent_rust", version = "0.9.0" }
 futures = "0.3"
 ```
 
-When developing against a local checkout, replace `version = "0.8.0"` with
+When developing against a local checkout, replace `version = "0.9.0"` with
 `path = "/path/to/pi_agent_rust"` while retaining `package = "pi_agent_rust"`.
 
 ### `recursion_limit` notes (post-type-erasure)
@@ -236,6 +236,22 @@ and `shake_with_abort(signal, on_event)`. Pass an `AbortSignal` derived from a
 retained `AbortHandle`, then keep awaiting the operation after cancellation so
 provider cleanup and any admitted durable save can finish. Manual lifecycle
 events are paired on success, no-op, failure, and cancellation.
+
+For subprocess sessions, `RpcTransportClient::compact_in_mode(mode, instructions)`
+returns a typed `RpcCompactionResult`. Use `ManualCompactionMode::Summary` for
+the normal keep-recent window, `Aggressive` to halve it for this request, or
+`Shake` for local removal of bulky older tool output. Native shake processing
+does not request a model summary or refresh credentials. All modes keep the
+native extension hooks, privacy handling, source checks and durable installation
+boundary. They do not change automatic compaction settings.
+
+`compact_in_mode_with_events(mode, instructions, callback)` also forwards live
+progress and extension UI frames. Existing `compact`, `compact_with_instructions`
+and `compact_with_events` calls select `Summary`. Retain a cloned
+`control_handle()` before starting the operation so another task can send
+`abort()`; continue awaiting its terminal response after cancellation.
+An unavailable cut or skipped pass returns the RPC error after paired progress
+events, matching the existing subprocess compaction contract.
 
 For an in-process controlled turn, its `SessionControlHandle` can insert one
 `insert_yield_barrier()`. Input already admitted runs before the barrier; later
@@ -695,6 +711,80 @@ fn main() -> pi::sdk::Result<()> {
 }
 ```
 
+### Interactive RPC session transitions
+
+Session lifecycle hooks can ask the host to confirm a change or answer an
+Ask card. Use the event-forwarding methods when those hooks are installed:
+
+| Operation | Method | Result |
+|---|---|---|
+| Create a session | `new_session_with_events(parent, on_event)` | Cancellation state |
+| Switch sessions | `switch_session_with_events(path, on_event)` | Cancellation state |
+| Fork editable text | `fork_with_events(entry_id, on_event)` | Selected text and cancellation state |
+| Fork native input | `fork_with_content_and_events(entry_id, on_event)` | Selected text, ordered attachments, and cancellation state |
+
+Clone `rpc.control_handle()` before starting the operation. The callback or a
+separate UI thread can use that handle's `extension_ui_response()` and
+`ask_response()` while the operation owns the response reader. Echo the exact
+UI request ID, plus `requestGeneration` for extension UI replies; choose
+answers through the host's UI.
+`AskAnswer` and `AskResponse` are exported through `pi::sdk`. Control reply
+acknowledgements are kept separate from the operation's terminal response.
+
+A hook veto returns `cancelled: true`. A before-hook error fails the operation.
+If an after-hook fails after the session change commits, the callback receives
+`session_transition_hook_error` with `phase: "after"` and `committed: true`,
+followed by the successful operation result. That event does not mean the
+session change rolled back. Forked input remains unsent, including when a
+post-transition diagnostic is delivered.
+
+Existing convenience methods keep their signatures and discard intermediate
+events; use the methods above when the host needs to answer hook dialogs.
+
+### Durable plan review over RPC
+
+`RpcTransportClient` uses the same guarded plan lifecycle as in-process sessions.
+Enter planning with `set_plan_mode(true)`, let the model submit its proposal,
+then call `get_plan()` and `pending_review()` to capture an immutable
+`RpcPlanReview`. Present its complete `text()` and keep that same value while
+the user decides. Pass it to `approve_plan_review()` or `reject_plan_review()`;
+a newer submission, session replacement, or checkpoint restoration makes an
+older review stale, even when its text is identical.
+
+```rust
+let state = rpc.get_plan().await?;
+if let Some(review) = state.pending_review()? {
+    // Present review.text() and retain review until the user makes a decision.
+    // After an explicit approval:
+    let change = rpc.approve_plan_review(&review).await?;
+    match &change.persistence {
+        pi::sdk::RpcPlanPersistence::Saved => { /* saved successfully */ }
+        pi::sdk::RpcPlanPersistence::MemoryOnly => { /* saving is disabled */ }
+        pi::sdk::RpcPlanPersistence::Unchanged => { /* no transition needed */ }
+        pi::sdk::RpcPlanPersistence::Unconfirmed { reason } => {
+            eprintln!("Plan changed, but saving was not confirmed: {reason}");
+            // Retry rpc.checkpoint_plan(), not the already-applied approval.
+        }
+    }
+}
+```
+
+`RpcPlanChange.changed` describes the live decision; `persistence` describes
+its independent save outcome. An unconfirmed save is returned as a successful
+live transition, so repeating an old approval is not a recovery strategy.
+`checkpoint_plan()` retries persistence without repeating the decision.
+`state_error` reports when the post-transition snapshot was unavailable; it
+also does not roll back the committed decision.
+
+After reopening or selecting a saved session, `restore_plan_checkpoint()`
+restores the selected branch's saved state, provided no live proposal or owned
+prompt pin is present. Saved pending and approved proposals require **fresh
+review**; off and planning checkpoints retain their respective modes. A saved
+approval does not authorize execution in the new connection.
+`set_plan_mode(false)` exits planning and removes only the owned approved-plan
+context. These operations require an idle session and do not start a provider
+turn.
+
 ## Recipe 7: Unified Transport Adapter (In-Process or RPC)
 
 ```rust
@@ -706,10 +796,30 @@ fn main() -> pi::sdk::Result<()> {
 
     let _result = block_on(transport.prompt("Status?", |_event| {}))?;
     let _state = block_on(transport.state())?;
-    transport.shutdown()?;
+    block_on(transport.shutdown())?;
     Ok(())
 }
 ```
+
+`SessionTransport::shutdown()` is asynchronous for both backends. Await it to
+flush pending in-process session writes and stop that session's background jobs,
+hub services, extensions, and MCP transports. Subprocess transports close stdin so
+Pi can finish accepted work, save pending session state, and stop its services.
+The SDK continues draining stdout and waits up to 30 seconds for a successful
+process exit. A nonzero exit or expired grace period returns an error. The SDK
+then stops remaining owned descendants and joins its pipe workers. If it cannot
+confirm process and pipe cleanup within another five seconds, it returns an error
+and keeps a background worker responsible for the outstanding cleanup.
+
+Once shutdown starts, the adapter becomes `SessionTransport::Closed`; prompt,
+state, and model methods reject further use, and `as_in_process_mut()` /
+`as_rpc_mut()` return `None`. Calling shutdown again returns the retained result
+without repeating cleanup. Keep polling the first shutdown future: dropping it
+leaves the adapter closed and records that completion is unconfirmed, so a later
+shutdown cannot silently turn an interrupted cleanup into success. Direct
+subprocess clients can select their grace period with
+`client.shutdown_gracefully(timeout).await`, which consumes the client.
+`RpcTransportClient::shutdown()` remains the synchronous immediate-stop method.
 
 ## Native Project Memory Synchronization
 
@@ -838,9 +948,11 @@ without blocking the caller's executor. A slow reader, a partial JSON response,
 or a quiet provider stream leaves other futures on the same executor able to run.
 Each connection owns a stdin worker and a stdout worker. The stdin queue holds
 one pending frame; the stdout pump retains at most one queued frame and one
-additional frame it is preparing or delivering. The existing 128 MiB per-frame
-and pre-acknowledgement limits still apply. The completed event vector remains a
-caller-visible transcript and is not covered by the pump's queue bound.
+additional frame it is preparing or delivering. Each inbound or outbound JSON
+frame can contain up to 128 MiB before its newline. This includes JSON escaping,
+request IDs, and command metadata. An oversized command returns a local validation
+error before dispatch, so the same connection and control handles remain usable.
+The collecting methods also retain delivered events for their return value.
 
 Dropping an in-flight request or prompt future closes the entire connection,
 revokes retained control handles, and starts owned process-tree cleanup. This is
@@ -849,7 +961,10 @@ truncated frames, or transport failure. Reconnect before making another request;
 an interrupted exchange cannot safely donate its delayed response or terminal
 events to the next operation. The SDK does not replay interrupted operations,
 whose tool effects may already have happened. A well-formed server refusal
-completes that request and leaves the connection usable.
+completes that request and leaves the connection usable. For a rejected command
+or prompt acknowledgement, `Error::is_session_persistence()` identifies an
+indeterminate save. Reconcile the session before starting another turn.
+A structured budget refusal returns `Error::CostCap { spent, cap }`.
 
 To abort a turn while keeping its session and connection, keep polling the prompt
 future and send `RpcControlHandle::abort()` instead. Continue consuming through

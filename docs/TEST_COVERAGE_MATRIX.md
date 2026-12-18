@@ -219,6 +219,8 @@ This document is the current source-file coverage inventory for `src/**/*.rs`. I
 | `src/eval/judgment/images.rs` | Invocation-owned image evidence for judgments and one-shot completions | `src/eval/judgment/images/tests.rs` (12 tests). |
 | `src/eval/judgment/images/tests.rs` | Native image bridge fixtures; no external files or live model requests | Test module (12 tests). |
 | `src/eval/judgment/tests.rs` | Native eval/kernel integrations with a controlled provider, not live-model acceptance | Test module (12 tests). |
+| `src/eval/judgment/tool_batch.rs` | Invocation-owned bounded native tool batches (`__pi_tool_batch`) with mutation barriers and shared call budget | `src/eval/judgment/tool_batch/tests.rs` (9 tests). |
+| `src/eval/judgment/tool_batch/tests.rs` | Concurrency, mutation barriers, authority changes, bounds, cancellation, and session revocation tests | Test module (9 tests). |
 | `src/eval/lifecycle.rs` | Exclusive cell admission and explicit, language-scoped kernel reset | Unit (24 in-module tests). |
 | `src/eval/lifecycle/source.rs` | Shared bounded file admission for scripts, ES modules and text assets | Unit (6 in-module tests). |
 | `src/eval/lifecycle/source/typescript.rs` | TypeScript preparation using the project's existing SWC stack | Unit (10 in-module tests). |
@@ -513,6 +515,7 @@ This document is the current source-file coverage inventory for `src/**/*.rs`. I
 | `src/permissions.rs` | Capability permissions | Unit; `tests/capability_policy_model.rs`, `tests/capability_policy_scoped.rs`, `tests/capability_denial_matrix.rs`. |
 | `src/pi_wasm.rs` | PiWasm runtime | Unit; `tests/lab_runtime_extensions.rs`; unsupported imports fail closed, with bounded Emscripten compatibility stubs covered by source tests. |
 | `src/plan.rs` | Plan mode | `tests/e2e_plan_mode.rs`. |
+| `src/plan/rpc.rs` | RPC plan control (`get_plan`, `set_plan_mode`, `approve_plan`, `reject_plan`, `save_plan`, `restore_plan`) | Unit & RPC contract tests in `src/rpc.rs` + `src/plan/session/tests.rs`. |
 | `src/plan/session.rs` | SDK plan review, prompt ownership and journaled lifecycle | Unit; `src/plan/session/tests.rs` exercises real SDK handles and provider/tool loops. Added, not executed: DSR unavailable. |
 | `src/plan/session/tests.rs` | SDK plan lifecycle contract and wire tests | Test module; 26 tests for submission identity, policy separation, prompt cleanup, persistence and actual tool dispatch. Added, not executed: DSR unavailable. |
 | `src/platform.rs` | Platform helpers | Unit. |
@@ -549,10 +552,13 @@ This document is the current source-file coverage inventory for `src/**/*.rs`. I
 | `src/providers/mod.rs` | Provider factory | Unit; `tests/provider_factory.rs`, `tests/provider_native_verify.rs`; branch export baseline marks this family partly branch-SIGSEGV fallback. |
 | `src/providers/model_fetch.rs` | Live provider-model discovery and cache | Unit tests in this module; static-registry integration through `tests/model_registry.rs`. |
 | `src/providers/openai.rs` | OpenAI chat provider | Unit; `tests/provider_streaming/openai.rs`, provider error/path suites. |
+| `src/providers/openai_completion.rs` | Complete JSON Chat Completions transport when `compat.supportsStreaming=false` | Unit (in-module parser, choice/tool/refusal validation, billing, and OpenRouter continuation tests). |
 | `src/providers/openai_deepseek.rs` | Recovery of DeepSeek tool calls emitted in the text channel | No in-module tests; reached through `src/providers/openai.rs`. |
 | `src/providers/openai_deepseek_tests.rs` | Terminal and fragmented-stream regressions for DeepSeek text tool recovery | Test module (16 tests). |
+| `src/providers/openai_openrouter.rs` | OpenRouter structured reasoning continuation, replay fencing, and parse-error redaction | Unit (in-module wire-stream and session-roundtrip regressions). |
 | `src/providers/openai_terminal_safety_tests.rs` | OpenAI streamed tool argument validation and stream failure preservation | Unit (in-module, terminal safety tests). |
 | `src/providers/openai_responses.rs` | OpenAI Responses provider | Unit; `tests/provider_streaming/openai_responses.rs`, provider error/path suites. |
+| `src/providers/openai_responses_complete.rs` | Complete JSON Responses transport when `compat.supportsStreaming=false` | Unit (in-module completion parsing, refusal, tool-call, and billing tests). |
 | `src/providers/vertex.rs` | Vertex provider | Unit; provider native/contract suites. |
 | `src/providers/vertex/tests_transport.rs` | Vertex Anthropic transport tests over real loopback HTTP/SSE | Test module; one case is timing-flaky under parallel execution, see bd-eg6ng. |
 | `src/resource_governor.rs` | Resource governor | Unit; `tests/cargo_headroom_admission.rs`, `tests/resource_edge_cases.rs`; traceability lane `resource_scheduler_admission`. |
@@ -655,6 +661,7 @@ This document is the current source-file coverage inventory for `src/**/*.rs`. I
 | `src/subagents/worker/output_contract/native_tests.rs` | Actual SubagentTool admission, RPC children, retained results and privacy | Test module (12 tests). |
 | `src/subagents/worker/pool.rs` | A session-owned pool is one native job, including its idle RPC children, admission queue and ordered result manifest | Unit (17 in-module tests). |
 | `src/subagents/worker/pool/exchange.rs` | Compound workpool turn (`pool_exchange`): atomic batch admission, optional seal, and bounded result observation | Unit (3 in-module tests). |
+| `src/subagents/worker/yield_tool.rs` | Native, ordered receipts (`yield` tool) for early terminal workpool item results | Unit (5 in-module tests); exercised by grouped workpool suites in `src/subagents/execution/worker.rs` and `src/subagents/worker/pool.rs`. |
 | `src/subagents/workflow.rs` | Dependency-ordered native delegation, not a second child runtime | `src/subagents/workflow/background_tests.rs` (8 tests); `src/subagents/workflow/tests.rs` (25 tests). |
 | `src/subagents/workflow/background_tests.rs` | Exercise actual background admission, jobs and the native DAG runner | Test module (8 tests). |
 | `src/subagents/workflow/decision.rs` | Typed branch selection over settled native results | `src/subagents/workflow/decision/tests.rs` (19 tests). |
@@ -721,22 +728,31 @@ This document is the current source-file coverage inventory for `src/**/*.rs`. I
 | `src/acp/client_files/tests.rs` | Test suite for `src/acp/client_files.rs` | Test module. |
 | `src/acp/client_terminals.rs` | ACP editor-mediated client terminal bridge | `src/acp/client_terminals/tests.rs`. |
 | `src/acp/client_terminals/tests.rs` | Test suite for `src/acp/client_terminals.rs` | Test module. |
+| `src/acp/elicitation.rs` | Native clarification questions over ACP negotiated form elicitation | Unit (in-module tests); `src/acp/recovery_tests.rs`. |
+| `src/acp/planning.rs` | ACP v1 editor plan selection and exact-proposal review | Unit; `src/acp/recovery_tests.rs`. |
+| `src/agent/background_tools.rs` | Revocable owned background tool hosts for `eval` cells | `src/agent/background_tools/tests.rs` (11 tests). |
+| `src/agent/background_tools/tests.rs` | Test suite for `src/agent/background_tools.rs` | Test module (11 tests). |
 | `src/agent/sampling.rs` | Agent sampling bridge for MCP/extension completion requests | Unit; exercised through `src/agent.rs` and MCP sampling suites. |
 | `src/agent_hub/ipc/cost.rs` | Child-to-parent cost accounting over authenticated hub IPC | Unit; exercised through `tests/agent_hub.rs`. |
+| `src/agent_hub/session_tests.rs` | Test suite for live session, invocation, and native tool hub isolation | Test module. |
 | `src/agent_hub/wait/result_tests.rs` | Test suite for hub wait result projection | Test module. |
 | `src/archive_read/tar.rs` | Bounded read-only TAR archive navigation | `src/archive_read/tar/tests.rs`. |
 | `src/archive_read/tar/tests.rs` | Test suite for `src/archive_read/tar.rs` | Test module. |
 | `src/cost.rs` | Session and turn cost accounting | Unit; exercised through provider and agent cost suites. |
 | `src/cost/durability.rs` | Durable cost journal and crash-safe settlement | Unit; exercised through `src/provider.rs` journal tests. |
+| `src/eval/background.rs` | Owned native background job execution for Python and JS `eval` cells | `src/eval/background/tests.rs` (11 tests). |
+| `src/eval/background/tests.rs` | Test suite for `src/eval/background.rs` | Test module (11 tests). |
 | `src/eval/js_kernel/modules/commonjs.rs` | Scoped CommonJS loader for `eval` JS kernel | `src/eval/js_kernel/modules/commonjs/tests.rs`. |
 | `src/eval/js_kernel/modules/commonjs/tests.rs` | Test suite for `src/eval/js_kernel/modules/commonjs.rs` | Test module. |
 | `src/eval/judgment/fallback.rs` | Structured judgment fallback policies | Unit; exercised through `src/eval/judgment` tests. |
+| `src/extensions_js/compression.rs` | Native incremental gzip/deflate codecs for `node:zlib` and Web compression streams | Unit (4 in-module tests); `src/extensions_js.rs` compression stream tests. |
 | `src/extensions_js/executable.rs` | Bounded executable discovery for QuickJS extensions | `tests/extensions_executable_discovery.rs`. |
 | `src/extensions_js/intl.rs` | Deterministic `Intl` runtime shims for QuickJS | Unit; exercised through QuickJS runtime tests. |
 | `src/extensions_js/process_session.rs` | Persistent supervised child-process sessions for QuickJS | Unit; `tests/extensions_process_shim.rs`, `tests/node_child_process_shim.rs`. |
 | `src/extensions_js/sqlite.rs` | Native FrankenSQLite backing for `node:sqlite` and `better-sqlite3` | Unit; `tests/extensions_sqlite.rs`, `tests/extensions_better_sqlite3.rs`. |
 | `src/extensions_js/worktree_metadata.rs` | Worktree and git metadata alignment for extension persistence | Unit; `tests/e2e_ts_extension_loading.rs`. |
 | `src/extensions_js_storage.rs` | Per-extension persistent storage root provisioning and confinement | Unit; `tests/e2e_ts_extension_loading.rs`, `tests/extensions_fs_shim.rs`. |
+| `src/interactive/program_status.rs` | Fixed-vocabulary OSC 7501 interactive terminal status reporter | Unit (1 in-module test); `src/interactive/tests.rs`, `src/interactive_ftui.rs` tests. |
 | `src/interactive_ftui/browser.rs` | FrankenTUI browser companion lifecycle integration | Unit; exercised through `src/interactive_ftui.rs` tests. |
 | `src/interactive_ftui/goal_control.rs` | FrankenTUI goal-mode budget and control surface | `src/interactive_ftui/goal_control/tests.rs`. |
 | `src/interactive_ftui/goal_control/tests.rs` | Test suite for `src/interactive_ftui/goal_control.rs` | Test module. |
@@ -763,6 +779,8 @@ This document is the current source-file coverage inventory for `src/**/*.rs`. I
 | `src/notebook.rs` | Jupyter `.ipynb` parsing, rendering, and cell editing | `src/notebook/tests.rs`, `src/tools/notebook_tests.rs`. |
 | `src/notebook/tests.rs` | Test suite for `src/notebook.rs` | Test module. |
 | `src/providers/azure/usage.rs` | Azure OpenAI streaming usage extraction | Unit; exercised through `src/providers/azure.rs` tests. |
+| `src/providers/model_fetch/anthropic.rs` | Paginated native Anthropic `/v1/models` catalog discovery | Exercised through `src/providers/model_fetch.rs` and `tests/e2e_cli.rs`. |
+| `src/providers/model_fetch/gemini.rs` | Paginated native Google Gemini `/models` catalog discovery | Unit (2 in-module tests); `src/providers/model_fetch.rs`, `tests/e2e_cli.rs`. |
 | `src/providers/tool_schema.rs` | Provider-specific JSON Schema normalization and strict-mode repair | Unit; exercised through provider schema and streaming suites. |
 | `src/subagents/model_selection.rs` | Role-based child model selection for subagents | Unit; exercised through `src/subagents.rs` tests. |
 | `src/subagents/task_file.rs` | Durable task-file contract for subagent delegation | `src/subagents/task_file/tests.rs`. |
@@ -770,6 +788,7 @@ This document is the current source-file coverage inventory for `src/**/*.rs`. I
 | `src/tools/bash_capture_tests.rs` | Test suite for bash output capture and spilling | Test module. |
 | `src/tools/client_files.rs` | Client-delegated file tool execution adapter | Exercised through `src/acp/client_files/tests.rs`. |
 | `src/tools/client_terminals.rs` | Client-delegated terminal tool execution adapter | Exercised through `src/acp/client_terminals/tests.rs`. |
+| `src/tools/grep_context.rs` | Bounded streaming LF-line context renderer for `grep` search backends | Unit; exercised through `src/tools.rs` grep tests and `tests/tools_conformance.rs`. |
 | `src/tools/interim_response.rs` | Interim streaming tool status payloads | Unit; exercised through `src/tools.rs` tests. |
 | `src/tools/notebook_tests.rs` | Test suite for `.ipynb` read/edit tool integration | Test module. |
 | `src/undo/journal.rs` | Durable undo/redo file-mutation journal | Unit; exercised through `src/undo.rs` tests. |

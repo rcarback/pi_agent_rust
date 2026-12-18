@@ -2,7 +2,7 @@
 
 This document provides a comprehensive compatibility matrix for the Pi
 extension runtime. It covers Node.js built-in module shims, Bun API surface,
-npm package stubs, and the Pi SDK -- everything an extension author needs to
+npm package resolution, scan-only placeholders, and the Pi SDK -- the interfaces an extension author needs to
 know about what works in the QuickJS-based runtime.
 
 ## Node.js Built-in Module Shims
@@ -22,12 +22,31 @@ capability-gated hostcall interface.
 | `node:events` | Full | `EventEmitter` class with `on`, `once`, `off`, `emit`, `removeListener`, `removeAllListeners`, `listenerCount`, `listeners`, `prependListener` |
 | `node:util` | Full | `inspect`, `promisify`, `callbackify`, `format`, `deprecate`, `inherits`, `debuglog`, `stripVTControlCharacters`, `types.*`, `TextEncoder`, `TextDecoder` |
 | `node:child_process` | Full | `spawn`, `spawnSync`, `execSync`, `exec`, `execFile`, `execFileSync`, `fork` (stub) |
-| `node:crypto` | Partial | `randomBytes`, `randomUUID`, `createHash` (SHA-256/SHA-384/SHA-512, SHA-1, MD5), `createHmac`, `timingSafeEqual`, `getHashes`, `pbkdf2`/`scrypt`, AES-128-GCM/AES-256-GCM `createCipheriv`/`createDecipheriv`, Ed25519 `sign`/`verify` |
+| `node:crypto` | Partial | `randomBytes`, `randomUUID`, `createHash` (SHA-256/SHA-384/SHA-512, SHA-1, MD5), `createHmac`, `timingSafeEqual`, `getHashes`, `pbkdf2`/`scrypt`, AES-128-GCM/AES-256-GCM `createCipheriv`/`createDecipheriv`, Ed25519 `sign`/`verify` and explicitly encoded `generateKeyPairSync`; `getCryptoCapabilities()` covers the provider and supported options for `generateKeyPairSync`, plus explicit unsupported results for `publicEncrypt` and `privateDecrypt` |
 | `node:http` | Partial | `request`, `get`, `STATUS_CODES`, `METHODS`, `IncomingMessage`, `ClientRequest`; outbound calls use `pi.http()`, explicit loopback `createServer` listeners are private in-memory routes |
 | `node:url` | Partial | `URL` (globalThis), `URLSearchParams`, `parse`, `format`, `resolve`, `fileURLToPath`, `pathToFileURL` |
 | `node:stream` | Partial | `Readable`, `Writable`, `Transform`, `PassThrough`, `Duplex`, `pipeline`, `finished` |
+| `node:stream/web` | Partial | `ReadableStream`, `WritableStream`, `TransformStream`, `TextEncoderStream`, `TextDecoderStream`, `ByteLengthQueuingStrategy`, `CountQueuingStrategy` |
 | `node:net` | Stub | `createConnection` (stub), `Socket` (stub); `createServer` throws -- network APIs outside sandbox |
 | `node:readline` | Partial | `createInterface`, `promises.createInterface` -- questions use `pi.ui('input')` when available and resolve to empty strings otherwise |
+
+The promise-based Node `pipeline` accepts an `AbortSignal` for stream and
+iterable sources. A cancelled pipeline destroys its stages and waits for their
+cleanup. The `finished` callback and promise APIs also accept a signal. Aborting
+one of those observers leaves the stream available to its other consumers.
+
+### Web Streams
+
+The global Web Streams constructors and `node:stream/web` exports support
+`pipeTo`/`pipeThrough`, ordered asynchronous sink writes, transform/flush
+callbacks, reader/writer locks and completion promises, backpressure, and
+abort/error propagation. Cancellation waits for owned writes to settle before
+releasing pipe locks, including when `preventAbort` is selected.
+
+Text streams preserve UTF-8 characters across chunk boundaries; decoding
+supports fatal errors and BOM handling. Other decoder encodings and byte/BYOB
+streams are explicitly unsupported. These are JavaScript sandbox streams;
+underlying I/O continues to use the existing authorized host interfaces.
 
 ### `node:fs` Detail
 
@@ -60,7 +79,7 @@ routes `readFileSync` and `statSync` calls through the hostcall boundary
 | `createReadStream` | Real | Returns Readable stream |
 | `createWriteStream` | Real | Returns Writable stream |
 | `watchFile`/`unwatchFile` | Partial | Real authorized stat polling, default 5007 ms; current/previous metadata, missing-file and recreation events, selective listener removal, close/stop/ref/unref. Bounded to 128 watchers and 32 listeners per watcher; `bigint: true` is explicitly unsupported. |
-| `watch` | Unsupported | Throws `ERR_FEATURE_UNAVAILABLE`; native filesystem notifications are unavailable. Use `watchFile` for polling. |
+| `watch` | Partial | Authorized polling of files and shallow directories, every 250 ms by default (`interval` may be set to 50 ms or longer). Emits `change` for metadata changes and `rename` for child additions/removals/replacements; deleting or replacing the watched root emits `rename` and closes it. Supports filename encodings, close/ref/unref/hasRef and owner-scoped cleanup; an `AbortSignal` is checked at each poll. Shares the 128-handle limit with `watchFile`; each directory permits 4,096 visible children and all watch snapshots share an 8,192-entry limit. Polling may coalesce or miss changes between scans; `recursive: true` explicitly fails. |
 | Callback variants (`readFile`, `writeFile`, etc.) | Real | 9 callback-style functions |
 
 ### `node:crypto` Detail
@@ -109,12 +128,20 @@ that target the Bun runtime.
 | `Bun.connect(...)` | Unsupported | Network connections outside sandbox |
 | `Bun.listen(...)` | Unsupported | Server listeners outside sandbox |
 
-## npm Package Stubs
+## npm Packages and Scan-Only Placeholders
 
-Extensions that import npm packages get virtual module stubs. These provide
-enough API surface for extensions to load and register without errors. Some
-stubs are functional (e.g., `uuid`, `shell-quote`), while others are no-ops
-for optional features.
+Installed packages resolve within the extension's owned source roots, including
+scoped packages, exact exports, ordered import/require conditions, and legacy
+main/index entries. Missing required dependencies fail in production, including
+repair modes. No-op package placeholders are available only during explicit
+`PI_EXT_COMPAT_SCAN=1` exploration and are recorded as substitutions. They do
+not establish functional compatibility or count as passing conformance.
+
+The functional providers below keep their implemented behavior. Real installed
+packages take priority over scan-only placeholders. See the
+[package resolution contract](ext-compat.md#4-installed-npm-packages-and-compatibility-scans)
+for supported formats, refusals, retained evidence, and the distinction between
+registration checks and observed tool behavior.
 
 ### Functional Stubs
 
@@ -126,6 +153,7 @@ for optional features.
 | `dotenv` | Functional | `config(opts)`, `parse(src)` |
 | `ms` | Functional | Duration parsing (`ms("2h")` -> `7200000`) |
 | `glob` | Partial | `globSync`, `glob`, `Glob` class (basic `*`, `?`, `**` over VFS-known files) |
+| `chokidar` | Partial | Authorized recursive polling of literal paths, ignored predicates/regexes, write stability, atomic-save coalescing, and owned cleanup; [limits](ext-compat.md#recursive-file-watching-with-chokidar) |
 | `jsonwebtoken` | Partial | `decode()`, HS256/HS384/HS512 `sign()`/`verify()`; asymmetric algorithms fail closed |
 | `undici` | Partial | Capability-gated `fetch`, `Headers`, `Response`; importing `Agent` works, constructing a custom dispatcher fails explicitly |
 
@@ -141,7 +169,6 @@ for ownership, cancellation, resource limits, and regression-test details.
 | Package | Stubbed APIs | Reason |
 |---------|-------------|--------|
 | `chalk` | Passthrough (no color) | Terminal colors not applicable in QuickJS |
-| `chokidar` | `watch()` returns no-op | File watching not available |
 | `jsdom` | `JSDOM` class (empty) | DOM not available |
 | `turndown` | `TurndownService` (passthrough) | HTML-to-markdown not available |
 | `node-pty` | `spawn()` returns no-op | PTY not available in sandbox |

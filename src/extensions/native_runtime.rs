@@ -5,6 +5,7 @@ use super::{
     JsExtensionLoadSpec, JsExtensionRuntimeHandle, JsExtensionSnapshot,
     NativeRustExtensionLoadSpec, Result, extract_slash_command_name, parse_extension_tool_defs,
 };
+use crate::extensions_js::ModuleResolutionSnapshot;
 use crate::tools::ToolUpdate;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -213,6 +214,9 @@ impl NativeRustRuntimeState {
             }
 
             if let Some(explicit) = extension.event_responses.get(event_name) {
+                if super::session_event_response_cancels(event_name, explicit) {
+                    return explicit.clone();
+                }
                 response = explicit.clone();
                 continue;
             }
@@ -553,6 +557,12 @@ impl NativeRustExtensionRuntimeHandle {
         drained
     }
 
+    /// Native descriptors do not resolve JavaScript modules.
+    pub async fn module_resolution_snapshot(&self) -> Result<ModuleResolutionSnapshot> {
+        self.ensure_running()?;
+        Ok(ModuleResolutionSnapshot::default())
+    }
+
     pub async fn reset_transient_state(&self) -> Result<()> {
         self.write_running()?.reset_transient_state();
         Ok(())
@@ -728,6 +738,23 @@ impl ExtensionRuntimeHandle {
         match self {
             Self::Js(runtime) => runtime.compat_scan_mode(),
             Self::NativeRust(_) => false,
+        }
+    }
+
+    pub(super) fn request_shutdown(&self) {
+        match self {
+            Self::Js(runtime) => runtime.request_shutdown(),
+            Self::NativeRust(runtime) => runtime.closed.store(true, Ordering::Release),
+        }
+    }
+
+    pub(super) fn same_runtime(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Js(left), Self::Js(right)) => Arc::ptr_eq(&left.exit_signal, &right.exit_signal),
+            (Self::NativeRust(left), Self::NativeRust(right)) => {
+                Arc::ptr_eq(&left.state, &right.state)
+            }
+            _ => false,
         }
     }
 
@@ -1038,6 +1065,13 @@ impl ExtensionRuntimeHandle {
         }
     }
 
+    pub async fn module_resolution_snapshot(&self) -> Result<ModuleResolutionSnapshot> {
+        match self {
+            Self::Js(runtime) => runtime.module_resolution_snapshot().await,
+            Self::NativeRust(runtime) => runtime.module_resolution_snapshot().await,
+        }
+    }
+
     pub async fn reset_transient_state(&self) -> Result<()> {
         match self {
             Self::Js(runtime) => runtime.reset_transient_state().await,
@@ -1179,6 +1213,36 @@ impl ExtensionRuntimeEngineSelection {
 }
 
 #[cfg(test)]
+mod module_resolution_tests {
+    use super::{ExtensionRuntimeHandle, ModuleResolutionSnapshot, NativeRustExtensionRuntimeHandle};
+    use futures::executor::block_on;
+    use std::time::Duration;
+
+    #[test]
+    fn native_resolution_snapshot_preserves_shutdown_errors_through_forwarding() {
+        block_on(async {
+            let native = NativeRustExtensionRuntimeHandle::start().await.unwrap();
+            let handle = ExtensionRuntimeHandle::NativeRust(native.clone());
+            let expected = ModuleResolutionSnapshot {
+                records: Vec::new(),
+                complete: true,
+            };
+            assert_eq!(native.module_resolution_snapshot().await.unwrap(), expected);
+            assert_eq!(handle.module_resolution_snapshot().await.unwrap(), expected);
+
+            assert!(handle.shutdown(Duration::ZERO).await);
+            for result in [
+                native.module_resolution_snapshot().await,
+                handle.module_resolution_snapshot().await,
+            ] {
+                let error = result.expect_err("a closed runtime cannot provide complete evidence");
+                assert!(error.to_string().contains("PI_NATIVE_RUNTIME_CLOSED"));
+            }
+        });
+    }
+}
+
+#[cfg(test)]
 mod event_ownership_tests {
     use super::{NativeRustLoadedExtension, NativeRustRuntimeState};
     use serde_json::{Value, json};
@@ -1202,6 +1266,92 @@ mod event_ownership_tests {
             command_outputs: HashMap::new(),
             shortcut_outputs: HashMap::new(),
             provider_streams: HashMap::new(),
+        }
+    }
+
+    fn session_extension(
+        id: &str,
+        event_name: &str,
+        response: Option<Value>,
+    ) -> NativeRustLoadedExtension {
+        let mut extension = extension(id, None);
+        extension.snapshot.event_hooks.push(event_name.to_string());
+        if let Some(response) = response {
+            extension
+                .event_responses
+                .insert(event_name.to_string(), response);
+        }
+        extension
+    }
+
+    #[test]
+    fn native_session_before_events_preserve_first_veto() {
+        for event_name in [
+            "session_before_switch",
+            "session_before_fork",
+            "session_before_compact",
+            "session_before_tree",
+        ] {
+            for veto in [
+                json!(false),
+                json!({"cancel": true, "reason": "first veto"}),
+                json!({"cancelled": true, "reason": "first veto"}),
+            ] {
+                let mut state = NativeRustRuntimeState::default();
+                state.load_extensions(vec![
+                    session_extension("allow", event_name, Some(json!(true))),
+                    session_extension("first-veto", event_name, Some(veto.clone())),
+                    session_extension("later-allow", event_name, Some(json!({"cancelled": false}))),
+                    session_extension(
+                        "later-veto",
+                        event_name,
+                        Some(json!({"cancel": true, "reason": "later veto"})),
+                    ),
+                    session_extension("observer", event_name, None),
+                ]);
+                assert_eq!(
+                    state.dispatch_event(event_name, &Value::Null, &Value::Null),
+                    veto,
+                    "{event_name} must retain the first veto"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_session_vetoes_require_boolean_flags_and_known_before_events() {
+        for event_name in [
+            "session_before_switch",
+            "session_before_fork",
+            "session_before_compact",
+            "session_before_tree",
+        ] {
+            let mut state = NativeRustRuntimeState::default();
+            state.load_extensions(vec![
+                session_extension(
+                    "nonboolean",
+                    event_name,
+                    Some(json!({"cancel": 1, "cancelled": "true"})),
+                ),
+                session_extension("allow", event_name, Some(json!({"cancel": false}))),
+            ]);
+            assert_eq!(
+                state.dispatch_event(event_name, &Value::Null, &Value::Null),
+                json!({"cancel": false})
+            );
+        }
+
+        for event_name in ["session_start", "session_before_custom"] {
+            let mut state = NativeRustRuntimeState::default();
+            state.load_extensions(vec![
+                session_extension("first", event_name, Some(json!(false))),
+                session_extension("last", event_name, Some(json!({"cancelled": false}))),
+            ]);
+            assert_eq!(
+                state.dispatch_event(event_name, &Value::Null, &Value::Null),
+                json!({"cancelled": false}),
+                "{event_name} keeps last-response semantics"
+            );
         }
     }
 

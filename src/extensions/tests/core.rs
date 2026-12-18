@@ -4070,6 +4070,75 @@ fn check_version_constraint_treats_bare_literals_as_exact_matches() {
 }
 
 #[test]
+fn qualified_npm_prompt_cache_inherits_only_applicable_filename_denials() {
+    assert_package_prompt_cache_restrictions("npm:@fixture/fetch:src", "npm:@fixture/search:src");
+}
+
+#[test]
+fn qualified_local_prompt_cache_inherits_only_applicable_filename_denials() {
+    assert_package_prompt_cache_restrictions(
+        "package:@fixture/fetch:src",
+        "package:@fixture/search:src",
+    );
+}
+
+fn assert_package_prompt_cache_restrictions(owner: &str, peer: &str) {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("permissions.json");
+    let mut store = PermissionStore::open(&path).unwrap();
+    store
+        .record_with_version("src", "exec", false, ">=2.0.0 <3.0.0")
+        .unwrap();
+    store.record("src", "http", false).unwrap();
+    store.record("src", "env", true).unwrap();
+    store.record(owner, "exec", true).unwrap();
+    store.record(owner, "http", true).unwrap();
+
+    let manager = extension_manager_no_persisted_permissions();
+    {
+        let mut guard = manager.inner.lock().unwrap();
+        ExtensionManager::load_persisted_permissions_from(&mut guard, &path);
+        guard
+            .extension_versions
+            .insert(owner.to_string(), "2.5.1".to_string());
+    }
+    assert_eq!(
+        manager.cached_policy_prompt_decision(owner, "exec"),
+        Some(false)
+    );
+    assert_eq!(
+        manager.cached_policy_prompt_decision(owner, "http"),
+        Some(false)
+    );
+    assert_eq!(
+        manager.cached_policy_prompt_decision(owner, "env"),
+        None,
+        "a filename allow must not authorize a newly distinct package"
+    );
+    assert_eq!(
+        manager.cached_policy_prompt_decision(peer, "http"),
+        Some(false),
+        "an unversioned filename deny applies to each package"
+    );
+    assert_eq!(
+        manager.cached_policy_prompt_decision(peer, "exec"),
+        None,
+        "a version-constrained decision needs a known matching package version"
+    );
+    manager
+        .inner
+        .lock()
+        .unwrap()
+        .extension_versions
+        .insert(owner.to_string(), "3.0.0".to_string());
+    assert_eq!(
+        manager.cached_policy_prompt_decision(owner, "exec"),
+        Some(true),
+        "an out-of-range legacy decision cannot override an applicable package decision"
+    );
+}
+
+#[test]
 fn cached_policy_prompt_decision_honors_compound_version_range() {
     let manager = extension_manager_no_persisted_permissions();
     {
@@ -4627,7 +4696,9 @@ fn unavailable_prompt_denies_current_call_without_caching_a_user_decision() {
         interceptor: None,
     };
 
-    let first = run_async(async { resolve_shared_policy_prompt(&ctx, "exec").await });
+    let first = run_async(async {
+        resolve_extension_policy_prompt(ctx.manager.as_ref(), ctx.extension_id, "exec").await
+    });
     assert_eq!(
         first,
         (PolicyDecision::Deny, "prompt_unavailable".to_string())
@@ -4641,7 +4712,9 @@ fn unavailable_prompt_denies_current_call_without_caching_a_user_decision() {
         prompts: std::sync::Mutex::new(Vec::new()),
         value: json!({"allow": true, "persist": false}),
     }));
-    let recovered = run_async(async { resolve_shared_policy_prompt(&ctx, "exec").await });
+    let recovered = run_async(async {
+        resolve_extension_policy_prompt(ctx.manager.as_ref(), ctx.extension_id, "exec").await
+    });
     assert_eq!(
         recovered,
         (PolicyDecision::Allow, "prompt_user_allow".to_string())
@@ -4687,7 +4760,9 @@ fn one_shot_prompt_decision_is_not_reused_by_the_next_hostcall() {
     };
 
     for _ in 0..2 {
-        let decision = run_async(async { resolve_shared_policy_prompt(&ctx, "exec").await });
+        let decision = run_async(async {
+            resolve_extension_policy_prompt(ctx.manager.as_ref(), ctx.extension_id, "exec").await
+        });
         assert_eq!(
             decision,
             (PolicyDecision::Allow, "prompt_user_allow".to_string())
@@ -4749,7 +4824,9 @@ fn only_remembered_persistent_prompt_decisions_survive_store_reopen() {
             "remember": false,
         }),
     }));
-    let once = run_async(async { resolve_shared_policy_prompt(&ctx, "exec").await });
+    let once = run_async(async {
+        resolve_extension_policy_prompt(ctx.manager.as_ref(), ctx.extension_id, "exec").await
+    });
     assert_eq!(once.0, PolicyDecision::Allow);
     assert_eq!(
         manager.cached_policy_prompt_decision("ext.scope", "exec"),
@@ -4770,7 +4847,9 @@ fn only_remembered_persistent_prompt_decisions_survive_store_reopen() {
             "remember": true,
         }),
     }));
-    let always = run_async(async { resolve_shared_policy_prompt(&ctx, "exec").await });
+    let always = run_async(async {
+        resolve_extension_policy_prompt(ctx.manager.as_ref(), ctx.extension_id, "exec").await
+    });
     assert_eq!(always.0, PolicyDecision::Deny);
     assert_eq!(
         manager.cached_policy_prompt_decision("ext.scope", "exec"),
@@ -4826,7 +4905,9 @@ fn persistent_prompt_storage_failure_is_reported_without_losing_session_fallback
         interceptor: None,
     };
 
-    let decision = run_async(async { resolve_shared_policy_prompt(&ctx, "exec").await });
+    let decision = run_async(async {
+        resolve_extension_policy_prompt(ctx.manager.as_ref(), ctx.extension_id, "exec").await
+    });
     assert_eq!(
         decision,
         (

@@ -61,10 +61,12 @@ pub(super) struct ChildRunner {
     role_model_spec: Option<String>,
     parent_model: Option<crate::tools::ToolModelSelection>,
     cost_budget: Option<crate::cost::CostBudget>,
+    workspace_roots: Option<super::workspace::CapturedRoots>,
     worker_model_selection: Option<super::model_selection::Selection>,
     worker_fallback_policy: Option<String>,
     worker_isolation: Option<Arc<super::worker::isolation::Capture>>,
     hub_kind: ChildKind,
+    hub: crate::agent_hub::SharedHub,
     deadline: Deadline,
     revival: Option<(String, RevivalSpec)>,
     public_task: Option<String>,
@@ -74,7 +76,7 @@ pub(super) struct ChildRunner {
 }
 
 impl ChildRunner {
-    pub(super) const fn new(
+    pub(super) fn new(
         cwd: PathBuf,
         global_dir: PathBuf,
         child_binary: PathBuf,
@@ -89,10 +91,12 @@ impl ChildRunner {
             role_model_spec,
             parent_model: None,
             cost_budget: None,
+            workspace_roots: None,
             worker_model_selection: None,
             worker_fallback_policy: None,
             worker_isolation: None,
             hub_kind,
+            hub: crate::agent_hub::current_registry(),
             deadline,
             revival: None,
             public_task: None,
@@ -153,6 +157,14 @@ impl ChildRunner {
         self
     }
 
+    pub(super) fn with_workspace_roots(
+        mut self,
+        roots: Option<super::workspace::CapturedRoots>,
+    ) -> Self {
+        self.workspace_roots = roots;
+        self
+    }
+
     pub(super) fn with_worker_model_selection(
         mut self,
         model: Option<super::model_selection::Selection>,
@@ -186,25 +198,28 @@ impl ChildRunner {
         concurrency: usize,
         on_update: Option<UpdateCallback>,
     ) -> Vec<SubagentResult> {
-        let baselines = self.capture_baselines(agents, &tasks);
-        let update = on_update.as_ref();
-        let mut completed = stream::iter(tasks.into_iter().zip(baselines).enumerate())
-            .map(|(index, (task, baseline))| async move {
-                (
-                    index,
-                    self.run_pending(agents, task, None, update, baseline.as_ref())
-                        .await,
-                )
-            })
-            .buffer_unordered(concurrency)
-            .collect::<Vec<_>>()
-            .await;
-        completed.sort_by_key(|(index, _)| *index);
-        let mut results = Vec::with_capacity(completed.len());
-        for (_, pending) in completed {
-            results.push(self.public_result(pending.finish(update).await));
-        }
-        results
+        crate::agent_hub::with_registry(Arc::clone(&self.hub), async {
+            let baselines = self.capture_baselines(agents, &tasks);
+            let update = on_update.as_ref();
+            let mut completed = stream::iter(tasks.into_iter().zip(baselines).enumerate())
+                .map(|(index, (task, baseline))| async move {
+                    (
+                        index,
+                        self.run_pending(agents, task, None, update, baseline.as_ref())
+                            .await,
+                    )
+                })
+                .buffer_unordered(concurrency)
+                .collect::<Vec<_>>()
+                .await;
+            completed.sort_by_key(|(index, _)| *index);
+            let mut results = Vec::with_capacity(completed.len());
+            for (_, pending) in completed {
+                results.push(self.public_result(pending.finish(update).await));
+            }
+            results
+        })
+        .await
     }
 
     fn task_cwd(&self, task: &SubagentTask) -> PathBuf {
@@ -293,18 +308,21 @@ impl ChildRunner {
         step: Option<usize>,
         on_update: Option<UpdateCallback>,
     ) -> SubagentResult {
-        let update = on_update.as_ref();
-        let result = self
-            .run_pending(agents, task, step, update, None)
-            .await
-            .finish(update)
-            .await;
-        self.public_result(result)
+        crate::agent_hub::with_registry(Arc::clone(&self.hub), async {
+            let update = on_update.as_ref();
+            let result = self
+                .run_pending(agents, task, step, update, None)
+                .await
+                .finish(update)
+                .await;
+            self.public_result(result)
+        })
+        .await
     }
 
-    /// At most one fresh corrective run. The first attempt's isolated edits
-    /// are retained, never applied as input to that retry. The original
-    /// deadline is retained too, including time spent waiting in the queue.
+    /// At most one tool-free correction of the completed answer. The original
+    /// attempt owns its effects, worktree and cancellation lease throughout;
+    /// formatting never re-executes the assignment or creates another patch.
     #[allow(clippy::too_many_lines)] // Keep acceptance, retry and disposition together.
     async fn run_pending(
         &self,
@@ -342,8 +360,8 @@ impl ChildRunner {
         let owner = AgentCx::for_current_or_request();
         // Capture before execution spends the budget. A later explicit
         // revival must not inherit a zero budget from a timed-out settlement.
-        // Schema retries share this authored task and launch policy instead
-        // of retaining their generated corrective prompt as a new assignment.
+        // Preserve the authored task and launch policy for explicit revival;
+        // schema correction never replaces it with the generated repair input.
         let launch = self.revival.as_ref().map_or_else(
             || RevivalSpec {
                 agent: agent.clone(),
@@ -360,12 +378,13 @@ impl ChildRunner {
                 public_task: self.public_task.clone(),
                 launch_admission: self.launch_admission.clone(),
                 cost_budget: self.cost_budget.clone(),
+                workspace_roots: self.workspace_roots.clone(),
             },
             |(_, launch)| launch.clone(),
         );
-        // Serial tasks also capture once before launch. Their corrective retry
-        // must inherit the same package and files, even if a callback or another
-        // writer changes the parent directory after the first attempt.
+        // Serial tasks also capture once before launch. Any schema correction
+        // retains that original worktree, even if a callback or another writer
+        // changes the parent directory after execution.
         let captured = if baseline.is_none() {
             self.capture_baselines(agents, std::slice::from_ref(&task))
                 .pop()
@@ -385,6 +404,7 @@ impl ChildRunner {
                 &launch,
                 self.revival.as_ref().map(|(id, _)| id.as_str()),
                 baseline,
+                None,
             )
             .await;
         if attempt.result.is_error || schema.is_none() {
@@ -405,36 +425,30 @@ impl ChildRunner {
         }
 
         let errors = attempt.result.validation_errors.clone().unwrap_or_default();
-        attempt.result.fail("Child output failed schema validation; preserving this attempt before one corrective retry.".to_string());
-        let mut previous = attempt.finish(&owner, false, update).await;
-        // A hub kill during validation/settlement is not a schema failure to
-        // repair by launching a replacement child behind the operator's back.
-        if matches!(previous.status, SubagentStatus::Cancelled) {
-            return PendingRun::Settled(previous);
+        // Keep the original lease and worktree live while the returned data is
+        // repaired. This progress boundary remains cancellable and does not
+        // announce a terminal hub result or apply any original edits.
+        let original = attempt.result.clone();
+        attempt.result.status = SubagentStatus::Running;
+        emit_progress(update, &attempt.result);
+        if !attempt.check(&owner) {
+            return attempt.defer(owner, false, update).await;
         }
-        // Finishing an attempt can perform a snapshot or invoke a host callback.
-        // Never spend a new launch after either cancellation or budget expiry.
-        if owner.checkpoint().is_err() {
-            cancel(&mut previous, CANCELLED);
-            emit_progress(update, &previous);
-            return PendingRun::Settled(previous);
-        }
-        if let Err(error) = self.deadline.check() {
-            previous.fail(error.to_string());
-            emit_progress(update, &previous);
-            return PendingRun::Settled(previous);
-        }
-        let corrective_task = match corrective_retry_task(&task.task, &errors, self.max_task_bytes)
-        {
-            Ok(task) => task,
-            Err(error) => {
-                previous.fail(error.to_string());
-                emit_progress(update, &previous);
-                return PendingRun::Settled(previous);
-            }
-        };
+        let corrective_task =
+            match corrective_retry_task(&original.output, &errors, self.max_task_bytes) {
+                Ok(task) => task,
+                Err(error) => {
+                    attempt.result.fail(error.to_string());
+                    return attempt.defer(owner, false, update).await;
+                }
+            };
         let corrective = SubagentTask {
             task: corrective_task,
+            task_file: None,
+            task_file_sha256: None,
+            cwd: Some(original.cwd.clone()),
+            isolation: None,
+            iso_apply: None,
             ..task.clone()
         };
         let mut retry = self
@@ -446,26 +460,35 @@ impl ChildRunner {
                 Some(schema),
                 &owner,
                 &launch,
-                previous.hub_id.as_deref(),
-                baseline,
+                None,
+                None,
+                Some((attempt, schema)),
             )
             .await;
+        // The repair process contributes only an answer. Metadata, file-input
+        // identity, execution policy and the owned patch remain the original
+        // attempt's, including the native revival policy held by its hub lease.
+        let repaired = std::mem::replace(&mut retry.result, original);
         retry.result.schema_retries = Some(1);
-        // Keep the public assignment stable; corrective prompt text is a
-        // transport detail, not a replacement for the user's original task.
-        retry.result.task = launch.display_task().to_string();
-        if let Some(iso) = previous.iso {
-            retry.result.preserved_worktrees.push(iso);
-        }
-        if retry.result.is_error {
-            retry.result.schema_valid = Some(false);
-            retry.result.validation_errors = Some(errors);
+        if repaired.is_error {
+            retry.result.status = repaired.status;
+            retry.result.is_error = true;
+            retry.result.error = Some(format!(
+                "Schema-only correction failed: {}",
+                repaired
+                    .error
+                    .as_deref()
+                    .unwrap_or("child execution failed")
+            ));
+            append_bounded_line(&mut retry.result.stderr, &repaired.stderr);
             return retry.defer(owner, false, update).await;
         }
+        retry.result.output = repaired.output;
         match validate_child_output(&retry.result.output, schema) {
             Ok(data) => {
                 retry.result.data = Some(data);
                 retry.result.schema_valid = Some(true);
+                retry.result.validation_errors = None;
             }
             Err(errors) => {
                 retry.result.schema_valid = Some(false);
@@ -493,16 +516,30 @@ impl ChildRunner {
         launch: &RevivalSpec,
         revived_from: Option<&str>,
         baseline: Option<&BaselineCapture>,
+        correction: Option<(Attempt, &Value)>,
     ) -> Attempt {
+        let correcting = correction.is_some();
         let cwd = self.task_cwd(&task);
-        let mut args = child_args(
-            agent,
-            self.role_model_spec.as_deref(),
-            launch.parent_model.as_ref(),
-            task.model_selection.as_ref(),
-            schema,
+        let args = correction.as_ref().map_or_else(
+            || {
+                child_args(
+                    agent,
+                    self.role_model_spec.as_deref(),
+                    launch.parent_model.as_ref(),
+                    task.model_selection.as_ref(),
+                    schema,
+                )
+            },
+            |(_, schema)| {
+                super::schema_correction_args(
+                    agent,
+                    self.role_model_spec.as_deref(),
+                    launch.parent_model.as_ref(),
+                    task.model_selection.as_ref(),
+                    schema,
+                )
+            },
         );
-        let prompt_snapshot = super::task_file::snapshot_prompt(&mut args, owner, self.deadline);
         // Every assignment uses the same private regular-file transport.
         // Inline instructions, predecessor output and corrective retries can
         // exceed argv limits just as captured taskFile instructions can.
@@ -517,20 +554,19 @@ impl ChildRunner {
         } else {
             super::task_file::stdin(&task.task, owner, self.deadline)
         };
-        let args = super::with_fallback_policy_args(args, task.fallback_policy.as_deref());
+        let mut args = super::with_fallback_policy_args(args, task.fallback_policy.as_deref());
         let policy = isolation_policy(&task);
-        let mut attempt = Attempt::new(
-            SubagentResult::starting(agent, task, step, &self.child_binary, &cwd, &args),
-            self.deadline,
-        );
-        attempt.result.task = launch.display_task().to_string();
-        let _prompt_snapshot = match prompt_snapshot {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                attempt.result.fail(error.to_string());
-                return attempt;
-            }
+        let mut result =
+            SubagentResult::starting(agent, task, step, &self.child_binary, &cwd, &args);
+        let mut attempt = if let Some((mut original, _)) = correction {
+            result.hub_id = original.result.hub_id.clone();
+            result.tools.clear();
+            original.result = result;
+            original
+        } else {
+            Attempt::new(result, self.deadline)
         };
+        attempt.result.task = launch.display_task().to_string();
         let stdin = match stdin {
             Ok(stdin) => stdin,
             Err(error) => {
@@ -538,7 +574,7 @@ impl ChildRunner {
                 return attempt;
             }
         };
-        if !check_budget(owner, self.deadline, &mut attempt.result) {
+        if !attempt.check(owner) {
             return attempt;
         }
         if let Some(budget) = &launch.cost_budget
@@ -573,22 +609,30 @@ impl ChildRunner {
         }
         // Tracking is a launch prerequisite, not optional telemetry. A failed
         // registration must never leave an unsteerable/uncontrollable child.
-        let hub_entry = match attempt.hub.register(
-            &agent.name,
-            &launch.task.task,
-            self.hub_kind,
-            launch.clone(),
-            revived_from,
-        ) {
-            Ok(entry) => entry,
-            Err(error) => {
-                attempt.result.fail(error.to_string());
+        let hub_entry = if correcting {
+            let Some(entry) = attempt.hub.correction_entry(&mut attempt.result) else {
                 return attempt;
+            };
+            entry
+        } else {
+            match attempt.hub.register(
+                &agent.name,
+                &launch.task.task,
+                self.hub_kind,
+                launch.clone(),
+                revived_from,
+            ) {
+                Ok(entry) => entry,
+                Err(error) => {
+                    attempt.result.fail(error.to_string());
+                    return attempt;
+                }
             }
         };
         attempt.result.hub_id = Some(hub_entry.id.clone());
-        if self.foreground {
-            let hold = crate::agent_hub::registry()
+        if self.foreground && !correcting {
+            let hold = self
+                .hub
                 .lock()
                 .map_err(|_| {
                     crate::error::Error::tool("subagent", "PI_SUBAGENT_HUB: registry is poisoned")
@@ -605,10 +649,10 @@ impl ChildRunner {
             }
         }
         emit_progress(update, &attempt.result);
-        if !check_budget(owner, self.deadline, &mut attempt.result) {
+        if !attempt.check(owner) {
             return attempt;
         }
-        if isolated {
+        if isolated && !correcting {
             let baseline = match baseline {
                 Some(Ok(baseline)) => baseline,
                 Some(Err(error)) => {
@@ -642,10 +686,56 @@ impl ChildRunner {
                 }
             }
         }
-        if !check_budget(owner, self.deadline, &mut attempt.result) {
+        if !attempt.check(owner) {
             return attempt;
         }
-        let messaging = attempt.result.tools.iter().any(|tool| tool == "hub");
+        // Only concrete paths in this captured worktree may be granted. The
+        // private transport outlives the child, including cancellation cleanup.
+        let workspace_transport = match launch
+            .workspace_roots
+            .as_ref()
+            .filter(|_| !correcting)
+            .map(|roots| {
+                roots.prepare(
+                    attempt.isolation.as_ref().map(|(handle, _)| handle),
+                    owner,
+                    self.deadline,
+                )
+            })
+            .transpose()
+        {
+            Ok(transport) => transport,
+            Err(error) => {
+                attempt.result.fail(error.to_string());
+                return attempt;
+            }
+        };
+        if let Some(transport) = &workspace_transport {
+            attempt.workspace_roots = Some(transport.lease.clone());
+            attempt.result.workspace_roots = Some(transport.metadata.clone());
+            if let Err(error) = transport.append_prompt(&mut args) {
+                attempt.result.fail(error.to_string());
+                return attempt;
+            }
+        }
+        let _prompt_snapshot =
+            match super::task_file::snapshot_prompt(&mut args, owner, self.deadline) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    attempt.result.fail(error.to_string());
+                    return attempt;
+                }
+            };
+        if let Some(transport) = &workspace_transport
+            && let Err(error) = transport.append_args(&mut args)
+        {
+            attempt.result.fail(error.to_string());
+            return attempt;
+        }
+        if !attempt.check(owner) {
+            return attempt;
+        }
+        let messaging = !correcting && attempt.result.tools.iter().any(|tool| tool == "hub");
         let hub_channel = if messaging || launch.cost_budget.is_some() {
             match crate::agent_hub::ipc::ChildChannel::bind(
                 &hub_entry.id,
@@ -681,8 +771,14 @@ impl ChildRunner {
                 "PI_SUBAGENT_DEPTH",
                 launch.depth.max(child_depth()).to_string(),
             )
-            .env("PI_SUBAGENT_STEER_FILE", &hub_entry.steer_path)
             .env("PI_SUBAGENT_RUN_ID", &hub_entry.id);
+        if correcting {
+            // Queued task steering belongs to the original execution, never
+            // to a pass that is permitted only to repair returned JSON data.
+            command.env_remove("PI_SUBAGENT_STEER_FILE");
+        } else {
+            command.env("PI_SUBAGENT_STEER_FILE", &hub_entry.steer_path);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt as _;
@@ -699,7 +795,7 @@ impl ChildRunner {
             }
         };
         // Check after callbacks and setup, immediately before dispatch.
-        if !check_budget(owner, self.deadline, &mut attempt.result) {
+        if !attempt.check(owner) {
             return attempt;
         }
         // Scope can change during host progress callbacks. Retain this policy
@@ -709,7 +805,7 @@ impl ChildRunner {
                 attempt.result.fail(error.to_string());
                 return attempt;
             }
-            if !check_budget(owner, self.deadline, &mut attempt.result) {
+            if !attempt.check(owner) {
                 return attempt;
             }
         }
@@ -733,10 +829,17 @@ impl ChildRunner {
         attempt.result.pid = Some(child.id());
         // Close the registration-to-spawn race. A kill observed after OS spawn
         // still owns a reaper and must not be announced as a new running task.
-        if !check_budget(owner, self.deadline, &mut attempt.result) {
+        if !attempt.check(owner) {
             return attempt;
         }
-        if !attempt.hub.mark_running(child.id(), &mut attempt.result) {
+        let activated = if correcting {
+            attempt
+                .hub
+                .mark_correction_running(child.id(), &mut attempt.result)
+        } else {
+            attempt.hub.mark_running(child.id(), &mut attempt.result)
+        };
+        if !activated {
             return attempt;
         }
         emit_progress(update, &attempt.result);
@@ -776,7 +879,7 @@ impl ChildRunner {
         };
         let mut protocol = protocol::ChildProtocol::default();
         loop {
-            if !check_budget(owner, self.deadline, &mut attempt.result) {
+            if !attempt.check(owner) {
                 child.terminate();
                 break;
             }
@@ -787,7 +890,7 @@ impl ChildRunner {
             pipes.drain(&mut protocol, &mut attempt.result, update);
             #[cfg(not(any(unix, windows)))]
             drain_child_frames(&rx, &mut protocol, &mut attempt.result, update);
-            if !check_budget(owner, self.deadline, &mut attempt.result) {
+            if !attempt.check(owner) {
                 // Invalid frames and expired budgets must stop the producer,
                 // including one that continues writing after agent_end.
                 child.terminate();
@@ -834,7 +937,7 @@ impl ChildRunner {
             self.deadline,
         )
         .await;
-        if check_budget(owner, self.deadline, &mut attempt.result) {
+        if attempt.check(owner) {
             if attempt.result.exit_code != Some(0) {
                 attempt.result.fail(format!(
                     "Child exited with code {}.",
@@ -892,6 +995,19 @@ fn check_budget(owner: &AgentCx, deadline: Deadline, result: &mut SubagentResult
     !result.is_error
 }
 
+fn check_workspace_roots(
+    roots: Option<&super::workspace::CapturedRoots>,
+    result: &mut SubagentResult,
+) -> bool {
+    if let Some(roots) = roots
+        && let Err(error) = roots.check()
+    {
+        result.fail(error.to_string());
+        return false;
+    }
+    true
+}
+
 #[allow(clippy::large_enum_variant)]
 enum PendingRun {
     Settled(SubagentResult),
@@ -921,17 +1037,24 @@ struct Attempt {
     hub: HubLease,
     deadline: Deadline,
     parent_wait: Option<Arc<crate::agent_hub::DependencyHold>>,
+    workspace_roots: Option<super::workspace::CapturedRoots>,
 }
 
 impl Attempt {
-    const fn new(result: SubagentResult, deadline: Deadline) -> Self {
+    fn new(result: SubagentResult, deadline: Deadline) -> Self {
         Self {
             result,
             isolation: None,
             hub: HubLease::empty(),
             deadline,
             parent_wait: None,
+            workspace_roots: None,
         }
+    }
+
+    fn check(&mut self, owner: &AgentCx) -> bool {
+        check_budget(owner, self.deadline, &mut self.result)
+            && check_workspace_roots(self.workspace_roots.as_ref(), &mut self.result)
     }
 
     async fn defer(
@@ -965,7 +1088,7 @@ impl Attempt {
         accepted: bool,
         update: Option<&UpdateCallback>,
     ) -> SubagentResult {
-        check_budget(owner, self.deadline, &mut self.result);
+        self.check(owner);
         let accepted = accepted
             && !self.result.is_error
             && matches!(self.result.status, SubagentStatus::Completed);
@@ -994,15 +1117,22 @@ impl Attempt {
                     // Recheck after snapshot collection, immediately before
                     // mutation dispatch. Once apply begins it is not rolled
                     // back or misreported merely because the clock advances.
-                    let in_budget = check_budget(owner, self.deadline, &mut self.result);
+                    let in_budget = self.check(owner);
                     if !in_budget {
                         outcome.apply_mode = "keep".to_string();
                     } else if mode == IsoApplyMode::Apply {
+                        let workspace_roots = self.workspace_roots.clone();
                         let applied = crate::worktree_iso::apply_to_parent_owned(
                             &handle,
                             &outcome.patch,
                             owner,
-                            || check_budget(owner, self.deadline, &mut self.result),
+                            || {
+                                check_budget(owner, self.deadline, &mut self.result)
+                                    && check_workspace_roots(
+                                        workspace_roots.as_ref(),
+                                        &mut self.result,
+                                    )
+                            },
                         )
                         .await;
                         match applied {
@@ -1245,8 +1375,9 @@ fn apply_child_frame(
         {
             match protocol.ingest(&line, &mut result.output) {
                 Ok(changed) => {
+                    let hub = crate::agent_hub::current_registry();
                     if let Some(id) = &result.hub_id
-                        && let Ok(mut registry) = crate::agent_hub::registry().lock()
+                        && let Ok(mut registry) = hub.lock()
                     {
                         registry.append_transcript(id, &line);
                     }

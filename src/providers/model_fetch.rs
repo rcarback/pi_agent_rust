@@ -33,14 +33,14 @@
 //! resource-exceeding local catalog data is rejected instead of being emitted
 //! as a misleading fallback.
 //!
-//! ## Extending to non-OpenAI endpoints
+//! ## Native endpoints
 //!
-//! Providers that do not speak `/v1/models` (e.g. Google Gemini's
-//! `/v1beta/models?key=…`, Vertex AI, Bedrock listing APIs, Anthropic's
-//! `x-api-key` + `anthropic-version` flavoured `/v1/models`) can be added by
-//! branching inside [`fetch_live_models`] on the canonical provider id and
-//! supplying a bespoke request builder + JSON shape parser.  Keep the cache
-//! key + fallback paths unchanged; only the network call shape varies.
+//! Anthropic and Gemini discovery follow their native Models APIs with the same
+//! API-key and OAuth credential conventions as inference. All pages share a
+//! single request deadline and size budget.
+
+mod anthropic;
+mod gemini;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(any(unix, windows))]
@@ -66,16 +66,16 @@ use crate::model::ThinkingLevel;
 use crate::models::FETCHED_MODELS_SCHEMA;
 use crate::models::{
     MAX_FETCHED_CATALOG_BYTES, MAX_FETCHED_MODEL_BYTES_PER_PROVIDER, MAX_FETCHED_MODEL_ID_BYTES,
-    MAX_FETCHED_MODELS_PER_PROVIDER, MAX_FETCHED_PROVIDER_ID_BYTES, ModelCatalogProviderConfig,
-    ModelRegistry, PersistedFetchedCatalog, PersistedFetchedModel, PersistedFetchedProvider,
-    PreparedModelCatalogProviderConfig, canonicalize_model_id_for_provider, default_models_path,
-    effective_model_catalog_api_key, ensure_model_catalog_persistence_access, fetched_models_path,
-    is_safe_model_catalog_identifier, model_catalog_provider_route_shape,
-    model_catalog_route_fingerprint, model_catalog_route_is_persistable, normalized_registry_key,
-    parse_persisted_fetched_catalog, prepare_model_catalog_provider_config,
-    validate_persisted_fetched_catalog,
+    MAX_FETCHED_MODELS_PER_PROVIDER, MAX_FETCHED_PROVIDER_ID_BYTES, FetchedModelCapabilities,
+    ModelCatalogProviderConfig, ModelRegistry, NativeModelCatalog, PersistedFetchedCatalog,
+    PersistedFetchedModel, PersistedFetchedProvider, PreparedModelCatalogProviderConfig,
+    canonicalize_model_id_for_provider, default_models_path, effective_model_catalog_api_key,
+    ensure_model_catalog_persistence_access, fetched_models_path, is_safe_model_catalog_identifier,
+    model_catalog_provider_route_shape, model_catalog_route_fingerprint,
+    model_catalog_route_is_persistable, normalized_registry_key, parse_persisted_fetched_catalog,
+    prepare_model_catalog_provider_config, validate_persisted_fetched_catalog,
 };
-use crate::provider::ServiceTier;
+use crate::provider::{InputType, ServiceTier};
 use crate::provider_metadata::{canonical_provider_id, provider_routing_defaults};
 use crate::providers::normalize_openai_base;
 
@@ -86,9 +86,12 @@ const MODEL_CACHE_MAX_ENTRIES: usize = 16;
 const MODEL_CACHE_MAX_MODEL_ID_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ADVERTISED_REASONING_LEVELS: usize = 32;
 const MAX_ADVERTISED_SERVICE_TIERS: usize = 32;
+const MAX_ADVERTISED_MODEL_TIERS: usize = 32;
+const MAX_ADVERTISED_INPUT_MODALITIES: usize = 8;
 
 type ReasoningCatalog = HashMap<String, DiscoveredReasoning>;
 type ServiceTierCatalog = HashMap<String, Vec<ServiceTier>>;
+type CapabilityCatalog = HashMap<String, FetchedModelCapabilities>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct DiscoveredReasoning {
@@ -102,6 +105,7 @@ struct DiscoveredModels {
     models: Vec<String>,
     reasoning_levels: ReasoningCatalog,
     service_tiers: ServiceTierCatalog,
+    capabilities: CapabilityCatalog,
 }
 
 impl From<Vec<String>> for DiscoveredModels {
@@ -110,6 +114,7 @@ impl From<Vec<String>> for DiscoveredModels {
             models,
             reasoning_levels: ReasoningCatalog::new(),
             service_tiers: ServiceTierCatalog::new(),
+            capabilities: CapabilityCatalog::new(),
         }
     }
 }
@@ -124,6 +129,7 @@ struct CacheEntry {
     models: Vec<String>,
     reasoning_levels: ReasoningCatalog,
     service_tiers: ServiceTierCatalog,
+    capabilities: CapabilityCatalog,
     fetched_at_unix_ms: u64,
     inserted: Instant,
 }
@@ -146,6 +152,7 @@ pub struct ProviderModelCatalog {
     models: Vec<String>,
     reasoning_levels: ReasoningCatalog,
     service_tiers: ServiceTierCatalog,
+    capabilities: CapabilityCatalog,
     source: ModelCatalogSource,
     route_fingerprint: Option<String>,
     route_persistable: bool,
@@ -177,6 +184,30 @@ impl ProviderModelCatalog {
     pub fn service_tiers(&self, model_id: &str) -> Option<&[ServiceTier]> {
         let (_, model_id) = normalized_registry_key(&self.provider, model_id);
         self.service_tiers.get(&model_id).map(Vec::as_slice)
+    }
+
+    /// Input types supported across the model's advertised routes, when known.
+    pub fn input_types(&self, model_id: &str) -> Option<&[InputType]> {
+        let (_, model_id) = normalized_registry_key(&self.provider, model_id);
+        self.capabilities.get(&model_id)?.input.as_deref()
+    }
+
+    /// Conservative context limit across the model's advertised routes.
+    pub fn context_window(&self, model_id: &str) -> Option<u32> {
+        let (_, model_id) = normalized_registry_key(&self.provider, model_id);
+        self.capabilities.get(&model_id)?.context_window
+    }
+
+    /// Conservative output limit across the model's advertised routes.
+    pub fn max_tokens(&self, model_id: &str) -> Option<u32> {
+        let (_, model_id) = normalized_registry_key(&self.provider, model_id);
+        self.capabilities.get(&model_id)?.max_tokens
+    }
+
+    /// Whether the catalog explicitly permits or forbids tool calls.
+    pub fn supports_tools(&self, model_id: &str) -> Option<bool> {
+        let (_, model_id) = normalized_registry_key(&self.provider, model_id);
+        self.capabilities.get(&model_id)?.supports_tools
     }
 
     /// Whether the catalog came from a live response, its verified cache, or
@@ -296,11 +327,12 @@ fn custom_authorization_header(route: &ModelCatalogProviderConfig) -> Option<&st
 fn cache_key(provider: &str, api_key: &str, route: &ModelCatalogProviderConfig) -> String {
     let mut hasher = Sha256::new();
     let route_fingerprint = model_catalog_route_fingerprint(provider, route);
-    let transmitted_api_key = if route.auth_header && custom_authorization_header(route).is_none() {
-        api_key.trim()
-    } else {
-        ""
-    };
+    let transmitted_api_key =
+        if route.needs_catalog_credential(NativeModelCatalog::for_route(provider, &route.api)) {
+            api_key.trim()
+        } else {
+            ""
+        };
     for component in [
         b"pi.models.fetch-cache.v1".as_slice(),
         route_fingerprint.as_bytes(),
@@ -386,6 +418,7 @@ fn cache_lookup(key: &str) -> Option<(DiscoveredModels, u64)> {
                 models: entry.models.clone(),
                 reasoning_levels: entry.reasoning_levels.clone(),
                 service_tiers: entry.service_tiers.clone(),
+                capabilities: entry.capabilities.clone(),
             },
             entry.fetched_at_unix_ms,
         )
@@ -402,6 +435,7 @@ fn catalog_bytes(
     models: &[String],
     reasoning_levels: &ReasoningCatalog,
     service_tiers: &ServiceTierCatalog,
+    capabilities: &CapabilityCatalog,
 ) -> usize {
     let reasoning_bytes =
         reasoning_levels
@@ -424,7 +458,7 @@ fn catalog_bytes(
                     }))
                     .saturating_add(std::mem::size_of::<Option<bool>>())
             });
-    service_tiers
+    let tier_bytes = service_tiers
         .iter()
         .fold(reasoning_bytes, |total, (id, tiers)| {
             total.saturating_add(id.len()).saturating_add(
@@ -432,7 +466,15 @@ fn catalog_bytes(
                     .len()
                     .saturating_mul(std::mem::size_of::<ServiceTier>()),
             )
-        })
+        });
+    capabilities.iter().fold(tier_bytes, |total, (id, metadata)| {
+        total
+            .saturating_add(id.len())
+            .saturating_add(std::mem::size_of::<FetchedModelCapabilities>())
+            .saturating_add(metadata.input.as_ref().map_or(0, |input| {
+                input.len().saturating_mul(std::mem::size_of::<InputType>())
+            }))
+    })
 }
 
 fn cache_store(key: String, catalog: impl Into<DiscoveredModels>, fetched_at_unix_ms: u64) {
@@ -440,8 +482,9 @@ fn cache_store(key: String, catalog: impl Into<DiscoveredModels>, fetched_at_uni
         models,
         reasoning_levels,
         service_tiers,
+        capabilities,
     } = catalog.into();
-    let incoming_bytes = catalog_bytes(&models, &reasoning_levels, &service_tiers);
+    let incoming_bytes = catalog_bytes(&models, &reasoning_levels, &service_tiers, &capabilities);
     if incoming_bytes > MODEL_CACHE_MAX_MODEL_ID_BYTES {
         return;
     }
@@ -458,6 +501,7 @@ fn cache_store(key: String, catalog: impl Into<DiscoveredModels>, fetched_at_uni
                     &entry.models,
                     &entry.reasoning_levels,
                     &entry.service_tiers,
+                    &entry.capabilities,
                 ))
             }) > MODEL_CACHE_MAX_MODEL_ID_BYTES
         {
@@ -480,6 +524,7 @@ fn cache_store(key: String, catalog: impl Into<DiscoveredModels>, fetched_at_uni
                 models,
                 reasoning_levels,
                 service_tiers,
+                capabilities,
                 fetched_at_unix_ms,
                 inserted: now,
             },
@@ -537,7 +582,7 @@ fn provider_model_catalog_route_is_configured_at_path(
     let Some((base_url, api)) = model_catalog_provider_route_shape(provider, models_path)? else {
         return Ok(false);
     };
-    Ok(openai_compat_models_url(&base_url, &api).is_some())
+    Ok(catalog_models_url(provider, &base_url, &api).is_some())
 }
 
 /// Resolve a provider's catalog route while leaving every unused credential
@@ -599,6 +644,7 @@ async fn fetch_provider_model_catalog_with_route(
             models: cached.models,
             reasoning_levels: cached.reasoning_levels,
             service_tiers: cached.service_tiers,
+            capabilities: cached.capabilities,
             source: ModelCatalogSource::Cache,
             route_fingerprint,
             route_persistable,
@@ -662,6 +708,7 @@ async fn refresh_provider_model_catalog_with_route(
         models: live.models,
         reasoning_levels: live.reasoning_levels,
         service_tiers: live.service_tiers,
+        capabilities: live.capabilities,
         source: ModelCatalogSource::Live,
         route_fingerprint: Some(route_fingerprint),
         route_persistable,
@@ -701,6 +748,7 @@ async fn fetch_and_cache(
                 models: live.models,
                 reasoning_levels: live.reasoning_levels,
                 service_tiers: live.service_tiers,
+                capabilities: live.capabilities,
                 source: ModelCatalogSource::Live,
                 route_fingerprint: route_fingerprint.map(ToString::to_string),
                 route_persistable: route.is_some_and(model_catalog_route_is_persistable),
@@ -717,6 +765,7 @@ async fn fetch_and_cache(
                 models: static_registry_models(provider)?,
                 reasoning_levels: ReasoningCatalog::new(),
                 service_tiers: ServiceTierCatalog::new(),
+                capabilities: CapabilityCatalog::new(),
                 source: ModelCatalogSource::StaticFallback,
                 route_fingerprint: None,
                 route_persistable: false,
@@ -734,6 +783,7 @@ async fn fetch_and_cache(
                 models: static_registry_models(provider)?,
                 reasoning_levels: ReasoningCatalog::new(),
                 service_tiers: ServiceTierCatalog::new(),
+                capabilities: CapabilityCatalog::new(),
                 source: ModelCatalogSource::StaticFallback,
                 route_fingerprint: None,
                 route_persistable: false,
@@ -894,6 +944,7 @@ where
         model_ids,
         reasoning_levels: &catalog.reasoning_levels,
         service_tiers: &catalog.service_tiers,
+        capabilities: &catalog.capabilities,
         route_fingerprint,
         fetched_at_unix_ms,
     };
@@ -908,19 +959,25 @@ struct CatalogPersistenceRequest<'a> {
     model_ids: Vec<String>,
     reasoning_levels: &'a ReasoningCatalog,
     service_tiers: &'a ServiceTierCatalog,
+    capabilities: &'a CapabilityCatalog,
     route_fingerprint: &'a str,
     fetched_at_unix_ms: u64,
 }
 
 fn merge_provider_catalog(
     mut catalog: PersistedFetchedCatalog,
-    provider: &str,
-    model_ids: Vec<String>,
-    reasoning_levels: &ReasoningCatalog,
-    service_tiers: &ServiceTierCatalog,
-    route_fingerprint: &str,
-    fetched_at_unix_ms: u64,
+    request: CatalogPersistenceRequest<'_>,
 ) -> Result<PersistedFetchedCatalog> {
+    let CatalogPersistenceRequest {
+        provider,
+        model_ids,
+        reasoning_levels,
+        service_tiers,
+        capabilities,
+        route_fingerprint,
+        fetched_at_unix_ms,
+        ..
+    } = request;
     let provider = canonical_provider_key(provider);
     catalog
         .providers
@@ -941,6 +998,9 @@ fn merge_provider_catalog(
                             .and_then(|metadata| metadata.effort_map.clone()),
                         reasoning_required: reasoning.and_then(|metadata| metadata.required),
                         service_tiers: service_tiers
+                            .get(&normalized_registry_key(&provider, &id).1)
+                            .cloned(),
+                        capabilities: capabilities
                             .get(&normalized_registry_key(&provider, &id).1)
                             .cloned(),
                         id,
@@ -1599,16 +1659,8 @@ where
     F: FnOnce(&Path) -> std::io::Result<()>,
     G: FnOnce(&Path) -> std::io::Result<()>,
 {
-    let CatalogPersistenceRequest {
-        path,
-        parent,
-        provider,
-        model_ids,
-        reasoning_levels,
-        service_tiers,
-        route_fingerprint,
-        fetched_at_unix_ms,
-    } = request;
+    let path = request.path;
+    let parent = request.parent;
     let context = open_unix_catalog_persistence_context(path, parent)?;
 
     let _process_guard = fetched_catalog_persist_lock()
@@ -1639,15 +1691,7 @@ where
         path,
         &context.access_context,
     )?;
-    let catalog = merge_provider_catalog(
-        catalog,
-        provider,
-        model_ids,
-        reasoning_levels,
-        service_tiers,
-        route_fingerprint,
-        fetched_at_unix_ms,
-    )?;
+    let catalog = merge_provider_catalog(catalog, request)?;
     let contents = serialize_persisted_catalog(&catalog)?;
     let mut temporary = create_and_write_unix_catalog_temp(&context, parent, &contents)?;
     let temporary_path = parent.join(&temporary.name);
@@ -1956,16 +2000,7 @@ where
     F: FnOnce(&Path) -> std::io::Result<()>,
     G: FnOnce(&Path) -> std::io::Result<()>,
 {
-    let CatalogPersistenceRequest {
-        path,
-        provider,
-        model_ids,
-        reasoning_levels,
-        service_tiers,
-        route_fingerprint,
-        fetched_at_unix_ms,
-        ..
-    } = request;
+    let path = request.path;
     let (operation_path, parent_guards) =
         open_or_create_windows_catalog_parent(path).map_err(|error| {
             Error::config(format!(
@@ -2008,15 +2043,7 @@ where
         ))
     })?;
     let (catalog, target_state) = read_persisted_catalog_windows(&operation_path)?;
-    let catalog = merge_provider_catalog(
-        catalog,
-        provider,
-        model_ids,
-        reasoning_levels,
-        service_tiers,
-        route_fingerprint,
-        fetched_at_unix_ms,
-    )?;
+    let catalog = merge_provider_catalog(catalog, request)?;
     let contents = serialize_persisted_catalog(&catalog)?;
     let parent = catalog_parent(&operation_path);
     let mut temporary = NamedTempFile::new_in(parent).map_err(|error| {
@@ -2078,16 +2105,8 @@ where
     F: FnOnce(&Path) -> std::io::Result<()>,
     G: FnOnce(&Path) -> std::io::Result<()>,
 {
-    let CatalogPersistenceRequest {
-        path,
-        parent,
-        provider,
-        model_ids,
-        reasoning_levels,
-        service_tiers,
-        route_fingerprint,
-        fetched_at_unix_ms,
-    } = request;
+    let path = request.path;
+    let parent = request.parent;
     std::fs::create_dir_all(parent).map_err(|error| {
         Error::config(format!(
             "Failed to create fetched model catalog directory {}: {error}",
@@ -2116,15 +2135,7 @@ where
             path.display()
         ))
     })?;
-    let catalog = merge_provider_catalog(
-        load_persisted_catalog(path)?,
-        provider,
-        model_ids,
-        reasoning_levels,
-        service_tiers,
-        route_fingerprint,
-        fetched_at_unix_ms,
-    )?;
+    let catalog = merge_provider_catalog(load_persisted_catalog(path)?, request)?;
     let contents = serialize_persisted_catalog(&catalog)?;
 
     let mut temporary = NamedTempFile::new_in(parent).map_err(|error| {
@@ -2174,7 +2185,7 @@ fn catalog_parent(path: &Path) -> &Path {
 /// JSON shape returned by an OpenAI-compatible `/v1/models` endpoint.
 #[derive(Debug, Deserialize)]
 struct OpenAiModelsResponse {
-    #[serde(deserialize_with = "deserialize_openai_model_rows")]
+    #[serde(deserialize_with = "deserialize_catalog_rows")]
     data: Vec<OpenAiModelRow>,
 }
 
@@ -2182,6 +2193,25 @@ struct OpenAiModelsResponse {
 struct OpenAiModelRow {
     #[serde(deserialize_with = "deserialize_live_model_id")]
     id: String,
+    // Morse's catalog includes image, audio and other non-chat endpoints. The
+    // generic OpenAI parser accepts arbitrary type metadata, but Morse model
+    // discovery must only expose IDs valid for Chat Completions.
+    #[serde(default, rename = "type")]
+    model_type: serde_json::Value,
+    #[serde(default)]
+    input_modalities: serde_json::Value,
+    #[serde(default)]
+    context_length: serde_json::Value,
+    #[serde(default)]
+    max_output_tokens: serde_json::Value,
+    #[serde(default)]
+    tools: serde_json::Value,
+    #[serde(default)]
+    tiers: serde_json::Value,
+    #[serde(default)]
+    reasoning_efforts: serde_json::Value,
+    #[serde(default)]
+    always_reasons: serde_json::Value,
     #[serde(default)]
     supported_reasoning_levels: serde_json::Value,
     #[serde(default)]
@@ -2195,6 +2225,54 @@ struct OpenAiModelRow {
 }
 
 impl OpenAiModelRow {
+    fn morse_capabilities(&self) -> FetchedModelCapabilities {
+        // Top-level Morse limits are maxima across privacy tiers, not limits
+        // every route can serve. Pi does not pin a tier, so keep the smallest
+        // advertised limits and the intersection of supported input types.
+        // Missing tier overrides inherit the model's input types. A malformed
+        // tier list cannot establish route-wide input or token capabilities.
+        let tiers: Option<&[serde_json::Value]> = match &self.tiers {
+            serde_json::Value::Null => Some(&[]),
+            serde_json::Value::Array(tiers)
+                if tiers.len() <= MAX_ADVERTISED_MODEL_TIERS
+                    && tiers.iter().all(serde_json::Value::is_object) =>
+            {
+                Some(tiers.as_slice())
+            }
+            _ => None,
+        };
+        let input = tiers.and_then(|tiers| {
+            let mut input = morse_input_types(&self.input_modalities)?;
+            for tier in tiers {
+                if let Some(advertised) = tier.get("input_modalities") {
+                    let supported = morse_input_types(advertised)?;
+                    input.retain(|kind| supported.contains(kind));
+                }
+            }
+            (!input.is_empty()).then_some(input)
+        });
+        let context_window = tiers.and_then(|tiers| {
+            morse_token_limit(&self.context_length, tiers, "context_tokens")
+        });
+        let mut max_tokens = tiers.and_then(|tiers| {
+            morse_token_limit(&self.max_output_tokens, tiers, "max_output_tokens")
+        });
+        if let (Some(context), Some(output)) = (context_window, max_tokens) {
+            // Some tier rows allow output up to the entire context; reserve
+            // room for input as Morse does in its top-level advertised limit.
+            max_tokens = context
+                .checked_sub(1)
+                .filter(|limit| *limit > 0)
+                .map(|limit| output.min(limit));
+        }
+        FetchedModelCapabilities {
+            input,
+            context_window,
+            max_tokens,
+            supports_tools: self.tools.as_bool(),
+        }
+    }
+
     fn service_tiers(&self) -> Option<Vec<ServiceTier>> {
         let advertised = self
             .metadata
@@ -2221,15 +2299,47 @@ impl OpenAiModelRow {
         (!tiers.is_empty() || advertised.is_empty()).then_some(tiers)
     }
 
-    fn reasoning_levels(&self) -> Option<DiscoveredReasoning> {
-        let advertised = self
-            .metadata
-            .get("supported_reasoning_levels")
-            .filter(|value| !value.is_null())
-            .unwrap_or(&self.supported_reasoning_levels)
-            .as_array()?;
+    fn reasoning_levels(&self, provider: &str) -> Option<DiscoveredReasoning> {
+        // Morse publishes reasoning_efforts at the top level, rather than the
+        // supported_reasoning_levels used by other compatible providers.
+        let is_morse = canonical_provider_id(provider) == Some("morse");
+        let advertised = if is_morse {
+            &self.reasoning_efforts
+        } else {
+            self.metadata
+                .get("supported_reasoning_levels")
+                .filter(|value| !value.is_null())
+                .unwrap_or(&self.supported_reasoning_levels)
+        }
+        .as_array()?;
         if advertised.len() > MAX_ADVERTISED_REASONING_LEVELS {
             return None;
+        }
+        if is_morse {
+            let always_reasons = match &self.always_reasons {
+                serde_json::Value::Null => false,
+                serde_json::Value::Bool(always_reasons) => *always_reasons,
+                _ => return None,
+            };
+            if advertised.is_empty() {
+                // An explicit empty effort array is evidence: either reasoning
+                // is always on with no effort control, or the model does not
+                // reason. Missing, malformed and all-unknown arrays are not.
+                return Some(DiscoveredReasoning {
+                    levels: if always_reasons {
+                        Vec::new()
+                    } else {
+                        vec![ThinkingLevel::Off]
+                    },
+                    effort_map: None,
+                    required: always_reasons.then_some(true),
+                });
+            }
+            if always_reasons {
+                // Morse defines fixed reasoning as having no accepted effort.
+                // Contradictory metadata cannot establish a selectable ladder.
+                return None;
+            }
         }
         let mut levels = Vec::new();
         for value in advertised {
@@ -2259,7 +2369,10 @@ impl OpenAiModelRow {
             .get("reasoning_effort_map")
             .filter(|value| !value.is_null())
             .unwrap_or(&self.reasoning_effort_map);
-        let effort_map = advertised_effort_map(raw_aliases, &levels);
+        let mut effort_map = advertised_effort_map(raw_aliases, &levels);
+        if is_morse {
+            add_morse_effort_aliases(&levels, &mut effort_map);
+        }
         let required = self
             .metadata
             .get("reasoning_required")
@@ -2275,6 +2388,86 @@ impl OpenAiModelRow {
             required,
         })
     }
+}
+
+fn add_morse_effort_aliases(
+    levels: &[ThinkingLevel],
+    aliases: &mut Option<BTreeMap<String, ThinkingLevel>>,
+) {
+    // The parser has sorted and deduplicated this ladder. Morse rounds an
+    // unsupported effort upward, capped at the highest advertised effort.
+    // Off remains governed by the ladder and reasoning_required; aliases
+    // never enable thinking for an Off request or target an Off-only model.
+    let Some(highest) = levels
+        .last()
+        .copied()
+        .filter(|level| *level != ThinkingLevel::Off)
+    else {
+        return;
+    };
+    for requested in [
+        ThinkingLevel::Minimal,
+        ThinkingLevel::Low,
+        ThinkingLevel::Medium,
+        ThinkingLevel::High,
+        ThinkingLevel::XHigh,
+        ThinkingLevel::Max,
+    ] {
+        if levels.contains(&requested) {
+            continue;
+        }
+        let target = levels
+            .iter()
+            .copied()
+            .find(|level| level.default_budget() >= requested.default_budget())
+            .unwrap_or(highest);
+        // Explicit advertised aliases retain authority over preset defaults.
+        aliases
+            .get_or_insert_with(BTreeMap::new)
+            .entry(requested.to_string())
+            .or_insert(target);
+    }
+}
+
+fn morse_input_types(value: &serde_json::Value) -> Option<Vec<InputType>> {
+    // Morse omits input_modalities for text-only models. Its chat API accepts
+    // text and image inputs; unfamiliar modalities must not enable media that
+    // this adapter cannot send.
+    if value.is_null() {
+        return Some(vec![InputType::Text]);
+    }
+    let advertised = value.as_array()?;
+    if advertised.len() > MAX_ADVERTISED_INPUT_MODALITIES
+        || !advertised.iter().any(|value| value.as_str() == Some("text"))
+    {
+        return None;
+    }
+    let mut input = vec![InputType::Text];
+    if advertised.iter().any(|value| value.as_str() == Some("image")) {
+        input.push(InputType::Image);
+    }
+    Some(input)
+}
+
+fn morse_token_limit(
+    advertised: &serde_json::Value,
+    tiers: &[serde_json::Value],
+    field: &str,
+) -> Option<u32> {
+    let positive_limit = |value: &serde_json::Value| {
+        value
+            .as_u64()
+            .and_then(|limit| u32::try_from(limit).ok())
+            .filter(|limit| *limit > 0)
+    };
+    let mut limit = positive_limit(advertised);
+    for tier in tiers {
+        // Every listed tier must supply a usable limit before we claim a
+        // limit safe across all of them. Do not skip a malformed route.
+        let tier_limit = positive_limit(tier.get(field)?)?;
+        limit = Some(limit.map_or(tier_limit, |limit| limit.min(tier_limit)));
+    }
+    limit
 }
 
 fn advertised_non_off_level(value: &str) -> Option<ThinkingLevel> {
@@ -2340,16 +2533,25 @@ where
     Ok(id.to_string())
 }
 
-fn deserialize_openai_model_rows<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Vec<OpenAiModelRow>, D::Error>
+trait CatalogRow {
+    fn model_id(&self) -> &str;
+}
+
+impl CatalogRow for OpenAiModelRow {
+    fn model_id(&self) -> &str {
+        &self.id
+    }
+}
+
+fn deserialize_catalog_rows<'de, D, Row>(deserializer: D) -> std::result::Result<Vec<Row>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    Row: Deserialize<'de> + CatalogRow,
 {
-    struct RowsVisitor;
+    struct RowsVisitor<Row>(std::marker::PhantomData<Row>);
 
-    impl<'de> Visitor<'de> for RowsVisitor {
-        type Value = Vec<OpenAiModelRow>;
+    impl<'de, Row: Deserialize<'de> + CatalogRow> Visitor<'de> for RowsVisitor<Row> {
+        type Value = Vec<Row>;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             formatter.write_str("a bounded sequence of provider model rows")
@@ -2365,14 +2567,14 @@ where
                     .min(MAX_FETCHED_MODELS_PER_PROVIDER),
             );
             let mut total_bytes = 0usize;
-            while let Some(model) = rows.next_element::<OpenAiModelRow>()? {
+            while let Some(model) = rows.next_element::<Row>()? {
                 if models.len() >= MAX_FETCHED_MODELS_PER_PROVIDER {
                     return Err(serde::de::Error::custom(format!(
                         "more than {MAX_FETCHED_MODELS_PER_PROVIDER} raw model rows"
                     )));
                 }
                 total_bytes = total_bytes
-                    .checked_add(model.id.len())
+                    .checked_add(model.model_id().len())
                     .ok_or_else(|| serde::de::Error::custom("provider model-ID size overflow"))?;
                 if total_bytes > MAX_FETCHED_MODEL_BYTES_PER_PROVIDER {
                     return Err(serde::de::Error::custom(format!(
@@ -2385,7 +2587,33 @@ where
         }
     }
 
-    deserializer.deserialize_seq(RowsVisitor)
+    deserializer.deserialize_seq(RowsVisitor(std::marker::PhantomData))
+}
+
+/// Morse exposes a public catalog at its built-in endpoint and an
+/// account-specific view when authenticated. Custom routes keep their
+/// configured authentication contract.
+fn catalog_bearer_token<'a>(
+    provider: &str,
+    api_key: &'a str,
+    route: &ModelCatalogProviderConfig,
+) -> Result<Option<&'a str>> {
+    if !route.auth_header || custom_authorization_header(route).is_some() {
+        return Ok(None);
+    }
+    if !api_key.trim().is_empty() {
+        return Ok(Some(api_key.trim()));
+    }
+    if provider.eq_ignore_ascii_case("morse")
+        && provider_routing_defaults("morse").is_some_and(|defaults| {
+            defaults.base_url == route.base_url && defaults.api == route.api
+        })
+    {
+        return Ok(None);
+    }
+    Err(Error::api(
+        "no api_key supplied; skipping live provider model fetch",
+    ))
 }
 
 async fn fetch_live_models(
@@ -2395,43 +2623,36 @@ async fn fetch_live_models(
 ) -> Result<DiscoveredModels> {
     let provider = validate_provider_id(provider)?;
     validate_route_headers(route)?;
-    let custom_authorization = custom_authorization_header(route);
-
-    if route.auth_header && custom_authorization.is_none() && api_key.trim().is_empty() {
-        return Err(Error::api(
-            "no api_key supplied; skipping live provider model fetch",
-        ));
-    }
-
-    let url = openai_compat_models_url(&route.base_url, &route.api).ok_or_else(|| {
+    let url = catalog_models_url(provider, &route.base_url, &route.api).ok_or_else(|| {
         Error::api(format!(
-            "provider {provider:?} is not configured with an OpenAI-compatible model catalog endpoint"
+            "provider {provider:?} has no supported model catalog endpoint"
         ))
     })?;
-
     let client = Client::new();
-    let mut request = client.get(&url).header("Accept", "application/json");
-    if route.auth_header && custom_authorization.is_none() {
-        request = request.try_header("Authorization", format!("Bearer {}", api_key.trim()))?;
-    }
-    for (name, value) in sorted_route_headers(route) {
-        if name.eq_ignore_ascii_case("Authorization") && value.trim().is_empty() {
-            continue;
+    let fetch = async {
+        if let Some(native) = NativeModelCatalog::for_route(provider, &route.api) {
+            return fetch_native_pages(native, &client, provider, api_key, route, &url).await;
         }
-        request = request.try_header(name, value)?;
-    }
-
-    let request_and_body = async move {
-        let response = request.send().await?;
-        let status = response.status();
-        let body = response.bytes_limited(MAX_FETCHED_CATALOG_BYTES).await?;
-        Ok::<_, Error>((status, body))
+        let mut request = client.get(&url).header("Accept", "application/json");
+        if let Some(token) = catalog_bearer_token(provider, api_key, route)? {
+            request = request.try_header("Authorization", format!("Bearer {token}"))?;
+        }
+        let body = read_catalog_page(
+            request,
+            provider,
+            api_key,
+            route,
+            &url,
+            MAX_FETCHED_CATALOG_BYTES,
+        )
+        .await?;
+        parse_openai_model_catalog(provider, decode_model_catalog_body(provider, &body)?)
     };
-    let result = if let Some(timeout) = effective_default_request_timeout(&url) {
+    if let Some(timeout) = effective_default_request_timeout(&url) {
         asupersync::time::timeout(
             asupersync::time::wall_now(),
             timeout,
-            Box::pin(request_and_body),
+            Box::pin(fetch),
         )
         .await
         .map_err(|_| {
@@ -2440,11 +2661,117 @@ async fn fetch_live_models(
             ))
         })?
     } else {
-        request_and_body.await
+        fetch.await
+    }
+}
+
+struct NativeCatalogPage {
+    models: Vec<String>,
+    cursor: Option<String>,
+    raw_count: usize,
+    raw_id_bytes: usize,
+}
+
+impl NativeCatalogPage {
+    fn from_rows<Row: CatalogRow>(
+        rows: Vec<Row>,
+        cursor: Option<String>,
+        eligible_id: impl Fn(Row) -> Option<String>,
+    ) -> Self {
+        Self {
+            raw_count: rows.len(),
+            raw_id_bytes: rows.iter().map(|row| row.model_id().len()).sum(),
+            models: rows.into_iter().filter_map(eligible_id).collect(),
+            cursor,
+        }
+    }
+}
+
+async fn fetch_native_pages(
+    native: NativeModelCatalog,
+    client: &Client,
+    provider: &str,
+    api_key: &str,
+    route: &ModelCatalogProviderConfig,
+    url: &str,
+) -> Result<DiscoveredModels> {
+    let mut base =
+        url::Url::parse(url).map_err(|_| Error::api("invalid native model catalog URL"))?;
+    let (page_size, cursor_key) = match native {
+        NativeModelCatalog::Anthropic => ("limit", "after_id"),
+        NativeModelCatalog::Gemini => ("pageSize", "pageToken"),
     };
-    let (status, body) = result?;
-    let body = decode_model_catalog_body(provider, &body)?;
+    base.query_pairs_mut().append_pair(page_size, "1000");
+    let mut next = base.clone();
+    let mut cursors = HashSet::new();
+    let mut ids = Vec::new();
+    let mut row_count = 0;
+    let mut id_bytes = 0;
+    let mut bytes_left = MAX_FETCHED_CATALOG_BYTES;
+    for _ in 0..64 {
+        let request = match native {
+            NativeModelCatalog::Anthropic => {
+                anthropic::catalog_request(client, &next, provider, api_key, route)?
+            }
+            NativeModelCatalog::Gemini => gemini::catalog_request(client, &next, api_key, route)?,
+        };
+        let body =
+            read_catalog_page(request, provider, api_key, route, next.as_str(), bytes_left).await?;
+        bytes_left -= body.len();
+        let body = decode_model_catalog_body(provider, &body)?;
+        let page = match native {
+            NativeModelCatalog::Anthropic => anthropic::parse_page(body)?,
+            NativeModelCatalog::Gemini => gemini::parse_page(body)?,
+        };
+        row_count += page.raw_count;
+        id_bytes += page.raw_id_bytes;
+        if row_count > MAX_FETCHED_MODELS_PER_PROVIDER
+            || id_bytes > MAX_FETCHED_MODEL_BYTES_PER_PROVIDER
+        {
+            return Err(Error::api(format!(
+                "{provider} model catalog exceeds the model-ID budget"
+            )));
+        }
+        ids.extend(page.models);
+        let Some(cursor) = page.cursor else {
+            return Ok(normalize_model_ids(provider, ids)?.into());
+        };
+        if !cursors.insert(cursor.clone()) {
+            return Err(Error::api(format!(
+                "{provider} model catalog repeated a pagination cursor"
+            )));
+        }
+        next = base.clone();
+        next.query_pairs_mut().append_pair(cursor_key, &cursor);
+    }
+    Err(Error::api(format!(
+        "{provider} model catalog exceeds the pagination limit"
+    )))
+}
+
+async fn read_catalog_page(
+    mut request: crate::http::client::RequestBuilder<'_>,
+    provider: &str,
+    api_key: &str,
+    route: &ModelCatalogProviderConfig,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    for (name, value) in sorted_route_headers(route) {
+        if value.trim().is_empty()
+            && (name.eq_ignore_ascii_case("Authorization")
+                || NativeModelCatalog::for_route(provider, &route.api)
+                    .is_some_and(|protocol| name.eq_ignore_ascii_case(protocol.key_header())))
+        {
+            continue;
+        }
+        request = request.try_header(name, value)?;
+    }
+    let response = request.send().await?;
+    let status = response.status();
+    let body = response.bytes_limited(max_bytes).await?;
     if !(200..300).contains(&status) {
+        let body = decode_model_catalog_body(provider, &body)?;
         let mut secrets = route
             .headers
             .values()
@@ -2453,13 +2780,13 @@ async fn fetch_live_models(
         secrets.push(api_key);
         let may_include_body =
             model_catalog_error_body_is_credential_free(provider, api_key, route);
-        let snippet = response_error_snippet(&url, body, &secrets, may_include_body);
+        let snippet = response_error_snippet(url, body, &secrets, may_include_body);
         return Err(Error::api(format!(
             "provider {provider:?} returned HTTP {status} from its model catalog endpoint: {snippet}"
         )));
     }
 
-    parse_openai_model_catalog(provider, body)
+    Ok(body)
 }
 
 fn parse_openai_model_catalog(provider: &str, body: &str) -> Result<DiscoveredModels> {
@@ -2475,15 +2802,25 @@ fn parse_openai_model_catalog(provider: &str, body: &str) -> Result<DiscoveredMo
         ))
     })?;
 
-    let models = normalize_model_ids(provider, parsed.data.iter().map(|row| row.id.clone()))
-        .map_err(|error| {
+    // Morse's /v1/models covers non-chat APIs too (image, search, speech,
+    // etc.). Only "chat" IDs can be used with Pi's Chat Completions route.
+    // Missing/unknown types fail closed for Morse; other providers retain
+    // their existing generic OpenAI catalog behavior.
+    let is_morse = canonical_provider_id(provider) == Some("morse");
+    let rows: Vec<_> = parsed
+        .data
+        .iter()
+        .filter(|row| !is_morse || row.model_type.as_str() == Some("chat"))
+        .collect();
+    let models =
+        normalize_model_ids(provider, rows.iter().map(|row| row.id.clone())).map_err(|error| {
             Error::api(format!(
                 "invalid /v1/models catalog for {provider:?}: {error}"
             ))
         })?;
     let mut tier_rows: HashMap<String, Option<Vec<ServiceTier>>> = HashMap::new();
     let mut conflicting_tier_ids = HashSet::new();
-    for row in &parsed.data {
+    for row in &rows {
         let (_, id) = normalized_registry_key(provider, &row.id);
         let tiers = row.service_tiers();
         if let Some(existing) = tier_rows.get(&id) {
@@ -2499,10 +2836,15 @@ fn parse_openai_model_catalog(provider: &str, body: &str) -> Result<DiscoveredMo
         .filter(|(id, _)| !conflicting_tier_ids.contains(id))
         .filter_map(|(id, tiers)| tiers.map(|tiers| (id, tiers)))
         .collect();
+    let capabilities = if is_morse {
+        morse_catalog_capabilities(provider, &rows)
+    } else {
+        CapabilityCatalog::new()
+    };
     let mut reasoning_levels = ReasoningCatalog::new();
     let mut conflicting_ids = HashSet::new();
-    for row in parsed.data {
-        let Some(levels) = row.reasoning_levels() else {
+    for row in rows {
+        let Some(levels) = row.reasoning_levels(provider) else {
             continue;
         };
         let (_, id) = normalized_registry_key(provider, &row.id);
@@ -2523,7 +2865,30 @@ fn parse_openai_model_catalog(provider: &str, body: &str) -> Result<DiscoveredMo
         models,
         reasoning_levels,
         service_tiers,
+        capabilities,
     })
+}
+
+fn morse_catalog_capabilities(provider: &str, rows: &[&OpenAiModelRow]) -> CapabilityCatalog {
+    let mut capabilities = CapabilityCatalog::new();
+    let mut conflicting_ids = HashSet::new();
+    for row in rows {
+        let (_, id) = normalized_registry_key(provider, &row.id);
+        if conflicting_ids.contains(&id) {
+            continue;
+        }
+        let advertised = row.morse_capabilities();
+        if capabilities
+            .get(&id)
+            .is_some_and(|existing| existing != &advertised)
+        {
+            capabilities.remove(&id);
+            conflicting_ids.insert(id);
+        } else {
+            capabilities.insert(id, advertised);
+        }
+    }
+    capabilities
 }
 
 fn decode_model_catalog_body<'a>(provider: &str, body: &'a [u8]) -> Result<&'a str> {
@@ -2606,6 +2971,16 @@ fn model_catalog_error_body_is_credential_free(
         })
 }
 
+fn catalog_models_url(provider: &str, base_url: &str, api: &str) -> Option<String> {
+    match NativeModelCatalog::for_route(provider, api) {
+        Some(NativeModelCatalog::Anthropic) => {
+            anthropic::models_url(base_url).map(|url| url.to_string())
+        }
+        Some(NativeModelCatalog::Gemini) => gemini::models_url(base_url).map(|url| url.to_string()),
+        None => openai_compat_models_url(base_url, api),
+    }
+}
+
 /// Derive an OpenAI-compatible `/v1/models` URL from a provider's routing
 /// defaults.  Returns `None` for endpoints whose `base_url` does not look
 /// like an OpenAI-compatible root (e.g. Anthropic's `…/v1/messages` or
@@ -2658,6 +3033,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn morse_catalog_allows_public_and_account_specific_discovery() {
+        let mut route = built_in_route("morse");
+        assert!(
+            route.auth_header,
+            "inference still needs a bearer credential"
+        );
+        assert_eq!(
+            openai_compat_models_url(&route.base_url, &route.api).as_deref(),
+            Some("https://inference.trymorse.ai/v1/models")
+        );
+        assert_eq!(catalog_bearer_token("morse", "", &route).unwrap(), None);
+        assert_eq!(
+            catalog_bearer_token("MORSE", " account-key ", &route).unwrap(),
+            Some("account-key")
+        );
+        route.base_url = "https://custom.example/v1".to_string();
+        assert!(catalog_bearer_token("morse", "", &route).is_err());
+        route
+            .headers
+            .insert("Authorization".to_string(), "custom".to_string());
+        assert_eq!(catalog_bearer_token("morse", "", &route).unwrap(), None);
+    }
+
     fn test_catalog_route(base_url: &str) -> ModelCatalogProviderConfig {
         ModelCatalogProviderConfig {
             base_url: base_url.to_string(),
@@ -2679,6 +3078,7 @@ mod tests {
             reasoning_levels: ReasoningCatalog::new(),
             source: ModelCatalogSource::Live,
             service_tiers: ServiceTierCatalog::new(),
+            capabilities: CapabilityCatalog::new(),
             route_fingerprint: Some(model_catalog_route_fingerprint(provider, route)),
             route_persistable: model_catalog_route_is_persistable(route),
             fetched_at_unix_ms: Some(1_800_000_000_000),
@@ -2762,6 +3162,143 @@ mod tests {
             },
         ))
         .expect("serialize actual provider request")
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Verify one catalog through network, cache, disk and requests.
+    fn morse_capabilities_survive_cache_persistence_and_provider_requests() {
+        let _guard = cache_test_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        clear_model_cache();
+        let (base_url, server) = serve_model_catalog(
+            r#"{"data":[
+                {"id":"vision-chat","type":"chat","input_modalities":["text","image"],
+                 "context_length":1048576,"max_output_tokens":131072,
+                 "tiers":[{"context_tokens":262144,"max_output_tokens":32768}],
+                 "reasoning_efforts":["none","low","high"]},
+                {"id":"small-chat","type":"chat","context_length":32768,
+                 "max_output_tokens":8192,"tools":false}
+            ]}"#,
+        );
+        let route = test_catalog_route(&base_url);
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let live = runtime
+            .block_on(refresh_provider_model_catalog_with_route(
+                "morse",
+                "",
+                route.clone(),
+            ))
+            .expect("catalog from local HTTP fixture");
+        server.join().expect("catalog server");
+        assert_eq!(live.source(), ModelCatalogSource::Live);
+        assert_eq!(
+            live.input_types("VISION-CHAT"),
+            Some([InputType::Text, InputType::Image].as_slice())
+        );
+        assert_eq!(live.context_window("vision-chat"), Some(262144));
+        assert_eq!(live.max_tokens("vision-chat"), Some(32768));
+        assert_eq!(live.max_tokens("small-chat"), Some(8192));
+        assert_eq!(live.supports_tools("SMALL-CHAT"), Some(false));
+        let warm = runtime
+            .block_on(fetch_provider_model_catalog_with_route(
+                "morse",
+                "",
+                Some(route),
+            ))
+            .expect("cached catalog after fixture server stopped");
+        assert_eq!(warm.source(), ModelCatalogSource::Cache);
+        assert_eq!(warm.capabilities, live.capabilities);
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("models.json");
+        let manual = serde_json::json!({"providers":{"morse":{
+            "api":"openai-completions", "baseUrl":base_url, "authHeader":false
+        }}})
+        .to_string();
+        std::fs::write(&path, &manual).expect("write local fixture route");
+        let persisted = persist_provider_model_catalog(&path, &warm).expect("persist capabilities");
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(persisted).expect("read catalog"))
+                .expect("generated JSON");
+        assert_eq!(
+            saved["providers"]["morse"]["models"][0]["capabilities"],
+            serde_json::json!({"input":["text"],"contextWindow":32768,
+                               "maxTokens":8192,"supportsTools":false})
+        );
+        clear_model_cache();
+        let registry = ModelRegistry::load_with_credential_resolver(Some(path.clone()), |_| None);
+        assert!(registry.error().is_none(), "{:?}", registry.error());
+        let vision = registry
+            .find("morse", "vision-chat")
+            .expect("persisted vision model");
+        assert_eq!(vision.model.input, vec![InputType::Text, InputType::Image]);
+        assert_eq!(vision.model.context_window, 262144);
+        assert_eq!(
+            vision.model.max_tokens, 16384,
+            "a larger discovered limit must not increase the default request budget"
+        );
+        let small = registry
+            .find("morse", "small-chat")
+            .expect("persisted small model");
+        assert_eq!(small.model.input, vec![InputType::Text]);
+        assert_eq!(small.model.context_window, 32768);
+        assert_eq!(small.model.max_tokens, 8192);
+
+        for entry in [&vision, &small] {
+            let mut content = vec![crate::model::ContentBlock::Text(
+                crate::model::TextContent::new("Describe this input"),
+            )];
+            if entry.model.input.contains(&InputType::Image) {
+                content.push(crate::model::ContentBlock::Image(
+                    crate::model::ImageContent {
+                        data: "iVBORw0KGgo=".to_string(),
+                        mime_type: "image/png".to_string(),
+                    },
+                ));
+            }
+            let context = crate::provider::Context {
+                system_prompt: None,
+                messages: vec![crate::model::Message::User(crate::model::UserMessage {
+                    content: crate::model::UserContent::Blocks(content),
+                    timestamp: 0,
+                })]
+                .into(),
+                tools: vec![crate::provider::ToolDef {
+                    name: "read".to_string(),
+                    description: "Read a file".to_string(),
+                    parameters: serde_json::json!({"type":"object"}),
+                }]
+                .into(),
+            };
+            let provider = crate::providers::openai::OpenAIProvider::new(&entry.model.id)
+                .with_provider_name(&entry.model.provider)
+                .with_base_url(&entry.model.base_url)
+                .with_reasoning(entry.model.reasoning)
+                .with_compat(entry.compat.clone());
+            let body = serde_json::to_value(provider.build_request(
+                &context,
+                &crate::provider::StreamOptions {
+                    max_tokens: Some(entry.model.max_tokens),
+                    thinking_level: Some(entry.clamp_thinking_level(ThinkingLevel::Off)),
+                    ..crate::provider::StreamOptions::default()
+                },
+            ))
+            .expect("request uses persisted model capabilities");
+            assert_eq!(body["max_tokens"], entry.model.max_tokens);
+            if entry.model.id == "vision-chat" {
+                assert_eq!(body["tools"][0]["function"]["name"], "read");
+                assert_eq!(body["messages"][0]["content"][1]["type"], "image_url");
+                assert_eq!(body["reasoning_effort"], "none");
+            } else {
+                assert!(body.get("tools").is_none());
+                assert!(body.get("tool_choice").is_none());
+                assert!(body.get("parallel_tool_calls").is_none());
+            }
+        }
+        assert_eq!(std::fs::read_to_string(path).expect("manual config"), manual);
     }
 
     #[test]
@@ -3370,6 +3907,34 @@ mod tests {
 
     #[test]
     fn cache_key_canonicalizes_providers_and_isolates_credentials() {
+        let mut google = built_in_route("google");
+        assert_eq!(
+            cache_key("google", "one", &google),
+            cache_key("gemini", "one", &google)
+        );
+        assert_ne!(
+            cache_key("google", "one", &google),
+            cache_key("google", "two", &google)
+        );
+        google
+            .headers
+            .insert("X-Goog-Api-Key".to_owned(), "custom-key".to_owned());
+        assert_eq!(
+            cache_key("google", "one", &google),
+            cache_key("google", "two", &google)
+        );
+        let mut native = built_in_route("anthropic");
+        assert_ne!(
+            cache_key("anthropic", "account-a", &native),
+            cache_key("anthropic", "account-b", &native)
+        );
+        native
+            .headers
+            .insert("X-Api-Key".to_string(), "route-owned".to_string());
+        assert_eq!(
+            cache_key("anthropic", "account-a", &native),
+            cache_key("anthropic", "account-b", &native)
+        );
         let openai = built_in_route("openai");
         let first = cache_key("OpenAI", "credential-a", &openai);
         assert_eq!(first, cache_key("openai", "credential-a", &openai));
@@ -3583,6 +4148,7 @@ mod tests {
                         models: vec!["stale-model".to_string()],
                         reasoning_levels: ReasoningCatalog::new(),
                         service_tiers: ServiceTierCatalog::new(),
+                        capabilities: CapabilityCatalog::new(),
                         fetched_at_unix_ms: 1,
                         inserted: expired_at,
                     },
@@ -3660,6 +4226,13 @@ mod tests {
                         one_mebibyte.clone(),
                         vec![ServiceTier::Ultrafast],
                     )]),
+                    capabilities: CapabilityCatalog::from([(
+                        one_mebibyte.clone(),
+                        FetchedModelCapabilities {
+                            input: Some(vec![InputType::Text, InputType::Image]),
+                            ..FetchedModelCapabilities::default()
+                        },
+                    )]),
                 },
                 4,
             );
@@ -3670,14 +4243,19 @@ mod tests {
         let retained_bytes = guard
             .values()
             .map(|entry| {
-                catalog_bytes(&entry.models, &entry.reasoning_levels, &entry.service_tiers)
+                catalog_bytes(
+                    &entry.models,
+                    &entry.reasoning_levels,
+                    &entry.service_tiers,
+                    &entry.capabilities,
+                )
             })
             .sum::<usize>();
         assert!(retained_bytes <= MODEL_CACHE_MAX_MODEL_ID_BYTES);
         assert_eq!(
             guard.len(),
-            2,
-            "reasoning and service-tier metadata must count against the byte budget"
+            1,
+            "reasoning, service-tier and capability metadata must count against the byte budget"
         );
         assert!(guard.contains_key("byte-budget-09"));
         drop(guard);
@@ -3972,6 +4550,539 @@ mod tests {
         )
         .expect_err("duplicate response keys must not select an attacker-controlled value");
         assert!(error.to_string().contains("duplicate field"), "{error}");
+    }
+
+    #[test]
+    fn morse_empty_efforts_distinguish_fixed_nonreasoning_and_unknown_models() {
+        let body = r#"{"data":[
+            {"id":"fixed","type":"chat","reasoning_efforts":[],"always_reasons":true},
+            {"id":"plain","type":"chat","reasoning_efforts":[]},
+            {"id":"explicit-false","type":"chat","reasoning_efforts":[],"always_reasons":false},
+            {"id":"missing","type":"chat"},
+            {"id":"missing-efforts","type":"chat","always_reasons":true},
+            {"id":"malformed-efforts","type":"chat","reasoning_efforts":"high"},
+            {"id":"malformed-fixed","type":"chat","reasoning_efforts":[],"always_reasons":"true"},
+            {"id":"unknown-efforts","type":"chat","reasoning_efforts":["future",42]},
+            {"id":"contradictory","type":"chat","reasoning_efforts":["high"],"always_reasons":true},
+            {"id":"generic","type":"chat","reasoning_efforts":[],"always_reasons":true,
+             "supported_reasoning_levels":["high"]},
+            {"id":"nonchat","type":"image","reasoning_efforts":[],"always_reasons":true}
+        ]}"#;
+        let parsed = parse_openai_model_catalog("morse", body).expect("Morse catalog");
+        for id in ["fixed", "generic"] {
+            let metadata = &parsed.reasoning_levels[id];
+            assert!(metadata.levels.is_empty(), "{id}");
+            assert_eq!(metadata.required, Some(true), "{id}");
+            assert!(metadata.effort_map.is_none(), "{id}");
+        }
+        for id in ["plain", "explicit-false"] {
+            assert_eq!(parsed.reasoning_levels[id].levels, vec![ThinkingLevel::Off]);
+            assert_eq!(parsed.reasoning_levels[id].required, None);
+        }
+        for id in [
+            "missing", "missing-efforts", "malformed-efforts", "malformed-fixed",
+            "unknown-efforts", "contradictory", "nonchat",
+        ] {
+            assert!(!parsed.reasoning_levels.contains_key(id), "{id}");
+        }
+
+        let generic = parse_openai_model_catalog("relay", body).expect("generic catalog");
+        assert_eq!(generic.reasoning_levels.len(), 1);
+        assert_eq!(generic.reasoning_levels["generic"].levels, vec![ThinkingLevel::High]);
+        assert_eq!(generic.reasoning_levels["generic"].required, None);
+
+        let mut conflicting = vec![
+            serde_json::json!({"id":"model","type":"chat","reasoning_efforts":[],"always_reasons":true}),
+            serde_json::json!({"id":"MODEL","type":"chat","reasoning_efforts":[]}),
+            serde_json::json!({"id":"Model","type":"chat","reasoning_efforts":[],"always_reasons":true}),
+        ];
+        for _ in 0..2 {
+            let body = serde_json::json!({"data":conflicting}).to_string();
+            let parsed = parse_openai_model_catalog("morse", &body).expect("duplicate rows");
+            assert_eq!(parsed.models, vec!["model"]);
+            assert!(parsed.reasoning_levels.is_empty());
+            conflicting.reverse();
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // One capability travels through cache, disk, controls and wire.
+    fn morse_fixed_reasoning_survives_cache_disk_requests_and_manual_overrides() {
+        let _guard = cache_test_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        clear_model_cache();
+        let (base_url, server) = serve_model_catalog(
+            r#"{"data":[
+                {"id":"amazon/ergo-1.0","type":"chat","reasoning_efforts":[],"always_reasons":true},
+                {"id":"qwen/qwen3-coder","type":"chat","reasoning_efforts":[]},
+                {"id":"unknown-chat","type":"chat"}
+            ]}"#,
+        );
+        let route = test_catalog_route(&base_url);
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let live = runtime
+            .block_on(refresh_provider_model_catalog_with_route("morse", "", route.clone()))
+            .expect("local fixture catalog");
+        server.join().expect("catalog server");
+        assert_eq!(live.source(), ModelCatalogSource::Live);
+        assert_eq!(live.reasoning_levels("AMAZON/ERGO-1.0"), Some([].as_slice()));
+        assert_eq!(live.reasoning_levels["amazon/ergo-1.0"].required, Some(true));
+        assert_eq!(
+            live.reasoning_levels("qwen/qwen3-coder"),
+            Some([ThinkingLevel::Off].as_slice())
+        );
+        assert_eq!(live.reasoning_levels("unknown-chat"), None);
+        let warm = runtime
+            .block_on(fetch_provider_model_catalog_with_route("morse", "", Some(route)))
+            .expect("cache after fixture server closed");
+        assert_eq!(warm.source(), ModelCatalogSource::Cache);
+        assert_eq!(warm.reasoning_levels, live.reasoning_levels);
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let models_path = directory.path().join("models.json");
+        let manual = serde_json::json!({"providers":{"morse":{
+            "api":"openai-completions", "baseUrl":base_url, "authHeader":false
+        }}});
+        std::fs::write(&models_path, manual.to_string()).expect("write local route");
+        let persisted_path = persist_provider_model_catalog(&models_path, &warm)
+            .expect("persist fixed reasoning");
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(persisted_path).expect("read generated catalog"))
+                .expect("generated JSON");
+        let rows = saved["providers"]["morse"]["models"].as_array().expect("models");
+        let fixed = rows.iter().find(|row| row["id"] == "amazon/ergo-1.0").expect("fixed row");
+        assert_eq!(fixed["reasoningLevels"], serde_json::json!([]));
+        assert_eq!(fixed["reasoningRequired"], true);
+        assert!(fixed.get("reasoningEffortMap").is_none());
+        let plain = rows.iter().find(|row| row["id"] == "qwen/qwen3-coder").expect("plain row");
+        assert_eq!(plain["reasoningLevels"], serde_json::json!(["off"]));
+        let unknown = rows.iter().find(|row| row["id"] == "unknown-chat").expect("unknown row");
+        assert!(unknown.get("reasoningLevels").is_none());
+        assert_eq!(std::fs::read_to_string(&models_path).expect("manual route"), manual.to_string());
+
+        clear_model_cache();
+        let load = || {
+            let registry =
+                ModelRegistry::load_with_credential_resolver(Some(models_path.clone()), |_| None);
+            assert!(registry.error().is_none(), "{:?}", registry.error());
+            registry
+        };
+        let registry = load();
+        let fixed = registry.find("morse", "amazon/ergo-1.0").expect("restored fixed model");
+        assert!(fixed.model.reasoning);
+        assert!(fixed.has_fixed_reasoning());
+        assert!(fixed.available_thinking_levels().is_empty());
+        for level in [ThinkingLevel::Off, ThinkingLevel::High, ThinkingLevel::Max] {
+            assert_eq!(fixed.clamp_thinking_level(level), ThinkingLevel::Off);
+            let request = reasoning_request(&fixed, level);
+            assert!(request.get("reasoning_effort").is_none());
+            assert!(request.get("thinking").is_none());
+            assert!(request.get("reasoning").is_none());
+        }
+        let plain = registry.find("morse", "qwen/qwen3-coder").expect("restored plain model");
+        assert!(!plain.model.reasoning);
+        assert!(!plain.has_fixed_reasoning());
+        assert_eq!(plain.available_thinking_levels(), vec![ThinkingLevel::Off]);
+        assert!(reasoning_request(&plain, ThinkingLevel::High).get("reasoning_effort").is_none());
+        let unknown = registry.find("morse", "unknown-chat").expect("model without capability evidence");
+        assert!(unknown.model.reasoning, "missing metadata preserves the Morse preset");
+        assert!(!unknown.has_fixed_reasoning());
+
+        let provider = crate::providers::openai::OpenAIProvider::new(&fixed.model.id)
+            .with_provider_name("morse")
+            .with_reasoning(true)
+            .with_compat(fixed.compat.clone());
+        let context = crate::provider::Context {
+            messages: vec![crate::model::Message::assistant(crate::model::AssistantMessage {
+                api: "openai-completions".to_string(),
+                provider: "morse".to_string(),
+                model: fixed.model.id.clone(),
+                content: vec![
+                    crate::model::ContentBlock::Thinking(crate::model::ThinkingContent {
+                        thinking: "fixed reasoning survives continuation".to_string(),
+                        thinking_signature: None,
+                    }),
+                    crate::model::ContentBlock::Text(crate::model::TextContent::new("answer")),
+                ],
+                ..crate::model::AssistantMessage::default()
+            })].into(),
+            ..crate::provider::Context::default()
+        };
+        let continuation = serde_json::to_value(provider.build_request(
+            &context,
+            &crate::provider::StreamOptions {
+                thinking_level: Some(ThinkingLevel::Off),
+                ..crate::provider::StreamOptions::default()
+            },
+        )).expect("fixed reasoning continuation");
+        assert_eq!(continuation["messages"][0]["reasoning_content"], "fixed reasoning survives continuation");
+        assert!(continuation.get("reasoning_effort").is_none());
+
+        for (patch, expected_fixed, expected_effort) in [
+            (serde_json::json!({"compat":{"supportsTools":false}}), true, None),
+            (serde_json::json!({"compat":{"thinkingLevelMap":{"high":"high"}}}), false, Some("high")),
+            (serde_json::json!({"compat":{"thinkingLevelMap":{"high":"high"},"supportsReasoningEffort":false}}), false, None),
+            (serde_json::json!({"modelOverrides":{"amazon/ergo-1.0":{"thinkingLevelMap":{"high":"high"}}}}), false, Some("high")),
+            (serde_json::json!({"modelOverrides":{"amazon/ergo-1.0":{"compat":{"thinkingLevelMap":{"high":"high"}}}}}), false, Some("high")),
+            (serde_json::json!({"modelOverrides":{"amazon/ergo-1.0":{"thinkingLevelMap":{"high":"high"},"compat":{"supportsReasoningEffort":false}}}}), false, None),
+            (serde_json::json!({"compat":{"supportsReasoningEffort":false},"modelOverrides":{"amazon/ergo-1.0":{"thinkingLevelMap":{"high":"high"}}}}), false, None),
+            (serde_json::json!({"compat":{"supportsReasoningEffort":false},"modelOverrides":{"amazon/ergo-1.0":{"thinkingLevelMap":{"high":"high"},"compat":{"supportsReasoningEffort":true}}}}), false, Some("high")),
+            (serde_json::json!({"modelOverrides":{"amazon/ergo-1.0":{"reasoning":false}}}), false, None),
+            (serde_json::json!({"models":[{"id":"amazon/ergo-1.0","reasoning":true,"thinkingLevelMap":{"high":"high"}}]}), false, Some("high")),
+        ] {
+            let mut settings = manual.clone();
+            settings["providers"]["morse"].as_object_mut().expect("provider")
+                .extend(patch.as_object().expect("patch").clone());
+            std::fs::write(&models_path, settings.to_string()).expect("write manual override");
+            let entry = load().find("morse", "amazon/ergo-1.0").expect("manual model");
+            assert_eq!(entry.has_fixed_reasoning(), expected_fixed, "{patch}");
+            assert_eq!(
+                reasoning_request(&entry, ThinkingLevel::High)
+                    .get("reasoning_effort").and_then(serde_json::Value::as_str),
+                expected_effort,
+                "{patch}"
+            );
+        }
+    }
+
+    #[test]
+    fn morse_effort_aliases_round_up_without_changing_off_or_explicit_aliases() {
+        let body = r#"{"data":[
+            {"id":"sparse","type":"chat",
+             "reasoning_efforts":["max","none","high","low"],
+             "supported_reasoning_levels":["none","low","high","max"]},
+            {"id":"capped","type":"chat","reasoning_efforts":["low","high"]},
+            {"id":"complete","type":"chat",
+             "reasoning_efforts":["none","minimal","low","medium","high","xhigh","max"]},
+            {"id":"off-only","type":"chat","reasoning_efforts":["none"]},
+            {"id":"empty","type":"chat","reasoning_efforts":[]},
+            {"id":"explicit","type":"chat","reasoning_efforts":["none","low","high","max"],
+             "reasoning_effort_map":{"medium":"low"}}
+        ]}"#;
+        let parsed = parse_openai_model_catalog("morse", body).expect("Morse catalog");
+        for (id, expected) in [
+            (
+                "sparse",
+                serde_json::json!({"minimal":"low","medium":"high","xhigh":"max"}),
+            ),
+            (
+                "capped",
+                serde_json::json!({
+                    "minimal":"low","medium":"high","xhigh":"high","max":"high"
+                }),
+            ),
+            (
+                "explicit",
+                serde_json::json!({"minimal":"low","medium":"low","xhigh":"max"}),
+            ),
+        ] {
+            assert_eq!(
+                serde_json::to_value(&parsed.reasoning_levels[id].effort_map)
+                    .expect("serialize aliases"),
+                expected,
+                "{id}"
+            );
+        }
+        for id in ["complete", "off-only"] {
+            assert!(parsed.reasoning_levels[id].effort_map.is_none(), "{id}");
+        }
+        assert_eq!(
+            parsed.reasoning_levels["empty"].levels,
+            vec![ThinkingLevel::Off]
+        );
+        assert_eq!(
+            parsed.reasoning_levels["sparse"].levels,
+            vec![
+                ThinkingLevel::Off,
+                ThinkingLevel::Low,
+                ThinkingLevel::High,
+                ThinkingLevel::Max,
+            ]
+        );
+        assert_eq!(parsed.reasoning_levels["sparse"].required, None);
+
+        // A compatible provider's identical ladder keeps its existing policy.
+        let generic = parse_openai_model_catalog("relay", body).expect("generic catalog");
+        assert_eq!(
+            generic.reasoning_levels["sparse"].levels,
+            parsed.reasoning_levels["sparse"].levels
+        );
+        assert!(generic.reasoning_levels["sparse"].effort_map.is_none());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // One fixture covers normalization and manual overrides.
+    fn morse_effort_aliases_survive_persistence_clamping_and_manual_overrides() {
+        use crate::model::ThinkingLevel::{High, Low, Max, Medium, Minimal, Off, XHigh};
+
+        let parsed = parse_openai_model_catalog(
+            "morse",
+            r#"{"data":[
+                {"id":"switchable","type":"chat",
+                 "reasoning_efforts":["none","low","high","max"]},
+                {"id":"required","type":"chat",
+                 "reasoning_efforts":["none","low","high"],"reasoning_required":true},
+                {"id":"optional","type":"chat",
+                 "reasoning_efforts":["low","high"],"reasoning_required":false}
+            ]}"#,
+        )
+        .expect("Morse fixture catalog");
+        let mut catalog = verified_catalog("morse", parsed.models);
+        catalog.reasoning_levels = parsed.reasoning_levels;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let models_path = directory.path().join("models.json");
+        let manual = serde_json::json!({"providers":{"morse":{}}});
+        std::fs::write(&models_path, manual.to_string()).expect("write manual config");
+        let persisted_path =
+            persist_provider_model_catalog(&models_path, &catalog).expect("persist aliases");
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(persisted_path).expect("read catalog"))
+                .expect("decode catalog");
+        let saved = persisted["providers"]["morse"]["models"]
+            .as_array()
+            .expect("saved models")
+            .iter()
+            .find(|model| model["id"] == "switchable")
+            .expect("saved switchable model");
+        assert_eq!(
+            saved["reasoningEffortMap"],
+            serde_json::json!({"minimal":"low","medium":"high","xhigh":"max"})
+        );
+
+        let load = || {
+            let registry =
+                ModelRegistry::load_with_credential_resolver(Some(models_path.clone()), |_| None);
+            assert!(registry.error().is_none(), "{:?}", registry.error());
+            registry
+        };
+        let registry = load();
+        for (id, requested, selected, effort) in [
+            ("switchable", Minimal, Low, Some("low")),
+            ("switchable", Medium, High, Some("high")),
+            ("switchable", XHigh, Max, Some("max")),
+            ("switchable", High, High, Some("high")),
+            ("switchable", Off, Off, Some("none")),
+            ("required", Max, High, Some("high")),
+            ("required", Off, Low, Some("low")),
+            ("optional", Off, Off, None),
+        ] {
+            let entry = registry.find("morse", id).expect("restored Morse model");
+            let actual = entry.clamp_thinking_level(requested);
+            assert_eq!(actual, selected, "{id}: {requested:?}");
+            assert_eq!(
+                reasoning_request(&entry, actual)
+                    .get("reasoning_effort")
+                    .and_then(serde_json::Value::as_str),
+                effort,
+                "{id}: {requested:?}"
+            );
+        }
+
+        for (patch, selected, effort) in [
+            (
+                serde_json::json!({"thinkingLevelMap":{"medium":"low"}}),
+                Medium,
+                Some("low"),
+            ),
+            (
+                serde_json::json!({"thinkingLevelMap":{"medium":null}}),
+                Low,
+                Some("low"),
+            ),
+            (
+                serde_json::json!({"compat":{"reasoningEffortMap":{"medium":"low"}}}),
+                Low,
+                Some("low"),
+            ),
+            (
+                serde_json::json!({"compat":{"supportsReasoningEffort":false}}),
+                High,
+                None,
+            ),
+            (
+                serde_json::json!({"reasoning":false}),
+                Off,
+                None,
+            ),
+        ] {
+            let mut settings = manual.clone();
+            settings["providers"]["morse"]["modelOverrides"] =
+                serde_json::json!({"switchable":patch});
+            std::fs::write(&models_path, settings.to_string()).expect("write manual override");
+            let entry = load()
+                .find("morse", "switchable")
+                .expect("overridden Morse model");
+            let actual = entry.clamp_thinking_level(Medium);
+            assert_eq!(actual, selected, "{patch}");
+            assert_eq!(
+                reasoning_request(&entry, actual)
+                    .get("reasoning_effort")
+                    .and_then(serde_json::Value::as_str),
+                effort,
+                "{patch}"
+            );
+        }
+    }
+
+    #[test]
+    fn morse_catalog_only_discovers_chat_models_and_their_reasoning_efforts() {
+        // This provider exposes more than chat completions at /v1/models.
+        // An image/search ID must never be presented as an executable chat ID.
+        let body = r#"{"object":"list","data":[
+            {"id":"z-ai/glm-5.3","type":"chat","reasoning_efforts":["none","low","high","max"]},
+            {"id":"qwen/qwen3-coder","type":"chat","reasoning_efforts":[]},
+            {"id":"image-model","type":"image","reasoning_efforts":["high"]},
+            {"id":"search-model","type":"search"},
+            {"id":"speech-model","type":"speech"},
+            {"id":"missing-type"},
+            {"id":"unknown-type","type":"future"}
+        ]}"#;
+        let morse = parse_openai_model_catalog("morse", body).expect("Morse catalog");
+        assert_eq!(morse.models, vec!["qwen/qwen3-coder", "z-ai/glm-5.3"]);
+        assert_eq!(
+            morse.reasoning_levels["z-ai/glm-5.3"].levels,
+            vec![
+                ThinkingLevel::Off,
+                ThinkingLevel::Low,
+                ThinkingLevel::High,
+                ThinkingLevel::Max
+            ]
+        );
+        assert!(!morse.reasoning_levels.contains_key("image-model"));
+        assert_eq!(
+            morse.reasoning_levels["qwen/qwen3-coder"].levels,
+            vec![ThinkingLevel::Off]
+        );
+
+        // Generic OpenAI-compatible providers do not promise a "type" field;
+        // retain their previous acceptance and reasoning metadata rules.
+        let generic = parse_openai_model_catalog("openai", body).expect("generic catalog");
+        assert!(generic.models.iter().any(|id| id == "image-model"));
+        assert!(generic.models.iter().any(|id| id == "missing-type"));
+        assert!(generic.reasoning_levels.is_empty());
+    }
+
+    #[test]
+    fn morse_capabilities_use_limits_and_inputs_supported_by_every_tier() {
+        let body = r#"{"data":[
+            {"id":"vision","type":"chat","input_modalities":["text","image"],
+             "context_length":1048576,"max_output_tokens":131072,
+             "tiers":[
+                 {"context_tokens":1048576,"max_output_tokens":131072},
+                 {"context_tokens":262144,"max_output_tokens":32768}
+             ]},
+            {"id":"small","type":"chat","context_length":32768,
+             "max_output_tokens":8192,"tools":false},
+            {"id":"mixed","type":"chat","input_modalities":["text","image"],
+             "tiers":[
+                 {"context_tokens":65536,"max_output_tokens":65536},
+                 {"context_tokens":32768,"max_output_tokens":32768,
+                  "input_modalities":["text"]}
+             ]},
+            {"id":"media","type":"chat","input_modalities":["text","image","video","audio"]},
+            {"id":"image-generator","type":"image","context_length":9999}
+        ]}"#;
+        let parsed = parse_openai_model_catalog("morse", body).expect("Morse capabilities");
+        assert_eq!(
+            parsed.capabilities["vision"],
+            FetchedModelCapabilities {
+                input: Some(vec![InputType::Text, InputType::Image]),
+                context_window: Some(262144),
+                max_tokens: Some(32768),
+                supports_tools: None,
+            }
+        );
+        assert_eq!(
+            parsed.capabilities["small"],
+            FetchedModelCapabilities {
+                input: Some(vec![InputType::Text]),
+                context_window: Some(32768),
+                max_tokens: Some(8192),
+                supports_tools: Some(false),
+            }
+        );
+        assert_eq!(
+            parsed.capabilities["mixed"],
+            FetchedModelCapabilities {
+                input: Some(vec![InputType::Text]),
+                context_window: Some(32768),
+                max_tokens: Some(32767),
+                supports_tools: None,
+            }
+        );
+        assert_eq!(
+            parsed.capabilities["media"].input,
+            Some(vec![InputType::Text, InputType::Image]),
+            "unimplemented chat modalities must not become capabilities"
+        );
+        assert!(!parsed.capabilities.contains_key("image-generator"));
+        let generic = parse_openai_model_catalog("openai", body).expect("generic catalog");
+        assert!(
+            generic.capabilities.is_empty(),
+            "Morse fields stay provider-scoped"
+        );
+    }
+
+    #[test]
+    fn morse_capabilities_reject_malformed_and_conflicting_advertisements() {
+        let parsed = parse_openai_model_catalog(
+            "morse",
+            r#"{"data":[
+                {"id":"invalid","type":"chat","input_modalities":"image",
+                 "context_length":0,"max_output_tokens":4294967296,"tools":"false"},
+                {"id":"bad-tiers","type":"chat","input_modalities":["text","image"],
+                 "context_length":1048576,"max_output_tokens":8192,"tiers":[false]},
+                {"id":"partial","type":"chat","context_length":1048576,
+                 "max_output_tokens":8192,
+                 "tiers":[{"context_tokens":32768,"max_output_tokens":8192},
+                          {"context_tokens":"unknown","max_output_tokens":4096}]},
+                {"id":"duplicate","type":"chat","context_length":32768},
+                {"id":"DUPLICATE","type":"chat","context_length":65536},
+                {"id":"duplicate","type":"chat","context_length":32768},
+                {"id":"absent-conflict","type":"chat","tools":false},
+                {"id":"absent-conflict","type":"chat"},
+                {"id":"same","type":"chat","tools":false},
+                {"id":"SAME","type":"chat","tools":false}
+            ]}"#,
+        )
+        .expect("malformed optional metadata must not reject model membership");
+        assert_eq!(
+            parsed.capabilities["invalid"],
+            FetchedModelCapabilities::default()
+        );
+        assert_eq!(
+            parsed.capabilities["bad-tiers"],
+            FetchedModelCapabilities::default()
+        );
+        assert_eq!(parsed.capabilities["partial"].context_window, None);
+        assert_eq!(parsed.capabilities["partial"].max_tokens, Some(4096));
+        assert!(!parsed.capabilities.contains_key("duplicate"));
+        assert!(!parsed.capabilities.contains_key("absent-conflict"));
+        assert_eq!(parsed.capabilities["same"].supports_tools, Some(false));
+
+        let oversized = serde_json::json!({"data":[{
+            "id":"bounded","type":"chat","input_modalities":["text","image"],
+            "context_length":1048576,"max_output_tokens":8192,
+            "tiers":vec![serde_json::json!({"context_tokens":32768,"max_output_tokens":8192}); MAX_ADVERTISED_MODEL_TIERS + 1]
+        }]})
+        .to_string();
+        let bounded = parse_openai_model_catalog("morse", &oversized).expect("bounded catalog");
+        assert_eq!(
+            bounded.capabilities["bounded"],
+            FetchedModelCapabilities::default()
+        );
+        let oversized_inputs = serde_json::json!({"data":[{
+            "id":"bounded","type":"chat",
+            "input_modalities":vec!["text"; MAX_ADVERTISED_INPUT_MODALITIES + 1]
+        }]})
+        .to_string();
+        let bounded =
+            parse_openai_model_catalog("morse", &oversized_inputs).expect("bounded inputs");
+        assert_eq!(bounded.capabilities["bounded"].input, None);
     }
 
     #[test]
@@ -4360,6 +5471,7 @@ mod tests {
             models: vec!["fallback-model".to_string()],
             reasoning_levels: ReasoningCatalog::new(),
             service_tiers: ServiceTierCatalog::new(),
+            capabilities: CapabilityCatalog::new(),
             source: ModelCatalogSource::StaticFallback,
             route_fingerprint: None,
             route_persistable: false,

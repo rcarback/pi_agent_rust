@@ -81,6 +81,9 @@ struct UiStreamDeltaBatcher {
     turn_error_surfaced: bool,
     retry_attempts: Option<(u32, u32)>,
     delivery_failed: bool,
+    assistant_content: crate::model::AssistantContentCursor,
+    assistant_content_failed: bool,
+    assistant_content_terminal: bool,
 }
 
 impl UiStreamDeltaBatcher {
@@ -107,7 +110,60 @@ impl UiStreamDeltaBatcher {
             turn_error_surfaced: false,
             retry_attempts: None,
             delivery_failed: false,
+            assistant_content: crate::model::AssistantContentCursor::default(),
+            assistant_content_failed: false,
+            assistant_content_terminal: false,
             last_tool_update_flush: now,
+        }
+    }
+
+    fn reset_assistant_content(&mut self) {
+        self.assistant_content.reset();
+        self.assistant_content_failed = false;
+        self.assistant_content_terminal = false;
+    }
+
+    fn project_assistant_content(
+        &mut self,
+        message: &crate::model::AssistantMessage,
+        terminal: bool,
+    ) {
+        // Time-cap markers become visible only after their terminal save.
+        // AgentEnd below owns that publication, including the failed-save case.
+        if self.assistant_content_failed
+            || self.assistant_content_terminal
+            || crate::agent::time_cap_marker(message).is_some()
+        {
+            return;
+        }
+        let projected = if terminal {
+            self.assistant_content.project_terminal(message)
+        } else {
+            self.assistant_content.project(message)
+        };
+        match projected {
+            Ok(deltas) => {
+                for delta in deltas {
+                    match delta {
+                        crate::model::AssistantContentDelta::Text(text) => {
+                            self.push_delta(StreamDeltaKind::Text, text);
+                        }
+                        crate::model::AssistantContentDelta::Thinking(text) => {
+                            self.push_delta(StreamDeltaKind::Thinking, text);
+                        }
+                        crate::model::AssistantContentDelta::Media(block) => {
+                            let text = content_blocks_to_text(std::slice::from_ref(block));
+                            self.push_delta(StreamDeltaKind::Text, &format!("\n{text}\n"));
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                self.assistant_content_failed = true;
+                self.send_immediate(PiMsg::SystemNote(format!(
+                    "Assistant output could not be displayed completely: {error}"
+                )));
+            }
         }
     }
 
@@ -284,12 +340,20 @@ fn build_agent_done_pi_msg(messages: &[ModelMessage], retry_attempts: Option<(u3
 fn dispatch_agent_event_to_ui(event: &AgentEvent, batcher: &mut UiStreamDeltaBatcher) {
     match event {
         AgentEvent::MessageStart {
-            message: ModelMessage::Assistant(_),
-        } => batcher.send_immediate(PiMsg::AssistantMessageStart),
+            message: ModelMessage::Assistant(message),
+        } => {
+            batcher.reset_assistant_content();
+            batcher.send_immediate(PiMsg::AssistantMessageStart);
+            batcher.project_assistant_content(message, false);
+        }
         AgentEvent::MessageEnd {
             message: ModelMessage::Assistant(message),
-        } if !matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) => {
-            batcher.send_immediate(PiMsg::AssistantMessageStart);
+        } => {
+            batcher.project_assistant_content(message, true);
+            batcher.assistant_content_terminal = true;
+            if !matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
+                batcher.send_immediate(PiMsg::AssistantMessageStart);
+            }
         }
         AgentEvent::AutoRetryStart {
             attempt,
@@ -297,6 +361,7 @@ fn dispatch_agent_event_to_ui(event: &AgentEvent, batcher: &mut UiStreamDeltaBat
             delay_ms,
             ..
         } => {
+            batcher.reset_assistant_content();
             batcher.retry_attempts = Some((*attempt, *max_attempts));
             batcher.send_immediate(PiMsg::ProviderRecovery {
                 message: format!(
@@ -312,13 +377,16 @@ fn dispatch_agent_event_to_ui(event: &AgentEvent, batcher: &mut UiStreamDeltaBat
             to_provider,
             to_model,
             ..
-        } => batcher.send_immediate(PiMsg::ProviderRecovery {
-            message: format!(
-                "Provider fallback: {from_provider}/{from_model} → {to_provider}/{to_model}"
-            ),
-            model: Some((to_provider.clone(), to_model.clone())),
-            discard_incomplete: true,
-        }),
+        } => {
+            batcher.reset_assistant_content();
+            batcher.send_immediate(PiMsg::ProviderRecovery {
+                message: format!(
+                    "Provider fallback: {from_provider}/{from_model} → {to_provider}/{to_model}"
+                ),
+                model: Some((to_provider.clone(), to_model.clone())),
+                discard_incomplete: true,
+            });
+        }
         AgentEvent::FailoverEnd {
             provider,
             model,
@@ -373,16 +441,16 @@ fn dispatch_agent_event_to_ui(event: &AgentEvent, batcher: &mut UiStreamDeltaBat
         AgentEvent::MessageUpdate {
             assistant_message_event,
             ..
-        } => match assistant_message_event {
-            AssistantMessageEvent::TextDelta { delta, .. } => {
-                batcher.push_delta(StreamDeltaKind::Text, delta);
-            }
-            AssistantMessageEvent::ThinkingDelta { delta, .. } => {
-                batcher.push_delta(StreamDeltaKind::Thinking, delta);
-            }
-            _ => {}
-        },
+        } => {
+            let terminal = matches!(
+                assistant_message_event,
+                AssistantMessageEvent::Done { .. } | AssistantMessageEvent::Error { .. }
+            );
+            batcher.project_assistant_content(assistant_message_event.message(), terminal);
+            batcher.assistant_content_terminal |= terminal;
+        }
         AgentEvent::AgentStart { .. } => {
+            batcher.reset_assistant_content();
             batcher.send_immediate(PiMsg::AgentStart);
         }
         AgentEvent::ToolExecutionStart {
@@ -511,6 +579,8 @@ fn dispatch_agent_event_to_ui(event: &AgentEvent, batcher: &mut UiStreamDeltaBat
                 };
             }
             batcher.send_immediate(done);
+            batcher.assistant_content.reset();
+            batcher.assistant_content_terminal = true;
         }
         _ => {}
     }
@@ -986,6 +1056,7 @@ impl PiApp {
             || self.capability_prompt.is_some()
             || self.extension_custom_active
             || self.model_selection.is_some()
+            || self.plan_request.is_some()
             || self.goal_invocation.is_some()
             || self.handoff_request_id.is_some()
             || self.mcp_auth_request_id.is_some()
@@ -1042,6 +1113,63 @@ impl PiApp {
             self.handle_pi_message_with_session_retry(msg, SESSION_EVENT_LOCK_RETRY_ATTEMPTS);
         self.apply_parked_fork_draft();
         result
+    }
+
+    fn apply_confirmed_conversation_reset(
+        &mut self,
+        session_id: String,
+        messages: Vec<ConversationMessage>,
+        usage: Usage,
+        status: Option<String>,
+    ) {
+        let is_replacement = self.displayed_session_id.as_deref() != Some(session_id.as_str());
+        if is_replacement {
+            self.program_resume.clear_session();
+            self.park_fork_draft();
+            self.active_fork_submission = None;
+            // A draft captured before an old-session card belongs to
+            // that session. Prevent the generic card drain below from
+            // restoring it into the replacement session's editor.
+            self.card_draft_snapshot = None;
+        }
+        // Compaction, fork, and session replacement are all terminal
+        // boundaries for UI requests admitted by the previous turn.
+        self.invalidate_input_cards_for_turn_end();
+        self.displayed_session_id = Some(session_id);
+        self.messages = messages;
+        self.total_usage = usage;
+        self.current_response.clear();
+        self.current_thinking.clear();
+        self.agent_state = AgentState::Idle;
+        self.current_tool = None;
+        self.current_tool_id = None;
+        self.current_tool_summary.clear();
+        self.abort_handle = None;
+        if is_replacement {
+            self.handoff_request_id = None;
+            self.mcp_auth_request_id = None;
+            self.model_selection = None;
+            self.title_cancellation = None;
+            self.plan_request = None;
+            self.pending_inputs_paused_by_time_cap = false;
+            self.pending_inputs_paused_by_model_selection = false;
+            self.pending_inputs_paused_by_plan_control = false;
+            self.title_requested = !self.messages.is_empty();
+            self.todo_summary = None;
+            self.retire_login();
+            self.role_model_overrides.clear();
+            self.tree_ui = None;
+            self.extension_custom_active = false;
+            self.extension_custom_key_queue.clear();
+            self.extension_custom_overlay = None;
+        }
+        self.status_message = status;
+        self.message_render_cache.clear();
+        if let Err(message) = self.sync_runtime_selection_from_session_header() {
+            self.status_message = Some(message);
+        }
+        self.scroll_to_bottom();
+        self.input.focus();
     }
 
     fn finish_handoff_ui(&mut self) {
@@ -1157,16 +1285,20 @@ impl PiApp {
         // These unscoped completions may have been queued by an older
         // operation. Session replacement already requires the agent owner,
         // which the goal holds; a late display reset must not bypass it.
-        if self.goal_invocation.is_some()
+        if (self.goal_invocation.is_some() || self.plan_request.is_some())
             && matches!(
                 &msg,
-                PiMsg::ConversationReset { .. } | PiMsg::BashResult { .. }
+                PiMsg::ConversationReset { .. }
+                    | PiMsg::RetryContentCommitted { .. }
+                    | PiMsg::BashResult { .. }
             )
         {
             return None;
         }
         match msg {
-            PiMsg::HandoffFinished { .. }
+            PiMsg::ExtensionUiRequestTracked { .. }
+            | PiMsg::ExtensionUiRequestRetired { .. }
+            | PiMsg::HandoffFinished { .. }
             | PiMsg::CompactionFinished { .. }
             | PiMsg::McpAuthFinished { .. }
             | PiMsg::GoalFinished { .. }
@@ -1174,6 +1306,7 @@ impl PiApp {
             PiMsg::System(message) | PiMsg::AgentError(message)
                 if self.handoff_request_id.is_some()
                     || self.mcp_auth_request_id.is_some()
+                    || self.plan_request.is_some()
                     || self.goal_invocation.is_some()
                     || self.bash_running
                     || self.login_attempt.is_some() =>
@@ -1231,7 +1364,7 @@ impl PiApp {
                 return self.run_next_pending();
             }
             PiMsg::EnqueuePendingInput { session_id, input } => {
-                if self.agent_state != AgentState::Idle {
+                if self.agent_state != AgentState::Idle && self.plan_request.is_none() {
                     return None;
                 }
                 match self.session_event_ownership(&session_id) {
@@ -1267,6 +1400,7 @@ impl PiApp {
             // the terminal title from render_header every frame.
             PiMsg::UiShutdown
             | PiMsg::TerminalTitle(_)
+            | PiMsg::TerminalResume { .. }
             | PiMsg::AutocompleteCatalog(_)
             | PiMsg::ModelCatalog(_)
             | PiMsg::ResourcesReloadedWithCatalog { .. }
@@ -1459,6 +1593,7 @@ impl PiApp {
                 if self.handoff_request_id.is_some()
                     || self.mcp_auth_request_id.is_some()
                     || self.goal_invocation.is_some()
+                    || self.plan_request.is_some()
                     || self.bash_running
                 {
                     // A delayed terminal from an earlier turn may finalize its
@@ -1492,6 +1627,8 @@ impl PiApp {
                     return None;
                 }
 
+                self.program_status.resting =
+                    TerminalStatus::after_turn(stop_reason, error_message.is_some());
                 self.active_fork_submission = None;
                 self.agent_state = AgentState::Idle;
                 self.current_tool = None;
@@ -1595,6 +1732,7 @@ impl PiApp {
                 }
             }
             PiMsg::AgentError(error) => {
+                self.program_status.resting = TerminalStatus::Error;
                 self.active_fork_submission = None;
                 self.current_response.clear();
                 self.current_thinking.clear();
@@ -1625,8 +1763,45 @@ impl PiApp {
                     return Some(Cmd::new(|| Message::new(PiMsg::RunPending)));
                 }
             }
-            PiMsg::CredentialUpdated { provider } => {
-                self.sync_active_provider_credentials(&provider);
+            PiMsg::CredentialUpdated { request_id } => {
+                let Some(request) = self
+                    .pending_credential_sync
+                    .as_ref()
+                    .filter(|request| request.id == request_id)
+                    .cloned()
+                else {
+                    return None;
+                };
+                let current = self
+                    .session_action_admission
+                    .origin_source()
+                    .accepts(&request.origin);
+                match self.sync_active_provider_credentials(true) {
+                    super::commands::CredentialSyncOutcome::Applied => {
+                        if current
+                            && self.model_selection.is_none()
+                            && !self.pending_inputs.is_empty()
+                        {
+                            return Some(Cmd::new(|| Message::new(PiMsg::RunPending)));
+                        }
+                    }
+                    super::commands::CredentialSyncOutcome::Busy => {
+                        if attempts_remaining == 0 {
+                            if current {
+                                self.status_message = Some(format!(
+                                    "{} The session is still busy; credential refresh is retained and will be retried before sending input.",
+                                    request.status_prefix
+                                ));
+                            }
+                            return None;
+                        }
+                        return self.retry_busy_session_event(
+                            PiMsg::CredentialUpdated { request_id },
+                            attempts_remaining,
+                        );
+                    }
+                    super::commands::CredentialSyncOutcome::Blocked => {}
+                }
             }
             PiMsg::UpdateLastUserMessage(content) => {
                 if let Some(message) = self
@@ -1702,6 +1877,83 @@ impl PiApp {
                     attempts_remaining,
                 );
             }
+            PiMsg::PlanCommandFinished {
+                owner_session_id,
+                request_id,
+                message,
+            } => {
+                let Some(request) = self.plan_request.as_ref().filter(|request| {
+                    request.id == request_id && request.owner_session_id == owner_session_id
+                }) else {
+                    return None;
+                };
+                if self.displayed_session_id.as_deref() != Some(owner_session_id.as_str())
+                    || !self
+                        .session_action_admission
+                        .origin_source()
+                        .accepts(&request.origin)
+                {
+                    self.plan_request = None;
+                    return None;
+                }
+                let selection = (|| {
+                    let agent = self.agent.try_lock().ok()?;
+                    let session = self.session.try_lock().ok()?;
+                    Some((
+                        session.header.id == owner_session_id
+                            && self
+                                .session_action_admission
+                                .origin_source()
+                                .accepts(&request.origin),
+                        agent.handle.model(),
+                        agent.handle.session().current_model_entry(),
+                    ))
+                })();
+                let Some((is_current, (provider, model), entry)) = selection else {
+                    if attempts_remaining == 0 {
+                        self.plan_request = None;
+                        self.agent_state = AgentState::Idle;
+                        self.messages.push(ConversationMessage::new(
+                            MessageRole::System,
+                            message,
+                            None,
+                        ));
+                        self.status_message = Some(
+                            "Plan control finished; the busy session prevented a model display refresh"
+                                .to_string(),
+                        );
+                        self.scroll_to_bottom();
+                        return None;
+                    }
+                    return self.retry_busy_session_event(
+                        PiMsg::PlanCommandFinished {
+                            owner_session_id,
+                            request_id,
+                            message,
+                        },
+                        attempts_remaining,
+                    );
+                };
+                self.plan_request = None;
+                if !is_current {
+                    return None;
+                }
+                self.model = format!("{provider}/{model}");
+                if let Some(entry) = entry {
+                    self.model_entry = entry.clone();
+                    if let Ok(mut shared) = self.model_entry_shared.lock() {
+                        *shared = entry;
+                    }
+                }
+                self.agent_state = AgentState::Idle;
+                self.status_message = None;
+                self.messages
+                    .push(ConversationMessage::new(MessageRole::System, message, None));
+                self.scroll_to_bottom();
+                // Plan approval is a review boundary, never an instruction to
+                // drain a queued prompt into an execution turn.
+                return None;
+            }
             PiMsg::ModelSelectionFinished { request_id, error } => {
                 let Some(request) = self
                     .model_selection
@@ -1751,13 +2003,20 @@ impl PiApp {
                                 &model,
                             )
                         });
+                    let thinking = agent.handle.thinking_level().unwrap_or_default();
+                    let durable_matches_native = durable_matches_native
+                        && (request.thinking_only.is_none()
+                            || error.is_some()
+                            || session.effective_thinking_level_for_current_path()
+                                == Some(thinking.to_string()));
                     Ok(Some((
                         native_model,
                         agent.handle.session().current_model_entry(),
+                        thinking,
                         durable_matches_native,
                     )))
                 })();
-                let ((provider, model), entry, durable_matches_native) = match selection {
+                let ((provider, model), entry, thinking, durable_matches_native) = match selection {
                     Ok(Some(selection)) => selection,
                     Ok(None) => {
                         self.model_selection = None;
@@ -1799,13 +2058,20 @@ impl PiApp {
                 }
                 let requested_is_current = provider
                     .eq_ignore_ascii_case(&request.selected.model.provider)
-                    && model.eq_ignore_ascii_case(&request.selected.model.id);
+                    && model.eq_ignore_ascii_case(&request.selected.model.id)
+                    && request.thinking_only.is_none_or(|requested| {
+                        entry
+                            .as_ref()
+                            .unwrap_or(&request.selected)
+                            .clamp_thinking_level(requested)
+                            == thinking
+                    });
                 if let Some(entry) = entry {
                     self.model_entry = entry.clone();
                     if let Ok(mut shared) = self.model_entry_shared.lock() {
                         *shared = entry.clone();
                     }
-                    if error.is_none() && requested_is_current {
+                    if error.is_none() && requested_is_current && request.thinking_only.is_none() {
                         if !self
                             .available_models
                             .iter()
@@ -1822,6 +2088,14 @@ impl PiApp {
                 }
                 let message = error.map_or_else(
                     || {
+                        if request.thinking_only.is_some() {
+                            if requested_is_current {
+                                return format!("Thinking level: {thinking}");
+                            }
+                            return format!(
+                                "Thinking selection finished; current thinking level: {thinking}"
+                            );
+                        }
                         if requested_is_current {
                             let selected = format!(
                                 "Switched model: {}",
@@ -1836,7 +2110,13 @@ impl PiApp {
                             format!("Model selection finished; current model: {}", self.model)
                         }
                     },
-                    |error| format!("Model switch failed: {error}"),
+                    |error| {
+                        if request.thinking_only.is_some() {
+                            format!("Thinking change failed: {error}")
+                        } else {
+                            format!("Model switch failed: {error}")
+                        }
+                    },
                 );
                 self.status_message = Some(message.clone());
                 self.messages
@@ -2003,19 +2283,30 @@ After approving access in the browser, press Enter in Pi to complete login."
                     return None;
                 }
                 let completed = self.pending_oauth.clone();
+                let auth_path = self
+                    .login_attempt
+                    .as_ref()
+                    .map_or_else(Config::auth_path, |attempt| attempt.auth_path.clone());
                 self.retire_login();
+                let mut changed_provider = None;
                 let status = match (error, completed) {
                     (Some(error), _) => format!("Login failed: {error}"),
                     (None, Some(pending)) => {
-                        self.sync_active_provider_credentials(&pending.provider);
+                        changed_provider = Some(pending.provider.clone());
                         super::login_flow::success_status(&pending.provider, pending.kind)
                     }
                     (None, None) => return None,
                 };
                 self.status_message = Some(status.clone());
-                self.messages
-                    .push(ConversationMessage::new(MessageRole::System, status, None));
+                self.messages.push(ConversationMessage::new(
+                    MessageRole::System,
+                    status.clone(),
+                    None,
+                ));
                 self.scroll_to_bottom();
+                if let Some(provider) = changed_provider {
+                    return self.schedule_credential_sync(provider, auth_path, status);
+                }
                 if !self.pending_inputs.is_empty() {
                     return Some(Cmd::new(|| Message::new(PiMsg::RunPending)));
                 }
@@ -2027,40 +2318,48 @@ After approving access in the browser, press Enter in Pi to complete login."
                 text,
                 status,
             } => {
+                return self.handle_pi_message_with_session_retry(
+                    PiMsg::RetryContentCommitted {
+                        session_id,
+                        messages,
+                        usage,
+                        content: UserContent::Text(text),
+                        status,
+                    },
+                    attempts_remaining,
+                );
+            }
+            PiMsg::RetryContentCommitted {
+                session_id,
+                messages,
+                usage,
+                content,
+                status,
+            } => {
                 match self.session_event_ownership(&session_id) {
                     SessionEventOwnership::Current => {}
                     SessionEventOwnership::Stale => return None,
                     SessionEventOwnership::Busy => {
                         return self.retry_busy_session_event(
-                            PiMsg::RetryCommitted {
+                            PiMsg::RetryContentCommitted {
                                 session_id,
                                 messages,
                                 usage,
-                                text,
+                                content,
                                 status,
                             },
                             attempts_remaining,
                         );
                     }
                 }
-                let reset_cmd = self.handle_pi_message_with_session_retry(
-                    PiMsg::ConversationReset {
-                        session_id,
-                        messages,
-                        usage,
-                        status,
-                    },
-                    attempts_remaining,
-                );
-                if reset_cmd.is_some() {
-                    return reset_cmd;
-                }
-                if self.agent_state != AgentState::Idle {
-                    return None;
-                }
-                let retry_input = PendingInput::GeneratedText(text);
+                self.apply_confirmed_conversation_reset(session_id, messages, usage, status);
+                let retry_input = match content {
+                    UserContent::Text(text) => PendingInput::GeneratedText(text),
+                    UserContent::Blocks(blocks) => PendingInput::RetryBlocks(blocks),
+                };
                 if self.pending_inputs_paused_by_time_cap
                     || self.pending_inputs_paused_by_model_selection
+                    || self.pending_inputs_paused_by_plan_control
                 {
                     // A committed /retry owns the next foreground budget;
                     // earlier unclaimed work stays queued behind that target.
@@ -2070,6 +2369,7 @@ After approving access in the browser, press Enter in Pi to complete login."
                 }
                 self.pending_inputs_paused_by_time_cap = false;
                 self.pending_inputs_paused_by_model_selection = false;
+                self.pending_inputs_paused_by_plan_control = false;
                 return self.run_next_pending();
             }
             PiMsg::ConversationReset {
@@ -2114,52 +2414,7 @@ After approving access in the browser, press Enter in Pi to complete login."
                 if handoff_completion.is_some() {
                     self.finish_handoff_ui();
                 }
-                let is_replacement =
-                    self.displayed_session_id.as_deref() != Some(session_id.as_str());
-                if is_replacement {
-                    self.park_fork_draft();
-                    self.active_fork_submission = None;
-                    // A draft captured before an old-session card belongs to
-                    // that session. Prevent the generic card drain below from
-                    // restoring it into the replacement session's editor.
-                    self.card_draft_snapshot = None;
-                }
-                // Compaction, fork, and session replacement are all terminal
-                // boundaries for UI requests admitted by the previous turn.
-                self.invalidate_input_cards_for_turn_end();
-                self.displayed_session_id = Some(session_id);
-                self.messages = messages;
-                self.total_usage = usage;
-                self.current_response.clear();
-                self.current_thinking.clear();
-                self.agent_state = AgentState::Idle;
-                self.current_tool = None;
-                self.current_tool_id = None;
-                self.current_tool_summary.clear();
-                self.abort_handle = None;
-                if is_replacement {
-                    self.handoff_request_id = None;
-                    self.mcp_auth_request_id = None;
-                    self.model_selection = None;
-                    self.title_cancellation = None;
-                    self.pending_inputs_paused_by_time_cap = false;
-                    self.pending_inputs_paused_by_model_selection = false;
-                    self.title_requested = !self.messages.is_empty();
-                    self.todo_summary = None;
-                    self.retire_login();
-                    self.role_model_overrides.clear();
-                    self.tree_ui = None;
-                    self.extension_custom_active = false;
-                    self.extension_custom_key_queue.clear();
-                    self.extension_custom_overlay = None;
-                }
-                self.status_message = status;
-                self.message_render_cache.clear();
-                if let Err(message) = self.sync_runtime_selection_from_session_header() {
-                    self.status_message = Some(message);
-                }
-                self.scroll_to_bottom();
-                self.input.focus();
+                self.apply_confirmed_conversation_reset(session_id, messages, usage, status);
             }
             PiMsg::SetEditorText {
                 owner_session_id,
@@ -2526,6 +2781,7 @@ After approving access in the browser, press Enter in Pi to complete login."
             self.finish_ask_ui(&card, true);
         }
         if let Some(active) = self.active_extension_ui.take() {
+            self.active_extension_ui_navigation = None;
             self.send_extension_ui_response_quiet(ExtensionUiResponse {
                 id: active.id,
                 value: None,
@@ -3166,6 +3422,9 @@ After approving access in the browser, press Enter in Pi to complete login."
             request,
             question_index: 0,
             answers: Vec::new(),
+            selected: 0,
+            checked: Vec::new(),
+            message_index: 0,
         });
         self.show_active_ask_question();
     }
@@ -3180,19 +3439,47 @@ After approving access in the browser, press Enter in Pi to complete login."
         };
         let prompt =
             crate::ask::format_question_card(question, card.question_index, questions.len());
+        let message_index = self.messages.len();
         self.messages.push(ConversationMessage {
             role: MessageRole::System,
             content: prompt,
             thinking: None,
             collapsed: false,
         });
+        if let Some(card) = self.active_ask_ui.as_mut() {
+            card.message_index = message_index;
+        }
+        self.refresh_active_ask_card();
         self.scroll_to_bottom();
         self.input.focus();
     }
 
+    /// Update only the current ask message so arrow presses neither grow the
+    /// transcript nor rewrite a later async agent message.
+    pub(super) fn refresh_active_ask_card(&mut self) {
+        let Some(card) = self.active_ask_ui.as_ref() else {
+            return;
+        };
+        let Some(question) = card.request.request.questions.get(card.question_index) else {
+            return;
+        };
+        let (text, _) = crate::ask::render_question_card(
+            question,
+            card.question_index,
+            card.request.request.questions.len(),
+            Some((card.selected, &card.checked)),
+        );
+        if let Some(message) = self.messages.get_mut(card.message_index) {
+            message.content = text;
+            // Streaming reuses the finalized-message prefix without checking
+            // content hashes. In-place cursor and checkbox edits invalidate it.
+            self.message_render_cache.invalidate_prefix();
+        }
+    }
+
     /// Handle one line of input for the active ask card. Returns `true`
     /// when the input was consumed by the card.
-    fn handle_ask_ui_input(&mut self, message: &str) -> bool {
+    pub(super) fn handle_ask_ui_input(&mut self, message: &str) -> bool {
         let Some(mut card) = self.active_ask_ui.take() else {
             return false;
         };
@@ -3221,10 +3508,13 @@ After approving access in the browser, press Enter in Pi to complete login."
                     selected,
                     other,
                 });
-                card.question_index += 1;
-                if card.question_index < card.request.request.questions.len() {
+                let next = card.question_index + 1;
+                if next < card.request.request.questions.len() {
                     // The previous answer belongs to the resolved question,
                     // never to the successor editor state.
+                    card.question_index = next;
+                    card.selected = 0;
+                    card.checked.clear();
                     self.input.reset();
                     self.input.focus();
                     self.active_ask_ui = Some(card);
@@ -3283,26 +3573,61 @@ After approving access in the browser, press Enter in Pi to complete login."
             },
             dismissed,
         };
-        let delivered = self
-            .ask_tool
-            .as_ref()
-            .is_some_and(|tool| tool.respond_ui(&card.request.id, response));
-        if !delivered {
-            self.status_message = Some("Ask request expired before the answer".to_string());
-        } else if dismissed {
-            self.status_message = Some("Question dismissed".to_string());
+        let delivered = self.ask_tool.as_ref().map_or(Ok(false), |tool| {
+            tool.respond_ui(&card.request.id, response)
+        });
+        match delivered {
+            Ok(false) => {
+                self.status_message = Some("Ask request expired before the answer".to_string());
+            }
+            Ok(true) if dismissed => {
+                self.status_message = Some("Question dismissed".to_string());
+            }
+            Ok(true) => {}
+            Err(error) => {
+                // Invalid replies leave the waiter alive. Keep its editor
+                // reachable so the user can correct the current answer.
+                self.status_message = Some(error.to_string());
+                let mut retry = card.clone();
+                if !dismissed {
+                    retry.answers.truncate(retry.question_index);
+                }
+                self.active_ask_ui = Some(retry);
+                return;
+            }
         }
         self.complete_input_card_transition(InputCardKind::Ask);
     }
 
+    /// Redraw the focused extension row in place; the original host formatter
+    /// remains authoritative for provenance and sanitization.
+    pub(super) fn refresh_active_extension_card(&mut self) {
+        let Some(request) = self.active_extension_ui.as_ref() else {
+            return;
+        };
+        let Some(nav) = self.active_extension_ui_navigation.as_ref() else {
+            return;
+        };
+        if request.id != nav.request_id {
+            return;
+        }
+        let (content, _) =
+            super::ext_session::render_extension_ui_prompt(request, Some(nav.selected));
+        if let Some(message) = self.messages.get_mut(nav.message_index) {
+            message.content = content;
+            self.message_render_cache.invalidate_prefix();
+        }
+    }
+
     /// Resolve an ACTIVE extension text-card by parsing the editor line.
     /// Mirrors the ask-side bookkeeping (bd-1qol9).
-    fn resolve_active_extension_ui_with_line(&mut self, message: &str) -> bool {
+    pub(super) fn resolve_active_extension_ui_with_line(&mut self, message: &str) -> bool {
         let Some(active) = self.active_extension_ui.take() else {
             return false;
         };
         match parse_extension_ui_response(&active, message) {
             Ok(response) => {
+                self.active_extension_ui_navigation = None;
                 self.send_extension_ui_response(response);
                 self.complete_input_card_transition(InputCardKind::Extension);
             }
@@ -3387,6 +3712,7 @@ After approving access in the browser, press Enter in Pi to complete login."
             Some(InputCardKind::Ask) => self.dismiss_active_ask_ui(),
             Some(InputCardKind::Extension) => {
                 if let Some(active) = self.active_extension_ui.take() {
+                    self.active_extension_ui_navigation = None;
                     self.send_extension_ui_response_quiet(ExtensionUiResponse {
                         id: active.id,
                         value: None,
@@ -3448,6 +3774,30 @@ After approving access in the browser, press Enter in Pi to complete login."
             self.capture_preexisting_card_draft();
             self.active_input_card_kind = Some(InputCardKind::Extension);
             let prompt = format_extension_ui_prompt(&next);
+            let message_index = self.messages.len();
+            self.active_extension_ui_navigation = match next.method.as_str() {
+                // Confirmation defaults to No, never silently authorizing a
+                // capability or action on an accidental Enter.
+                "confirm" => Some(ActiveExtensionNavigation {
+                    request_id: next.id.clone(),
+                    selected: 1,
+                    message_index,
+                }),
+                "select"
+                    if next
+                        .payload
+                        .get("options")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|options| !options.is_empty()) =>
+                {
+                    Some(ActiveExtensionNavigation {
+                        request_id: next.id.clone(),
+                        selected: 0,
+                        message_index,
+                    })
+                }
+                _ => None,
+            };
             self.active_extension_ui = Some(next);
             self.messages.push(ConversationMessage {
                 role: MessageRole::System,
@@ -3455,6 +3805,7 @@ After approving access in the browser, press Enter in Pi to complete login."
                 thinking: None,
                 collapsed: false,
             });
+            self.refresh_active_extension_card();
             self.scroll_to_bottom();
             self.input.focus();
         }
@@ -3761,11 +4112,16 @@ After approving access in the browser, press Enter in Pi to complete login."
     }
 
     fn run_next_pending(&mut self) -> Option<Cmd> {
+        if !self.ensure_pending_credentials_ready() {
+            return None;
+        }
         loop {
             if self.agent_state != AgentState::Idle
                 || self.model_selection.is_some()
+                || self.plan_request.is_some()
                 || self.pending_inputs_paused_by_time_cap
                 || self.pending_inputs_paused_by_model_selection
+                || self.pending_inputs_paused_by_plan_control
             {
                 return None;
             }
@@ -3779,6 +4135,27 @@ After approving access in the browser, press Enter in Pi to complete login."
                         &text,
                         Some(String::new()),
                     ),
+                PendingInput::RetryBlocks(blocks) => {
+                    if let Err(error) = self.sync_runtime_selection_from_session_header() {
+                        self.pending_inputs
+                            .push_front(PendingInput::RetryBlocks(blocks));
+                        self.status_message = Some(error);
+                        return None;
+                    }
+                    self.park_fork_draft();
+                    self.messages.push(ConversationMessage {
+                        role: MessageRole::User,
+                        content: content_blocks_to_text(&blocks),
+                        thinking: None,
+                        collapsed: false,
+                    });
+                    self.spawn_recoverable_turn(
+                        Some(UserContent::Blocks(blocks)),
+                        Some(String::new()),
+                        None,
+                    );
+                    None
+                }
                 PendingInput::Content(content) => self.submit_content(content),
                 PendingInput::ContentWithKeywordSource {
                     content,
@@ -3801,6 +4178,11 @@ After approving access in the browser, press Enter in Pi to complete login."
     }
 
     pub(super) fn queue_input(&mut self, kind: QueuedMessageKind) {
+        if self.plan_request.is_some() {
+            self.status_message =
+                Some("Plan control is still settling; your draft has been retained".to_string());
+            return;
+        }
         if self.fork_draft.is_some() {
             self.status_message = Some(
                 "Send the fork draft after the current turn finishes; its attachments are retained"
@@ -3831,6 +4213,12 @@ After approving access in the browser, press Enter in Pi to complete login."
                 Some("MCP authentication is still running; Escape cancels it".to_string());
             return;
         }
+        if let Some((command, _)) = self.registered_extension_command(trimmed) {
+            self.status_message = Some(format!(
+                "Extension command '/{command}' cannot be queued while busy"
+            ));
+            return;
+        }
         if self.handoff_request_id.is_some()
             || matches!(
                 SlashCommand::parse(trimmed),
@@ -3841,16 +4229,6 @@ After approving access in the browser, press Enter in Pi to complete login."
                 "Handoff must finish before submitting another request; Escape cancels it"
                     .to_string(),
             );
-            return;
-        }
-
-        if let Some((command, _args)) = parse_extension_command(trimmed)
-            && let Some(manager) = &self.extensions
-            && manager.has_command(&command)
-        {
-            self.status_message = Some(format!(
-                "Extension command '/{command}' cannot be queued while busy"
-            ));
             return;
         }
 
@@ -4026,6 +4404,9 @@ After approving access in the browser, press Enter in Pi to complete login."
         clippy::too_many_lines
     )]
     pub(super) fn handle_slash_goal(&mut self, args: &str) -> Option<Cmd> {
+        if !self.ensure_pending_credentials_ready() {
+            return None;
+        }
         if let Some(reason) = self.session_transition_blocker() {
             self.status_message = Some(reason.replace("changing sessions", "using /goal"));
             return None;
@@ -4118,6 +4499,10 @@ After approving access in the browser, press Enter in Pi to complete login."
     }
 
     fn submit_continue(&mut self) -> Option<Cmd> {
+        if self.plan_request.is_some() {
+            self.status_message = Some("Plan control is still settling; try again".to_string());
+            return None;
+        }
         if self.model_selection.is_some() {
             self.status_message = Some("Model selection is still saving; try again".to_string());
             return None;
@@ -4163,6 +4548,7 @@ After approving access in the browser, press Enter in Pi to complete login."
         // Automatic queue processing cannot reach this point while paused.
         self.pending_inputs_paused_by_time_cap = false;
         self.pending_inputs_paused_by_model_selection = false;
+        self.pending_inputs_paused_by_plan_control = false;
         let extension_compacting = Arc::clone(&self.extension_compacting);
         let (abort_handle, abort_signal) = AbortHandle::new();
         self.review_request_id = None;
@@ -4339,6 +4725,33 @@ After approving access in the browser, press Enter in Pi to complete login."
         if content.is_empty() {
             return None;
         }
+        if !self.ensure_pending_credentials_ready() {
+            if fork.is_none() {
+                self.pending_inputs.push_back(match keyword_scan_source {
+                    Some(keyword_scan_source) => PendingInput::ContentWithKeywordSource {
+                        content,
+                        keyword_scan_source,
+                    },
+                    None => PendingInput::Content(content),
+                });
+            }
+            return None;
+        }
+        if self.plan_request.is_some() {
+            let pending = match keyword_scan_source {
+                Some(keyword_scan_source) => PendingInput::ContentWithKeywordSource {
+                    content,
+                    keyword_scan_source,
+                },
+                None => PendingInput::Content(content),
+            };
+            self.pending_inputs.push_back(pending);
+            self.status_message = Some(
+                "Input retained while plan control settles; submit explicitly to continue"
+                    .to_string(),
+            );
+            return None;
+        }
         if self.model_selection.is_some() {
             let pending = match keyword_scan_source {
                 Some(keyword_scan_source) => PendingInput::ContentWithKeywordSource {
@@ -4403,6 +4816,14 @@ After approving access in the browser, press Enter in Pi to complete login."
         None
     }
 
+    fn registered_extension_command<'a>(&self, input: &'a str) -> Option<(String, &'a str)> {
+        let manager = self.extensions.as_ref()?;
+        let (token, args) = parse_extension_command(input)?;
+        manager
+            .resolve_command_name(&token)
+            .map(|name| (name, args))
+    }
+
     /// Submit a message to the agent.
     #[allow(clippy::too_many_lines)]
     pub(super) fn submit_message(&mut self, message: &str) -> Option<Cmd> {
@@ -4439,12 +4860,12 @@ After approving access in the browser, press Enter in Pi to complete login."
             return None;
         }
 
-        if self.model_selection.is_some()
+        if (self.model_selection.is_some() || self.plan_request.is_some())
             && (self.fork_draft.is_some()
                 || !matches!(SlashCommand::parse(message), Some((SlashCommand::Exit, _))))
         {
             self.status_message =
-                Some("Model selection is still saving; your draft has been retained".to_string());
+                Some("Session control is still settling; your draft has been retained".to_string());
             return None;
         }
         if self.goal_invocation.is_some()
@@ -4471,6 +4892,9 @@ After approving access in the browser, press Enter in Pi to complete login."
             return None;
         }
 
+        if self.fork_draft.is_some() && !self.ensure_pending_credentials_ready() {
+            return None;
+        }
         if let Some(draft) = &self.fork_draft {
             if self.agent_state != AgentState::Idle {
                 self.status_message =
@@ -4522,6 +4946,20 @@ After approving access in the browser, press Enter in Pi to complete login."
             return self.submit_bash_command(message, command, exclude_from_context);
         }
 
+        // Settling session controls and active goals reserve native /exit.
+        // Otherwise the currently registered command owns its token, including
+        // names shared with a built-in or a prompt template.
+        if self.model_selection.is_none()
+            && self.plan_request.is_none()
+            && self.goal_invocation.is_none()
+            && let Some((command, args)) = self.registered_extension_command(message)
+        {
+            return self.dispatch_extension_command(&command, args);
+        }
+
+        if SlashCommand::parse(message).is_none() && !self.ensure_pending_credentials_ready() {
+            return None;
+        }
         if self.submit_side_template(message) {
             return None;
         }
@@ -4529,13 +4967,6 @@ After approving access in the browser, press Enter in Pi to complete login."
         // Check for slash commands
         if let Some((cmd, args)) = SlashCommand::parse(message) {
             return self.handle_slash_command(cmd, args);
-        }
-
-        if let Some((command, args)) = parse_extension_command(message)
-            && let Some(manager) = &self.extensions
-            && manager.has_command(&command)
-        {
-            return self.dispatch_extension_command(&command, args);
         }
 
         // Bare prompt-template invocation (#172): autocomplete advertises
@@ -5090,6 +5521,84 @@ mod stream_delta_batcher_tests {
     fn build_test_app() -> PiApp {
         let (app, _event_rx) = build_test_app_with_provider(Arc::new(DummyProvider));
         app
+    }
+
+    #[test]
+    fn ask_navigation_updates_rendered_cursor_and_checks_during_streaming() {
+        let mut app = build_test_app();
+        let ask_tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+        ask_tool.register_channel_ui_request_for_tests("streaming-ask");
+        app.ask_tool = Some(ask_tool);
+        app.agent_state = AgentState::Processing;
+        app.current_response = "Streaming response".to_string();
+        let request = serde_json::from_value(json!({
+            "questions": [{
+                "question": "Choose tools?\n  1) Earlier example",
+                "multi": true,
+                "options": [{"label": "Alpha", "description": "Examples:\n  2) Earlier alternative"}, {"label": "Beta"}]
+            }]
+        }))
+        .expect("valid ask request");
+        let _ = app.handle_pi_message(PiMsg::AskUiRequest(crate::ask::AskUiRequest {
+            id: "streaming-ask".to_string(),
+            request,
+        }));
+        let before = app.build_conversation_content();
+        assert!(before.contains("> [ ] 1) Alpha"), "{before}");
+        assert!(
+            app.prefix_cache_valid_for_test(),
+            "prime the streaming cache"
+        );
+        let message_count = app.messages.len();
+
+        let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Down)));
+        let moved = app.build_conversation_content();
+        assert!(moved.contains("> [ ] 2) Beta"), "{moved}");
+        assert!(!moved.contains("> [ ] 2) Earlier alternative"), "{moved}");
+        assert!(!moved.contains("> [ ] 1) Alpha"), "{moved}");
+        assert!(app.prefix_cache_valid_for_test());
+
+        let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Space)));
+        let checked = app.build_conversation_content();
+        assert!(checked.contains("> [x] 2) Beta"), "{checked}");
+        assert!(!checked.contains("> [ ] 2) Beta"), "{checked}");
+        assert_eq!(app.messages.len(), message_count);
+        assert!(
+            app.active_ask_ui.is_some(),
+            "navigation must not answer the card"
+        );
+    }
+
+    #[test]
+    fn extension_navigation_updates_rendered_cursor_with_a_cached_thinking_tail() {
+        for (method, initial, moved) in [
+            ("select", "> 1) Alpha", "> 2) Beta"),
+            ("confirm", "> 2) No", "> 1) Yes"),
+        ] {
+            let mut app = build_test_app();
+            app.agent_state = AgentState::Processing;
+            app.current_thinking = "Pending reasoning".to_string();
+            app.thinking_visible = false;
+            let _ = app.handle_pi_message(PiMsg::ExtensionUiRequest(ExtensionUiRequest::new(
+                "streaming-extension",
+                method,
+                json!({"title": "Choose?", "message": "Previous choices:\n  1) Old first\n  2) Old second", "options": ["Alpha", "Beta"]}),
+            )));
+            let before = app.build_conversation_content();
+            assert!(before.contains(initial), "{method}: {before}");
+            assert!(
+                app.prefix_cache_valid_for_test(),
+                "prime the streaming cache"
+            );
+            let message_count = app.messages.len();
+
+            let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Down)));
+            let after = app.build_conversation_content();
+            assert!(after.contains(moved), "{method}: {after}");
+            assert!(!after.contains(initial), "{method}: {after}");
+            assert_eq!(app.messages.len(), message_count);
+            assert!(app.active_extension_ui.is_some());
+        }
     }
 
     #[test]
@@ -6673,6 +7182,7 @@ mod stream_delta_batcher_tests {
             Some(temp.path().join("sessions")),
         )));
         app.agent = Arc::new(asupersync::sync::Mutex::new(InteractiveAgent {
+            plans: super::plan_commands::PlanController::default(),
             handle: crate::sdk::AgentSessionHandle::from_session_with_listeners(
                 AgentSession::new(
                     agent,
@@ -6763,50 +7273,6 @@ mod stream_delta_batcher_tests {
                 .count(),
             1
         );
-    }
-
-    fn build_test_extension_manager_with_command_output(
-        output: &Value,
-    ) -> crate::extensions::ExtensionManager {
-        let manager = crate::extensions::ExtensionManager::new();
-        let temp = tempfile::tempdir().expect("tempdir");
-        let entry = temp.path().join("test-extension.native.json");
-        let descriptor = json!({
-            "id": "test-extension",
-            "name": "test-extension",
-            "version": "1.0.0",
-            "apiVersion": crate::extensions::PROTOCOL_VERSION,
-            "slashCommands": [
-                {
-                    "name": "deploy",
-                    "description": "Deploy"
-                }
-            ],
-            "commandOutputs": {
-                "deploy": output
-            }
-        });
-        std::fs::write(
-            &entry,
-            serde_json::to_vec(&descriptor).expect("serialize native extension descriptor"),
-        )
-        .expect("write native extension descriptor");
-
-        runtime().block_on(async {
-            let native_runtime = crate::extensions::NativeRustExtensionRuntimeHandle::start()
-                .await
-                .expect("start native runtime");
-            manager.set_native_runtime(native_runtime);
-            manager
-                .load_native_extensions(vec![
-                    crate::extensions::NativeRustExtensionLoadSpec::from_entry_path(&entry)
-                        .expect("build native extension load spec"),
-                ])
-                .await
-                .expect("load native extension");
-        });
-
-        manager
     }
 
     fn build_test_extension_manager_with_before_agent_start_output(
@@ -7094,6 +7560,134 @@ mod stream_delta_batcher_tests {
                     message,
                 }),
             ])))
+        }
+    }
+
+    #[test]
+    fn classic_projects_seeded_and_sparse_snapshots_before_terminal_completion() {
+        let (tx, mut rx) = mpsc::channel(32);
+        let mut batcher = UiStreamDeltaBatcher::new(tx);
+        let seeded = Arc::new(AssistantMessage {
+            content: vec![ContentBlock::Text(TextContent::new("seed "))],
+            ..Default::default()
+        });
+        dispatch_agent_event_to_ui(
+            &AgentEvent::MessageStart {
+                message: ModelMessage::Assistant(Arc::clone(&seeded)),
+            },
+            &mut batcher,
+        );
+        dispatch_agent_event_to_ui(
+            &AgentEvent::MessageUpdate {
+                message: ModelMessage::Assistant(Arc::clone(&seeded)),
+                assistant_message_event: AssistantMessageEvent::Start { partial: seeded },
+            },
+            &mut batcher,
+        );
+        let partial = Arc::new(AssistantMessage {
+            content: vec![
+                ContentBlock::Text(TextContent::new("seed ")),
+                ContentBlock::Thinking(crate::model::ThinkingContent {
+                    thinking: "reason 🦀".to_string(),
+                    thinking_signature: Some("opaque-signature".to_string()),
+                }),
+                ContentBlock::Text(TextContent::new("unindexed prefix tail")),
+            ],
+            ..Default::default()
+        });
+        dispatch_agent_event_to_ui(
+            &AgentEvent::MessageUpdate {
+                message: ModelMessage::Assistant(Arc::clone(&partial)),
+                assistant_message_event: AssistantMessageEvent::TextDelta {
+                    content_index: 2,
+                    delta: "tail".to_string(),
+                    partial: Arc::clone(&partial),
+                },
+            },
+            &mut batcher,
+        );
+        batcher.flush(true);
+        let mut text = String::new();
+        let mut thinking = String::new();
+        while let Ok(message) = rx.try_recv() {
+            match message {
+                PiMsg::TextDelta(delta) => text.push_str(&delta),
+                PiMsg::ThinkingDelta(delta) => thinking.push_str(&delta),
+                PiMsg::AssistantMessageStart => {}
+                other => panic!("unexpected preview event: {other:?}"),
+            }
+        }
+        // No terminal exists yet: a terminal-only repair cannot pass this.
+        assert_eq!(text, "seed unindexed prefix tail");
+        assert_eq!(thinking, "reason 🦀");
+        assert_eq!(Arc::strong_count(&partial), 1);
+
+        let mut finished = (*partial).clone();
+        finished.content[2] = ContentBlock::Text(TextContent::new("unindexed prefix tail!"));
+        let finished = ModelMessage::assistant(finished);
+        for _ in 0..2 {
+            dispatch_agent_event_to_ui(
+                &AgentEvent::MessageEnd {
+                    message: finished.clone(),
+                },
+                &mut batcher,
+            );
+        }
+        batcher.flush(true);
+        while let Ok(message) = rx.try_recv() {
+            match message {
+                PiMsg::TextDelta(delta) => text.push_str(&delta),
+                PiMsg::AssistantMessageStart => {}
+                other => panic!("unexpected terminal event: {other:?}"),
+            }
+        }
+        assert_eq!(text, "seed unindexed prefix tail!");
+    }
+
+    #[test]
+    fn classic_terminal_only_and_failed_responses_keep_content_once_per_message() {
+        let (tx, mut rx) = mpsc::channel(32);
+        let mut batcher = UiStreamDeltaBatcher::new(tx);
+        for stop_reason in [StopReason::Stop, StopReason::Error, StopReason::Aborted] {
+            dispatch_agent_event_to_ui(
+                &AgentEvent::MessageStart {
+                    message: ModelMessage::Assistant(Arc::default()),
+                },
+                &mut batcher,
+            );
+            let message = Arc::new(AssistantMessage {
+                content: vec![ContentBlock::Text(TextContent::new("same response"))],
+                stop_reason,
+                ..Default::default()
+            });
+            if stop_reason != StopReason::Stop {
+                dispatch_agent_event_to_ui(
+                    &AgentEvent::MessageUpdate {
+                        message: ModelMessage::Assistant(Arc::clone(&message)),
+                        assistant_message_event: AssistantMessageEvent::Error {
+                            reason: stop_reason,
+                            error: Arc::clone(&message),
+                        },
+                    },
+                    &mut batcher,
+                );
+            }
+            dispatch_agent_event_to_ui(
+                &AgentEvent::MessageEnd {
+                    message: ModelMessage::Assistant(message),
+                },
+                &mut batcher,
+            );
+            batcher.flush(true);
+            let mut text = String::new();
+            while let Ok(message) = rx.try_recv() {
+                match message {
+                    PiMsg::TextDelta(delta) => text.push_str(&delta),
+                    PiMsg::AssistantMessageStart => {}
+                    other => panic!("unexpected terminal event: {other:?}"),
+                }
+            }
+            assert_eq!(text, "same response");
         }
     }
 
@@ -8418,14 +9012,40 @@ mod stream_delta_batcher_tests {
     }
 
     #[test]
-    fn submit_message_preserves_raw_extension_command_args() {
+    fn registered_classic_command_owns_its_token_and_arguments() {
         let raw_args = r#"--message "hello world"   --force"#;
         let (mut app, mut event_rx) = build_test_app_with_provider(Arc::new(DummyProvider));
-        app.extensions = Some(build_test_extension_manager_with_command_output(&json!(
-            raw_args
-        )));
-
-        let _ = app.submit_message(r#"/deploy   --message "hello world"   --force"#);
+        let directory = tempfile::tempdir().expect("extension directory");
+        let entry = directory.path().join("classic-command.mjs");
+        std::fs::write(
+            &entry,
+            r"export default function(pi) {
+                pi.registerCommand('HeLp', { handler: args => args });
+            }",
+        )
+        .expect("write command fixture");
+        app.extensions = Some(runtime().block_on(async {
+            let mut agent = app.agent.try_lock().expect("idle agent");
+            agent
+                .handle
+                .session_mut()
+                .enable_extensions(&[], directory.path(), None, &[entry])
+                .await
+                .expect("load command");
+            agent.handle.extension_manager().expect("manager").clone()
+        }));
+        assert!(app.registered_extension_command("/helper").is_none());
+        assert!(app.registered_extension_command("help").is_none());
+        let input = format!("/help   {raw_args}");
+        app.input.set_value(&input);
+        app.queue_input(QueuedMessageKind::Steering);
+        assert_eq!(app.input.value(), input);
+        assert!(
+            app.status_message.as_deref().is_some_and(
+                |status| status.contains("/HeLp") && status.contains("cannot be queued")
+            )
+        );
+        let _ = app.submit_message(&input);
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         let mut completion = None;
@@ -8777,6 +9397,76 @@ mod stream_delta_batcher_tests {
             .block_on(ask_execution)
             .expect_err("replacement reset must dismiss the old Ask waiter");
         assert!(ask_error.to_string().contains("dismissed"), "{ask_error}");
+    }
+
+    #[test]
+    fn confirmed_replacement_retires_resume_even_when_session_refresh_is_contended() {
+        let (mut app, _event_rx) = build_test_app_with_provider(Arc::new(DummyProvider));
+        let dir = tempfile::tempdir().expect("resume fixture");
+        app.cwd = dir.path().to_path_buf();
+        let old_id = {
+            let mut session = app.session.try_lock().expect("session");
+            session.session_dir = Some(dir.path().to_path_buf());
+            runtime().block_on(session.save()).expect("accepted save");
+            session.header.id.clone()
+        };
+        app.refresh_program_resume();
+        assert_eq!(app.program_resume.target_session(), Some(old_id.as_str()));
+
+        // Rejected ownership and deferred ownership must keep the current
+        // command; only the confirmed identity commit retires it.
+        let _ = app.handle_pi_message(PiMsg::ConversationReset {
+            session_id: String::from("stale-session"),
+            messages: Vec::new(),
+            usage: Usage::default(),
+            status: None,
+        });
+        assert_eq!(app.program_resume.target_session(), Some(old_id.as_str()));
+        let store = Arc::clone(&app.session);
+        let mut guard = store.try_lock().expect("hold session lock");
+        let retry = app.handle_pi_message(PiMsg::ConversationReset {
+            session_id: old_id.clone(),
+            messages: Vec::new(),
+            usage: Usage::default(),
+            status: None,
+        });
+        assert!(retry.is_some(), "busy ownership must defer the event");
+        assert_eq!(app.program_resume.target_session(), Some(old_id.as_str()));
+
+        app.apply_confirmed_conversation_reset(old_id.clone(), Vec::new(), Usage::default(), None);
+        assert_eq!(
+            app.program_resume.target_session(),
+            Some(old_id.as_str()),
+            "a same-session compaction is not a replacement"
+        );
+
+        *guard = Session::in_memory();
+        let replacement_id = guard.header.id.clone();
+        drop(guard);
+        assert!(matches!(
+            app.session_event_ownership(&replacement_id),
+            SessionEventOwnership::Current
+        ));
+        // Reproduce another owner taking the lock after the successful
+        // ownership check but before the UI commits the replacement.
+        let guard = store.try_lock().expect("reacquire before UI commit");
+        app.apply_confirmed_conversation_reset(
+            replacement_id.clone(),
+            Vec::new(),
+            Usage::default(),
+            None,
+        );
+        assert_eq!(
+            app.displayed_session_id.as_deref(),
+            Some(replacement_id.as_str())
+        );
+        assert!(
+            app.program_resume.target_session().is_none(),
+            "identity commit must retire the departed command immediately"
+        );
+        app.refresh_program_resume();
+        assert!(app.program_resume.target_session().is_none());
+        drop(guard);
     }
 
     #[test]
@@ -10405,7 +11095,7 @@ mod stream_delta_batcher_tests {
                 loop {
                     match event_rx.recv(&recv_cx).await {
                         Ok(
-                            msg @ (PiMsg::RetryCommitted { .. }
+                            msg @ (PiMsg::RetryContentCommitted { .. }
                             | PiMsg::AgentError(_)
                             | PiMsg::System(_)),
                         ) => break msg,
@@ -10444,16 +11134,16 @@ mod stream_delta_batcher_tests {
 
         let _ = app.submit_message("/retry");
         let terminal = wait_for_retry_terminal(&mut event_rx);
-        let PiMsg::RetryCommitted {
+        let PiMsg::RetryContentCommitted {
             session_id: committed_id,
-            text,
+            content,
             ..
         } = terminal.clone()
         else {
             panic!("expected RetryCommitted, got {terminal:?}");
         };
         assert_eq!(committed_id, session_id);
-        assert_eq!(text, "second question");
+        assert!(matches!(content, UserContent::Text(text) if text == "second question"));
 
         {
             let session_guard = app.session.try_lock().expect("lock session");
@@ -10532,7 +11222,112 @@ mod stream_delta_batcher_tests {
     }
 
     #[test]
-    fn slash_retry_refuses_user_blocks_barrier_without_provider_calls() {
+    fn slash_retry_replays_native_blocks_as_a_sibling_without_reparsing() {
+        let signed = ContentBlock::Text(TextContent {
+            text: "/new".into(),
+            text_signature: Some("original signature".into()),
+        });
+        for blocks in [
+            vec![signed.clone()],
+            vec![
+                signed,
+                ContentBlock::Image(ImageContent {
+                    data: "aW1hZ2U=".into(),
+                    mime_type: "image/png".into(),
+                }),
+                ContentBlock::Text(TextContent::new("after the image")),
+            ],
+        ] {
+            let state = Arc::new(ContinueProbeState::default());
+            let (mut app, mut receiver) =
+                build_test_app_with_provider(Arc::new(ContinueProbeProvider {
+                    state: Arc::clone(&state),
+                }));
+            let (parent, abandoned, session_id) = {
+                let mut vision = app.model_entry.clone();
+                vision.model.input.push(InputType::Image);
+                app.agent
+                    .try_lock()
+                    .unwrap()
+                    .handle
+                    .session_mut()
+                    .set_model_registry(crate::models::ModelRegistry::from_entries_for_tests(
+                        vec![vision],
+                    ));
+                let mut session = app.session.try_lock().unwrap();
+                session.set_model_header(
+                    Some(app.model_entry.model.provider.clone()),
+                    Some(app.model_entry.model.id.clone()),
+                    Some(crate::model::ThinkingLevel::Off.to_string()),
+                );
+                let parent = session.append_message(session_user("older prompt"));
+                let abandoned = session.append_message(crate::session::SessionMessage::User {
+                    content: UserContent::Blocks(blocks.clone()),
+                    timestamp: Some(0),
+                });
+                session.append_message(session_assistant("abandoned answer"));
+                (parent, abandoned, session.header.id.clone())
+            };
+
+            let _ = app.submit_message("/retry");
+            let terminal = wait_for_retry_terminal(&mut receiver);
+            assert!(matches!(
+                &terminal,
+                PiMsg::RetryContentCommitted { content: UserContent::Blocks(stored), .. }
+                    if stored == &blocks
+            ));
+            // A busy store delays the reset and its native replay together.
+            let store = Arc::clone(&app.session);
+            let held = store.try_lock().unwrap();
+            let delayed = app
+                .handle_pi_message(terminal)
+                .expect("retry completion must survive lock contention")
+                .execute()
+                .unwrap()
+                .downcast::<PiMsg>()
+                .unwrap();
+            assert!(matches!(&delayed, PiMsg::SessionEventRetry { event, .. }
+                if matches!(event.as_ref(), PiMsg::RetryContentCommitted {
+                    content: UserContent::Blocks(stored), ..
+                } if stored == &blocks)));
+            assert_eq!(state.calls.load(Ordering::SeqCst), 0);
+            drop(held);
+            let _ = app.handle_pi_message(delayed);
+            let events = drive_turn(&mut app, &mut receiver);
+            assert!(matches!(
+                events.last(),
+                Some(PiMsg::AgentDone {
+                    stop_reason: StopReason::Stop,
+                    ..
+                })
+            ));
+            assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+            assert!(app.agent.try_lock().unwrap().model_accepts_images());
+            let session = app.session.try_lock().unwrap();
+            assert_eq!(session.header.id, session_id);
+            assert!(session.get_entry(&abandoned).is_some());
+            let path = session.entries_for_current_path();
+            let replay = path
+                .iter()
+                .rev()
+                .find_map(|entry| match entry {
+                    crate::session::SessionEntry::Message(entry) => match &entry.message {
+                        crate::session::SessionMessage::User { content, .. } => {
+                            Some((&entry.base, content))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("retried user entry");
+            assert!(matches!(replay.1, UserContent::Blocks(stored) if stored == &blocks));
+            assert_ne!(replay.0.id.as_deref(), Some(abandoned.as_str()));
+            assert_eq!(replay.0.parent_id.as_deref(), Some(parent.as_str()));
+        }
+    }
+
+    #[test]
+    fn slash_retry_refuses_invalid_native_blocks_without_rewinding() {
         let calls = Arc::new(AtomicUsize::new(0));
         let provider = Arc::new(CountingProvider {
             calls: Arc::clone(&calls),
@@ -10547,9 +11342,7 @@ mod stream_delta_batcher_tests {
                     .expect("lock session");
             session_guard.append_message(session_user("older prompt"));
             session_guard.append_message(crate::session::SessionMessage::User {
-                content: crate::model::UserContent::Blocks(vec![ContentBlock::Text(
-                    TextContent::new("image prompt"),
-                )]),
+                content: UserContent::Blocks(Vec::new()),
                 timestamp: Some(0),
             });
         });
@@ -10560,7 +11353,10 @@ mod stream_delta_batcher_tests {
             .leaf_id()
             .map(str::to_string);
         let _ = app.submit_message("/retry");
-        assert_eq!(app.status_message.as_deref(), Some("No user turn to retry"));
+        let terminal = wait_for_retry_terminal(&mut event_rx);
+        assert!(
+            matches!(terminal, PiMsg::AgentError(ref error) if error.contains("PI_INPUT_CONTENT"))
+        );
         assert_eq!(
             app.session
                 .try_lock()

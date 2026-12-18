@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import sys
+import time
 from urllib.parse import unquote, urlparse
 
 MODE = sys.argv[1]
@@ -179,6 +180,7 @@ def resolve_selection(params):
 
 def main():
     global SOURCE, PULL_COUNT, PULL_VERSION, PULL_ITEMS
+    last_push_version = None
     while True:
         request = read()
         if request is None:
@@ -203,7 +205,8 @@ def main():
             if MODE == "review-pull-stall":
                 Path("pull-started").write_text("started", encoding="ascii")
                 continue
-            if MODE == "review-pull-error" or (MODE == "review-pull-error-after" and PULL_COUNT > 1):
+            if (MODE in ("review-pull-error", "review-pull-refactor")
+                    or (MODE == "review-pull-error-after" and PULL_COUNT > 1)):
                 send({"id": request["id"], "error": {"code": -32603, "message": "diagnostic computation failed"}})
                 continue
             if MODE == "review-pull-malformed" or (MODE == "review-pull-malformed-after" and PULL_COUNT > 1):
@@ -226,6 +229,24 @@ def main():
                 Path("source.lspfixture").write_text("external\n", encoding="utf-8")
             reply(request, {"kind": "full", "items": PULL_ITEMS, "resultId": "review-report"})
         elif method in ("textDocument/didOpen", "textDocument/didChange"):
+            doc = params["textDocument"]
+            if MODE in ("review-push-refresh", "review-push-once") and doc["uri"].endswith("/source.lspfixture"):
+                def publish(version, message):
+                    items = [] if message is None else [{
+                        "range": {"start": {"line": 0, "character": 0},
+                                  "end": {"line": 0, "character": 3}},
+                        "message": message, "data": {"version": version}}]
+                    send({"method": "textDocument/publishDiagnostics",
+                          "params": {"uri": doc["uri"], "version": version, "diagnostics": items}})
+
+                if last_push_version is not None:
+                    publish(last_push_version, "obsolete report")
+                    if MODE == "review-push-once":
+                        continue
+                    time.sleep(0.1)
+                state = Path("sibling.lspfixture").read_text(encoding="utf-8").strip()
+                publish(doc["version"], None if state == "clean" else state)
+                last_push_version = doc["version"]
             continue
         elif method == "textDocument/codeAction":
             SOURCE = params["textDocument"]["uri"]
@@ -333,6 +354,19 @@ def review_edit(data):
 
 
 def review_actions(params):
+    if MODE == "review-pull-refactor":
+        assert params["context"]["only"] == ["refactor.rewrite"]
+        assert not params["context"]["diagnostics"]
+        return [{"title": "Rewrite selection", "kind": "refactor.rewrite"}]
+    if MODE == "review-push-once":
+        messages = [item["message"] for item in params["context"]["diagnostics"]]
+        state = Path("sibling.lspfixture").read_text(encoding="utf-8").strip()
+        assert messages == (["old"] if state == "old" else []), "unexpected diagnostic context"
+        return [{"title": "Extract selection", "kind": "refactor.extract"},
+                {"title": "Organize imports", "kind": "source.organizeImports"}]
+    if MODE == "review-push-refresh":
+        return [{"title": item["message"], "kind": "quickfix"}
+                for item in params["context"]["diagnostics"]]
     if MODE.startswith("review-pull"):
         assert PULL_COUNT > 0, "quick-fix request preceded diagnostics"
         assert params["context"]["diagnostics"] == PULL_ITEMS, "diagnostic data was dropped or changed"

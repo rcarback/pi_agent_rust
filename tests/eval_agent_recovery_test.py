@@ -29,7 +29,7 @@ def worker(turn=3, status='completed', **extra):
 
 def pool(states=('completed', 'running'), status='open', **extra):
     return {'schema': 'pi.subagent.pool.v1', 'poolId': 'pool-a', 'jobId': 'job-pool',
-            'agent': 'reviewer', 'concurrency': 2, 'sealed': status != 'open', 'status': status,
+            'agent': 'reviewer', 'concurrency': 2, 'maxBatchSize': 1, 'sealed': status != 'open', 'status': status,
             'items': [{'id': index + 1, 'status': state} for index, state in enumerate(states)], **extra}
 
 
@@ -97,8 +97,10 @@ def fixture():
         async def output(self):
             return await Turn(self, self._turn_id).output()
     class BasePool:
-        def __init__(self, options, name, concurrency):
+        def __init__(self, options, name, concurrency, max_batch_size=1, yield_results=False):
             self._options, self.name, self.concurrency = options, name, concurrency
+            self.max_batch_size = max_batch_size
+            self.yield_results = yield_results
             self._closed, self._finish_acknowledged = False, False
             self._items, self._pool_id, self._job_id = [], None, None
         @property
@@ -109,7 +111,8 @@ def fixture():
             return self._closed
         def _adopt(self, value):
             check_pool(value, self._pool_id)
-            if value['agent'] != self._options['agent'] or value['concurrency'] != self.concurrency:
+            if (value['agent'] != self._options['agent'] or value['concurrency'] != self.concurrency
+                    or value['maxBatchSize'] != self.max_batch_size):
                 raise BridgeError('EVAL_POOL_PROTOCOL: identity changed')
             self._pool_id, self._job_id = value['poolId'], value['jobId']
             self._items = list(value['items'])
@@ -335,6 +338,16 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         k.respond = invalid
         with self.assertRaisesRegex(k.ToolBridgeError, 'PROTOCOL'):
             await k._workpool.attach('pool-a')
+
+    async def test_pool_recovery_restores_frozen_yield_mode_without_restarting(self):
+        k = fixture()
+        async def yielding(name, args):
+            return pool(maxBatchSize=4, yieldResults=True)
+        k.respond = yielding
+        p = await k._workpool.attach('pool-a')
+        self.assertTrue(p.yield_results)
+        self.assertEqual(p.max_batch_size, 4)
+        self.assertEqual([args['operation'] for _, args in k.calls], ['pool_status'])
 
     async def test_installation_is_once_and_new_factories_use_concrete_types(self):
         k = fixture()

@@ -12,7 +12,8 @@ use crate::jobs::JobSessionScope;
 use crate::tools::ToolOutput;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Includes the active namespace. Each namespace may own one of each kernel.
 const MAX_RETAINED_SESSIONS: usize = 4;
@@ -93,19 +94,44 @@ impl OwnershipStop {
 /// switching back cannot turn already-rejected work into a successful result.
 /// This detects observed identities, not unobserved A-to-B-to-A transitions.
 /// No resolver, guest code, callback or await runs with the stop lock held.
+#[derive(Clone)]
 pub(super) struct CellSession {
     expected: String,
     scope: JobSessionScope,
-    stop: Mutex<Option<OwnershipStop>>,
+    retired: Option<Arc<AtomicBool>>,
+    background_host: Option<Arc<dyn crate::tools::ToolInvocationHost>>,
+    // Runner, scalar calls and concurrent batch items share one revocation.
+    stop: Arc<Mutex<Option<OwnershipStop>>>,
 }
 
 impl CellSession {
-    pub(super) const fn new(scope: JobSessionScope, expected: String) -> Self {
+    pub(super) fn new(scope: JobSessionScope, expected: String) -> Self {
         Self {
             expected,
             scope,
-            stop: Mutex::new(None),
+            retired: None,
+            background_host: None,
+            stop: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub(super) fn with_incarnation(mut self, retired: Arc<AtomicBool>) -> Self {
+        self.retired = Some(retired);
+        self
+    }
+
+    pub(super) fn with_background_host(
+        mut self,
+        host: Option<Arc<dyn crate::tools::ToolInvocationHost>>,
+    ) -> Self {
+        self.background_host = host;
+        self
+    }
+
+    fn incarnation_retired(&self) -> bool {
+        self.retired
+            .as_ref()
+            .is_some_and(|retired| retired.load(Ordering::Acquire))
     }
 
     fn stopped(&self) -> Option<OwnershipStop> {
@@ -115,16 +141,49 @@ impl CellSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(super) async fn check(&self) -> std::result::Result<(), OwnershipStop> {
+    /// Remains usable while the asynchronous identity resolver is pending.
+    /// The retained host's synchronous privacy capability also checks its
+    /// original owner lease, so resolver contention cannot hide revocation.
+    pub(super) fn check_immediate(&self) -> std::result::Result<(), OwnershipStop> {
         if let Some(stop) = self.stopped() {
             return Err(stop);
         }
-        let failure = match self.scope.session_id().await {
-            Ok(id) if id.len() > MAX_SESSION_ID_BYTES => Some(OwnershipStop::Unavailable),
-            Ok(id) if id != self.expected => Some(OwnershipStop::Changed),
-            Ok(_) => None,
-            Err(_) => Some(OwnershipStop::Unavailable),
+        let revoked = self.incarnation_retired()
+            || self
+                .background_host
+                .as_ref()
+                .is_some_and(|host| host.background_privacy(&self.expected).is_err());
+        let mut stop = self
+            .stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if revoked {
+            let _ = stop.get_or_insert(OwnershipStop::Unavailable);
+        }
+        stop.map_or(Ok(()), Err)
+    }
+
+    pub(super) async fn check(&self) -> std::result::Result<(), OwnershipStop> {
+        self.check_immediate()?;
+        let mut failure = if self.incarnation_retired() {
+            Some(OwnershipStop::Unavailable)
+        } else {
+            match self.scope.session_id().await {
+                Ok(id) if id.len() > MAX_SESSION_ID_BYTES => Some(OwnershipStop::Unavailable),
+                Ok(id) if id != self.expected => Some(OwnershipStop::Changed),
+                Ok(_) if !self.incarnation_retired() => None,
+                Ok(_) | Err(_) => Some(OwnershipStop::Unavailable),
+            }
         };
+        if failure.is_none()
+            && let Some(host) = &self.background_host
+            && host.check_background_session(&self.expected).await.is_err()
+        {
+            failure = Some(OwnershipStop::Unavailable);
+        }
+        if self.incarnation_retired() {
+            failure = Some(OwnershipStop::Unavailable);
+        }
         let mut stop = self
             .stop
             .lock()
@@ -190,31 +249,42 @@ impl EvalTool {
     /// Moving a tool into another registry retires its old storage incarnation;
     /// ordinary session switches rebind the shared resolver, not this hook.
     pub(super) fn bind_eval_session_scope(&mut self, scope: JobSessionScope) {
+        self.retired.store(true, Ordering::Release);
         self.session_scope = scope;
-        let retired = std::mem::take(
-            self.retained_sessions
-                .get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        self.hub_session_bound = true;
+        // A retained background executor may still own the old slots. Detach
+        // them rather than clearing a new owner's namespace through an alias.
+        let retained = std::mem::replace(
+            &mut self.retained_sessions,
+            Arc::new(Mutex::new(RetainedSessions::default())),
         );
-        let python = self
-            .kernel
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let javascript = self
-            .js
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        let python = std::mem::replace(&mut self.kernel, Arc::new(Mutex::new(None)));
+        let javascript = std::mem::replace(&mut self.js, Arc::new(Mutex::new(None)));
+        self.execution = Arc::new(futures::lock::Mutex::new(()));
+        self.retired = Arc::new(AtomicBool::new(false));
+        self.background_host = None;
+        self.background_session = None;
         drop(python);
         drop(javascript);
-        drop(retired);
+        drop(retained);
     }
 
     /// Capture an exact identity before queueing. An unavailable live session
     /// must not fall back to the preceding session or a process-global kernel.
     pub(super) async fn eval_session_id(&self) -> Result<String> {
-        let id = self.session_scope.session_id().await.map_err(|_| {
+        Self::checked_session_id(self.session_scope.session_id().await)
+    }
+
+    pub(super) async fn eval_invocation_session_id(&self) -> Result<String> {
+        if self.hub_session_bound {
+            Self::checked_session_id(self.session_scope.invocation_session_id().await)
+        } else {
+            self.eval_session_id().await
+        }
+    }
+
+    fn checked_session_id(id: Result<String>) -> Result<String> {
+        let id = id.map_err(|_| {
             Error::tool(
                 "eval",
                 "EVAL_SESSION_UNAVAILABLE: current session identity is unavailable",
@@ -230,13 +300,31 @@ impl EvalTool {
     }
 
     pub(super) async fn require_eval_session(&self, expected: &str) -> Result<()> {
-        if self.eval_session_id().await? != expected {
-            return Err(Error::tool(
-                "eval",
-                "EVAL_SESSION_CHANGED: session changed before execution; code and reset were not applied",
-            ));
-        }
-        Ok(())
+        self.wait_eval_owner(async {
+            if self.retired.load(Ordering::Acquire) {
+                return Err(Error::tool(
+                    "eval",
+                    "EVAL_SESSION_UNAVAILABLE: eval storage incarnation was retired",
+                ));
+            }
+            if self.eval_session_id().await? != expected {
+                return Err(Error::tool(
+                    "eval",
+                    "EVAL_SESSION_CHANGED: session changed before execution; code and reset were not applied",
+                ));
+            }
+            if self.retired.load(Ordering::Acquire) {
+                return Err(Error::tool(
+                    "eval",
+                    "EVAL_SESSION_UNAVAILABLE: eval storage incarnation was retired",
+                ));
+            }
+            if let Some(host) = &self.background_host {
+                host.check_background_session(expected).await?;
+            }
+            Ok(())
+        })
+        .await?
     }
 
     /// Activate only after input/source/archive preflight and while owning the

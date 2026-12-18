@@ -37,6 +37,7 @@ use uuid::Uuid;
 pub(crate) mod bash_session;
 mod client_files;
 mod client_terminals;
+mod grep_context;
 mod interim_response;
 mod structured_json;
 mod structured_sqlite;
@@ -297,9 +298,47 @@ pub struct ToolSamplingResult {
 /// Implementations must enforce the live registry, approval, plan, cancellation
 /// and privacy policies. A tool receives this only for the current invocation;
 /// it must never retain it in an interpreter, registry snapshot or background
-/// task. Standalone tools do not acquire this authority implicitly.
+/// task. Explicit background work must request a separate owned, revocable
+/// host through background_host. Standalone tools never acquire it implicitly.
 #[async_trait]
 pub trait ToolInvocationHost: Send + Sync {
+    /// Export an independently owned dispatcher for explicitly backgrounded
+    /// native work. The original borrowed host must not escape its call.
+    /// Implementations must bind the captured session and retain live policy,
+    /// cancellation and owner-revocation checks throughout the task's lifetime.
+    async fn background_host(
+        &self,
+        _expected_session: &str,
+    ) -> Result<Arc<dyn ToolInvocationHost>> {
+        Err(Error::tool(
+            "eval",
+            "EVAL_BACKGROUND_HOST_UNAVAILABLE: this host cannot retain tool-call authority",
+        ))
+    }
+
+    /// Check an exported host even while its cell is computing without making
+    /// tool calls. Custom hosts must explicitly opt in; borrowing the default
+    /// implementation cannot turn a completed foreground call into authority.
+    async fn check_background_session(&self, _expected_session: &str) -> Result<()> {
+        Err(Error::tool(
+            "eval",
+            "EVAL_BACKGROUND_HOST_UNAVAILABLE: no owned background host is active",
+        ))
+    }
+
+    /// Obtain the current owned host's privacy projection without awaiting
+    /// inside a synchronous progress callback. Background work must retain its
+    /// admission policy as a floor as well as applying this fresh projection.
+    fn background_privacy(
+        &self,
+        _expected_session: &str,
+    ) -> Result<crate::text_completion::AuxiliaryPrivacySnapshot> {
+        Err(Error::tool(
+            "eval",
+            "EVAL_BACKGROUND_PRIVACY: this host cannot publish live background privacy",
+        ))
+    }
+
     /// `expected_session` is captured by the native caller before admission,
     /// never supplied by guest code or resolved afresh at the first tool call.
     async fn call_tool(
@@ -307,6 +346,34 @@ pub trait ToolInvocationHost: Send + Sync {
         call: crate::model::ToolCall,
         expected_session: &str,
     ) -> Result<ToolOutput>;
+
+    /// Scheduling information for an explicit batch. This is not execution
+    /// authority: the host must recheck the dispatched tool's actual effects
+    /// after policy callbacks when admitting a parallel call. Custom hosts
+    /// remain serial unless they explicitly provide a safe implementation.
+    fn tool_effects(&self, _call: &crate::model::ToolCall) -> ToolEffects {
+        ToolEffects::write()
+    }
+
+    /// Maximum compatible calls this host can execute within one invocation.
+    fn tool_parallelism(&self) -> usize {
+        1
+    }
+
+    /// Execute under a parallel-only admission requirement. The actual tool
+    /// handle and restored arguments must still be parallel-safe immediately
+    /// before execution, including after approvals and extension hooks.
+    /// Returning scheduling metadata alone does not opt a custom host in.
+    async fn call_tool_parallel(
+        &self,
+        _call: crate::model::ToolCall,
+        _expected_session: &str,
+    ) -> Result<ToolOutput> {
+        Err(Error::tool(
+            "eval",
+            "EVAL_BRIDGE_PARALLEL_UNAVAILABLE: this host does not admit parallel tool calls",
+        ))
+    }
 
     /// Capture non-secret model affinity before presenting a sampling review.
     /// Standalone or custom hosts must explicitly opt into this capability.
@@ -399,6 +466,19 @@ pub trait Tool: Send + Sync {
         None
     }
 
+    /// Native Read/Grep input-dependent transport/backend admission. Factory
+    /// callers classify the rebased input before granting additional effects.
+    /// Other tools retain their existing host-call capability contracts.
+    #[doc(hidden)]
+    fn native_read_admission(
+        &self,
+        _input: &serde_json::Value,
+        _cwd: Option<&str>,
+        _options: &serde_json::Value,
+    ) -> Option<Result<ToolEffects>> {
+        None
+    }
+
     /// Delegate an imported factory to the admitted native implementation.
     /// Relative paths are rebased, but the tool's configured cwd and live
     /// workspace remain authoritative for access checks and root revocation.
@@ -421,6 +501,23 @@ pub trait Tool: Send + Sync {
         let input =
             rebase_builtin_factory_input(self.name(), input, cwd, configured_cwd, workspace)?;
         self.execute(tool_call_id, input, on_update).await
+    }
+
+    /// Execute a native factory under the effects granted by its host policy.
+    /// The default preserves existing factory implementations.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_from_factory_with_admitted_effects(
+        &self,
+        tool_call_id: &str,
+        input: serde_json::Value,
+        cwd: Option<&str>,
+        options: &serde_json::Value,
+        on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+        _admitted_effects: ToolEffects,
+    ) -> Result<ToolOutput> {
+        self.execute_from_factory(tool_call_id, input, cwd, options, on_update)
+            .await
     }
 
     /// Execute with this invocation's live auxiliary-provider privacy policy.
@@ -475,6 +572,25 @@ pub trait Tool: Send + Sync {
         } else {
             self.execute_with_auxiliary_privacy(tool_call_id, input, on_update, context.protect)
                 .await
+        }
+    }
+
+    /// Execute under one immutable effect ceiling captured before policy
+    /// awaits. Native input-dependent backends enforce it at dispatch; legacy
+    /// tools retain their existing invocation and direct-call behavior.
+    async fn execute_with_admitted_effects(
+        &self,
+        tool_call_id: &str,
+        input: serde_json::Value,
+        on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+        context: Option<ToolInvocationContext<'_>>,
+        _admitted_effects: ToolEffects,
+    ) -> Result<ToolOutput> {
+        if let Some(context) = context {
+            self.execute_with_invocation(tool_call_id, input, on_update, context)
+                .await
+        } else {
+            self.execute(tool_call_id, input, on_update).await
         }
     }
 
@@ -2082,8 +2198,6 @@ const TOOL_OUTPUT_CACHE_MAX_ENTRY_BYTES: usize = DEFAULT_MAX_BYTES + 64 * 1024;
 const TOOL_OUTPUT_CACHE_MAX_FINGERPRINT_FILES: usize = 2048;
 const TOOL_OUTPUT_CACHE_MAX_FINGERPRINT_BYTES: u64 = 8 * 1024 * 1024;
 const TOOL_OUTPUT_CACHE_MAX_FILE_HASH_BYTES: u64 = 2 * 1024 * 1024;
-const GREP_CONTEXT_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
-const GREP_CONTEXT_MAX_LINES: usize = 200_000;
 const RECURSIVE_SCAN_IGNORE_CONTROL_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 #[cfg(unix)]
@@ -2116,7 +2230,7 @@ fn opened_file_matches_metadata_snapshot(
     true
 }
 
-fn open_regular_file_for_capped_read(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_regular_file_for_capped_read(path: &Path) -> std::io::Result<std::fs::File> {
     // Resolve an intentional terminal symlink once, then refuse a second
     // terminal link swap while opening the resolved target. NONBLOCK keeps a
     // concurrent regular-file-to-FIFO swap from hanging the agent.
@@ -2124,7 +2238,11 @@ fn open_regular_file_for_capped_read(path: &Path) -> std::io::Result<std::fs::Fi
     let expected_metadata = std::fs::metadata(&resolved_path)?;
     if !expected_metadata.is_file() {
         return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+            if expected_metadata.is_dir() {
+                std::io::ErrorKind::IsADirectory
+            } else {
+                std::io::ErrorKind::InvalidInput
+            },
             format!("{} is not a regular file", path.display()),
         ));
     }
@@ -2139,6 +2257,7 @@ fn open_regular_file_for_capped_read(path: &Path) -> std::io::Result<std::fs::Fi
             rustix::fs::OFlags::RDONLY
                 | rustix::fs::OFlags::CLOEXEC
                 | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NOCTTY
                 | rustix::fs::OFlags::NONBLOCK,
             rustix::fs::Mode::empty(),
         )
@@ -2163,7 +2282,11 @@ fn open_regular_file_for_capped_read(path: &Path) -> std::io::Result<std::fs::Fi
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+            if metadata.is_dir() {
+                std::io::ErrorKind::IsADirectory
+            } else {
+                std::io::ErrorKind::InvalidInput
+            },
             format!("{} is not a regular file", path.display()),
         ));
     }
@@ -2324,24 +2447,6 @@ where
         cwd.join(path)
     };
     open_regular_file_within_roots_with(&path, &[cwd.to_path_buf()], before_open)
-}
-
-fn read_scoped_file_capped_sync(
-    path: &Path,
-    cwd: &Path,
-    max_bytes: u64,
-) -> std::io::Result<Vec<u8>> {
-    let file = open_scoped_regular_file_for_read_with(path, cwd, || {})?;
-    let mut contents = Vec::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut contents)?;
-    if u64::try_from(contents.len()).unwrap_or(u64::MAX) > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("{} exceeds {max_bytes} bytes", path.display()),
-        ));
-    }
-    Ok(contents)
 }
 
 pub(crate) fn read_file_capped_within_roots_sync(
@@ -2875,21 +2980,13 @@ fn fingerprint_directory_immediate(path: &Path) -> Option<[u8; 32]> {
     )
     .ok()?;
 
-    let mut entries = std::fs::read_dir(path)
-        .ok()?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .ok()?;
-    if entries.len() > TOOL_OUTPUT_CACHE_MAX_FINGERPRINT_FILES {
-        return None;
-    }
-    entries.sort_by_key(std::fs::DirEntry::file_name);
-
     let mut hasher = sha2::Sha256::new();
     update_fingerprint_metadata(&mut hasher, Path::new(""), &metadata);
-    for entry in entries {
-        let entry_path = entry.path();
-        let rel = entry.file_name();
-        let rel = Path::new(&rel);
+    let mut entries = Vec::new();
+    let mut remaining = TOOL_OUTPUT_CACHE_MAX_FINGERPRINT_FILES;
+    queue_fingerprint_children(path, &mut entries, &mut remaining)?;
+    while let Some(entry_path) = entries.pop() {
+        let rel = Path::new(entry_path.file_name()?);
         let entry_metadata = std::fs::symlink_metadata(&entry_path).ok()?;
         update_fingerprint_metadata(&mut hasher, rel, &entry_metadata);
         if entry_metadata.file_type().is_symlink() {
@@ -2917,10 +3014,9 @@ fn fingerprint_directory_recursive(path: &Path) -> Option<[u8; 32]> {
     )
     .ok()?;
 
-    let mut budget = FingerprintBudget::default();
     let mut hasher = sha2::Sha256::new();
     update_fingerprint_metadata(&mut hasher, Path::new(""), &metadata);
-    fingerprint_tree(path, path, &mut budget, &mut hasher)?;
+    fingerprint_tree(path, &mut hasher)?;
     Some(hasher.finalize().into())
 }
 
@@ -2930,33 +3026,29 @@ struct FingerprintBudget {
     bytes: u64,
 }
 
-fn fingerprint_tree(
-    root: &Path,
+/// Charge entries at enumeration time, before sorting or opening any of them.
+/// Keep paths rather than DirEntry handles so pending siblings do not pin
+/// directory descriptors. Pop in lexical order to preserve the cache digest.
+fn queue_fingerprint_children(
     dir: &Path,
-    budget: &mut FingerprintBudget,
-    hasher: &mut sha2::Sha256,
+    pending: &mut Vec<PathBuf>,
+    remaining: &mut usize,
 ) -> Option<()> {
-    let dir_metadata = std::fs::metadata(dir).ok()?;
-    ensure_effective_mode_access(
-        &dir_metadata,
-        dir,
-        UNIX_ACCESS_READ | UNIX_ACCESS_SEARCH,
-        "cache directory scanning",
-    )
-    .ok()?;
-    let mut entries = std::fs::read_dir(dir)
-        .ok()?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .ok()?;
-    entries.sort_by_key(std::fs::DirEntry::path);
+    let start = pending.len();
+    for entry in std::fs::read_dir(dir).ok()? {
+        *remaining = remaining.checked_sub(1)?;
+        pending.push(entry.ok()?.path());
+    }
+    pending[start..].sort_unstable_by(|a, b| b.cmp(a));
+    Some(())
+}
 
-    for entry in entries {
-        budget.entries = budget.entries.saturating_add(1);
-        if budget.entries > TOOL_OUTPUT_CACHE_MAX_FINGERPRINT_FILES {
-            return None;
-        }
-
-        let entry_path = entry.path();
+fn fingerprint_tree(root: &Path, hasher: &mut sha2::Sha256) -> Option<()> {
+    let mut pending = Vec::new();
+    let mut remaining_entries = TOOL_OUTPUT_CACHE_MAX_FINGERPRINT_FILES;
+    let mut remaining_bytes = TOOL_OUTPUT_CACHE_MAX_FINGERPRINT_BYTES;
+    queue_fingerprint_children(root, &mut pending, &mut remaining_entries)?;
+    while let Some(entry_path) = pending.pop() {
         let rel = entry_path.strip_prefix(root).unwrap_or(&entry_path);
         let metadata = std::fs::symlink_metadata(&entry_path).ok()?;
         update_fingerprint_metadata(hasher, rel, &metadata);
@@ -2964,7 +3056,14 @@ fn fingerprint_tree(
         if metadata.file_type().is_symlink() {
             update_symlink_target(hasher, &entry_path);
         } else if metadata.is_dir() {
-            fingerprint_tree(root, &entry_path, budget, hasher)?;
+            ensure_effective_mode_access(
+                &metadata,
+                &entry_path,
+                UNIX_ACCESS_READ | UNIX_ACCESS_SEARCH,
+                "cache directory scanning",
+            )
+            .ok()?;
+            queue_fingerprint_children(&entry_path, &mut pending, &mut remaining_entries)?;
         } else if metadata.is_file() {
             if metadata.len() > TOOL_OUTPUT_CACHE_MAX_FILE_HASH_BYTES {
                 return None;
@@ -2976,12 +3075,11 @@ fn fingerprint_tree(
                 "cache file reading",
             )
             .ok()?;
-            budget.bytes = budget.bytes.saturating_add(metadata.len());
-            if budget.bytes > TOOL_OUTPUT_CACHE_MAX_FINGERPRINT_BYTES {
+            remaining_bytes = remaining_bytes.checked_sub(metadata.len())?;
+            let bytes = read_file_capped_sync(&entry_path, metadata.len()).ok()?;
+            if u64::try_from(bytes.len()).ok()? != metadata.len() {
                 return None;
             }
-            let bytes =
-                read_file_capped_sync(&entry_path, TOOL_OUTPUT_CACHE_MAX_FILE_HASH_BYTES).ok()?;
             hasher.update(sha2::Sha256::digest(&bytes));
         }
     }
@@ -5310,7 +5408,7 @@ fn atomic_parent_within_roots(canonical_parent: &Path, allowed_roots: &[PathBuf]
     })
 }
 
-fn atomic_replace_file(
+pub(crate) fn atomic_replace_file(
     target: &Path,
     allowed_roots: &[PathBuf],
     contents: &[u8],
@@ -6785,6 +6883,19 @@ impl ToolRegistry {
         self.discoverable.contains(name)
     }
 
+    /// Whether this snapshot still owns the native discovery dispatcher.
+    /// A host or extension may replace the name; its own implementation and
+    /// effects must then govern execution instead of the native interception.
+    pub(crate) fn has_generated_dispatcher(&self) -> bool {
+        self.generated_dispatcher.as_ref().is_some_and(|generated| {
+            let owned: Arc<dyn Tool> = generated.clone();
+            self.tools
+                .iter()
+                .find(|tool| tool.name() == "xdev")
+                .is_some_and(|tool| Arc::ptr_eq(tool, &owned))
+        })
+    }
+
     /// Promote a discoverable tool into the live schema set.
     pub fn mark_promoted(&mut self, name: &str) {
         if self.discoverable.remove(name) {
@@ -7408,6 +7519,40 @@ impl std::fmt::Debug for SharedToolRegistry {
 // Read Tool
 // ============================================================================
 
+/// A direct SDK tool call has no Agent dispatcher to install its live parent.
+/// Keep the resolver cancellable, and never turn unavailable session authority
+/// into a read from the explicit standalone hub.
+async fn resolve_bound_tool_hub(
+    tool_name: &'static str,
+    scope: Option<&crate::jobs::JobSessionScope>,
+    owner: &AgentCx,
+) -> Result<crate::agent_hub::SharedHub> {
+    let cancelled = || {
+        Error::tool(
+            tool_name,
+            "Command cancelled while resolving session authority",
+        )
+    };
+    owner.checkpoint().map_err(|_| cancelled())?;
+    let Some(scope) = scope else {
+        return Ok(crate::agent_hub::current_registry());
+    };
+    let lookup = owner.with_current(scope.invocation_agent_hub());
+    let cancellation = async {
+        let (sender, mut receiver) = asupersync::channel::oneshot::channel::<()>();
+        let _ = receiver.recv(owner.cx()).await;
+        drop(sender);
+    };
+    futures::pin_mut!(lookup, cancellation);
+    let hub = match futures::future::select(lookup, cancellation).await {
+        futures::future::Either::Left((resolved, _)) => resolved?,
+        futures::future::Either::Right(_) => return Err(cancelled()),
+    };
+    // A resolver may cancel its owner and return Ready in the same poll.
+    owner.checkpoint().map_err(|_| cancelled())?;
+    Ok(hub)
+}
+
 /// Input parameters for the read tool.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -7423,10 +7568,39 @@ struct ReadInput {
     rendered: bool,
 }
 
+/// Resource transports have the same effects whether their result is read
+/// directly or searched by grep. Decide from the route before resolving it:
+/// admission must not contact a remote host or launch its backend first.
+fn resource_read_effects(path: &str) -> Option<ToolEffects> {
+    if is_interim_response_path(path) {
+        // This route is write-only and fails before any resolver runs.
+        return Some(ToolEffects::read());
+    }
+    if !crate::url_router::has_scheme(path) {
+        return None;
+    }
+    let scheme = path.split_once("://").map_or("", |(scheme, _)| scheme);
+    let transport = match scheme {
+        "http" | "https" => ToolEffects::network(),
+        "pr" | "issue" | "ssh" => ToolEffects::process().union(ToolEffects::network()),
+        "conflict" => ToolEffects::process(),
+        "agent" if crate::agent_hub::ipc::inherited_channel_present() => {
+            ToolEffects::network()
+        }
+        "agent" | "skill" | "prompt" | "local" => ToolEffects::read(),
+        _ => ToolEffects::process().union(ToolEffects::network()),
+    };
+    Some(ToolEffects::read().union(transport))
+}
+
 #[derive(Clone)]
 pub struct ReadTool {
     cwd: PathBuf,
     text_file_client: TextFileClientScope,
+    job_session_scope: Option<crate::jobs::JobSessionScope>,
+    /// A policy-mediated call pins its ceiling on a private invocation clone.
+    /// Direct Tool callers retain their existing authority when this is None.
+    admitted_effects: Option<ToolEffects>,
     /// Whether to auto-resize images to fit token limits.
     auto_resize: bool,
     block_images: bool,
@@ -7444,6 +7618,8 @@ impl ReadTool {
         Self {
             cwd: cwd.to_path_buf(),
             text_file_client: TextFileClientScope::default(),
+            job_session_scope: None,
+            admitted_effects: None,
             workspace: WorkspaceHandle::default(),
             auto_resize: true,
             block_images: false,
@@ -7465,6 +7641,8 @@ impl ReadTool {
         Self {
             cwd: cwd.to_path_buf(),
             text_file_client: TextFileClientScope::default(),
+            job_session_scope: None,
+            admitted_effects: None,
             workspace: WorkspaceHandle::default(),
             auto_resize,
             block_images,
@@ -7487,6 +7665,8 @@ impl ReadTool {
         Self {
             cwd: cwd.to_path_buf(),
             text_file_client: TextFileClientScope::default(),
+            job_session_scope: None,
+            admitted_effects: None,
             workspace: WorkspaceHandle::default(),
             auto_resize: true,
             block_images: false,
@@ -7497,13 +7677,15 @@ impl ReadTool {
     }
 
     #[cfg(test)]
-    fn with_after_open_hook(
+    pub(crate) fn with_after_open_hook(
         cwd: &Path,
         after_open_hook: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         Self {
             cwd: cwd.to_path_buf(),
             text_file_client: TextFileClientScope::default(),
+            job_session_scope: None,
+            admitted_effects: None,
             workspace: WorkspaceHandle::default(),
             auto_resize: true,
             block_images: false,
@@ -7534,6 +7716,121 @@ where
 }
 
 impl ReadTool {
+    fn with_admitted_effects(&self, admitted: ToolEffects) -> Self {
+        let mut tool = self.clone();
+        tool.admitted_effects = Some(self.admitted_effects.map_or(admitted, |previous| {
+            ToolEffects {
+                bits: previous.bits & admitted.bits,
+            }
+        }));
+        tool
+    }
+
+    fn require_admitted_effects(&self, required: ToolEffects) -> Result<()> {
+        if self
+            .admitted_effects
+            .is_some_and(|admitted| admitted.union(required) != admitted)
+        {
+            return Err(Error::tool(
+                "read",
+                "[READ_EFFECTS_CHANGED] Read backend requires effects outside this admitted invocation; retry the read for fresh admission",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resolve routing without contacting a resource or invoking a helper.
+    /// Only a scoped regular-file prefix is inspected for SQLite detection.
+    /// Execution still checks the captured ceiling: the file may change after
+    /// this probe, during approval, or after the execution descriptor opens.
+    fn invocation_effects(&self, input: &ReadInput) -> Result<ToolEffects> {
+        let read = ToolEffects::read();
+        let process = read.union(ToolEffects::process());
+        if is_interim_response_path(&input.path) {
+            return Ok(read);
+        }
+        if !input.raw
+            && let Some(query) = structured_json::parse_path(&input.path)?
+        {
+            return Ok(resource_read_effects(&query.source_path)
+                .unwrap_or(read)
+                .union(ToolEffects::process()));
+        }
+        if let Some(effects) = resource_read_effects(&input.path) {
+            return Ok(effects);
+        }
+        if input.raw {
+            return Ok(read);
+        }
+        let sqlite = structured_sqlite::parse_path(&input.path)?;
+        let source = sqlite
+            .as_ref()
+            .map_or(input.path.as_str(), |request| request.source_path.as_str());
+        if crate::archive_read::parse_path(source)?.is_some() {
+            return Ok(read);
+        }
+        if sqlite
+            .as_ref()
+            .is_some_and(structured_sqlite::QueryRequest::has_selectors)
+        {
+            return Ok(process);
+        }
+        if sqlite.is_none() {
+            let literal_exists = if input.path.contains(':') {
+                let literal = resolve_read_path(&input.path, &self.cwd);
+                enforce_read_scope(&literal, &self.cwd, &self.workspace)
+                    .is_ok_and(|path| path.is_file())
+            } else {
+                false
+            };
+            if crate::media_tools::video::parse_target(&input.path, literal_exists)?.is_some() {
+                return Ok(process);
+            }
+        }
+        let path = resolve_read_path(source, &self.cwd);
+        let Ok(path) = enforce_read_scope(&path, &self.cwd, &self.workspace) else {
+            return Ok(read);
+        };
+        let mut roots = self.workspace.snapshot_or(&self.cwd).all();
+        roots.push(Config::global_dir());
+        let Ok(file) = open_regular_file_within_roots_with(&path, &roots, || {}) else {
+            // Missing on-disk files may still be readable from an editor.
+            // Failed probes grant no process authority to a later backend.
+            return Ok(read);
+        };
+        let mut prefix = [0_u8; 16];
+        let mut length = 0;
+        while length < prefix.len() {
+            match positioned_file_read(&file, &mut prefix[length..], length as u64) {
+                Ok(0) => break,
+                Ok(count) => length += count,
+                Err(_) => return Ok(read),
+            }
+        }
+        Ok(if structured_sqlite::is_sqlite(&prefix[..length]) {
+            process
+        } else {
+            read
+        })
+    }
+
+    async fn resolve_scheme_document(&self, path: &str) -> Result<crate::url_router::ResolvedDoc> {
+        if !path.starts_with("agent://") {
+            self.require_admitted_effects(
+                resource_read_effects(path).unwrap_or_else(|| self.effects()),
+            )?;
+            return crate::url_router::resolve(path, &self.cwd);
+        }
+        let owner = AgentCx::for_current_or_request();
+        let hub = resolve_bound_tool_hub("read", self.job_session_scope.as_ref(), &owner).await?;
+        let _hub = crate::agent_hub::enter_registry(hub);
+        let _owner = owner.cx().clone().set_current_restricted();
+        self.require_admitted_effects(
+            resource_read_effects(path).unwrap_or_else(|| self.effects()),
+        )?;
+        crate::url_router::resolve(path, &self.cwd)
+    }
+
     async fn execute_json_query(
         &self,
         input: &ReadInput,
@@ -7563,7 +7860,8 @@ impl ReadTool {
             }
             outcome.content.into_bytes()
         } else if crate::url_router::has_scheme(&source) {
-            crate::url_router::resolve(&source, &self.cwd)?
+            self.resolve_scheme_document(&source)
+                .await?
                 .content
                 .into_bytes()
         } else {
@@ -7630,7 +7928,7 @@ impl ReadTool {
             })
             .await;
         }
-        let resolved = crate::url_router::resolve(&input.path, &self.cwd)?;
+        let resolved = self.resolve_scheme_document(&input.path).await?;
         let total_lines = resolved.content.lines().count();
         let start_line = input
             .offset
@@ -7912,6 +8210,64 @@ fn window_read_output(
 #[async_trait]
 #[allow(clippy::unnecessary_literal_bound)]
 impl Tool for ReadTool {
+    fn native_read_admission(
+        &self,
+        input: &serde_json::Value,
+        cwd: Option<&str>,
+        options: &serde_json::Value,
+    ) -> Option<Result<ToolEffects>> {
+        Some((|| {
+            validate_builtin_factory_options("read", options, &["autoResizeImages"])?;
+            if options
+                .get("autoResizeImages")
+                .is_some_and(|value| !value.is_boolean())
+            {
+                return Err(Error::validation(
+                    "read factory autoResizeImages must be a boolean",
+                ));
+            }
+            let input = rebase_builtin_factory_input(
+                "read",
+                input.clone(),
+                cwd,
+                &self.cwd,
+                &self.workspace,
+            )?;
+            Ok(self.effects_for_input(&input))
+        })())
+    }
+
+    async fn execute_with_admitted_effects(
+        &self,
+        tool_call_id: &str,
+        input: serde_json::Value,
+        on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+        context: Option<ToolInvocationContext<'_>>,
+        admitted_effects: ToolEffects,
+    ) -> Result<ToolOutput> {
+        let tool = self.with_admitted_effects(admitted_effects);
+        if let Some(context) = context {
+            tool.execute_with_invocation(tool_call_id, input, on_update, context)
+                .await
+        } else {
+            tool.execute(tool_call_id, input, on_update).await
+        }
+    }
+
+    async fn execute_from_factory_with_admitted_effects(
+        &self,
+        tool_call_id: &str,
+        input: serde_json::Value,
+        cwd: Option<&str>,
+        options: &serde_json::Value,
+        on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+        admitted_effects: ToolEffects,
+    ) -> Result<ToolOutput> {
+        self.with_admitted_effects(admitted_effects)
+            .execute_from_factory(tool_call_id, input, cwd, options, on_update)
+            .await
+    }
+
     async fn execute_from_factory(
         &self,
         tool_call_id: &str,
@@ -7933,6 +8289,10 @@ impl Tool for ReadTool {
 
     fn bind_text_file_client_scope(&mut self, scope: TextFileClientScope) {
         self.text_file_client = scope;
+    }
+
+    fn bind_job_session_scope(&mut self, scope: crate::jobs::JobSessionScope) {
+        self.job_session_scope = Some(scope);
     }
 
     fn name(&self) -> &str {
@@ -7980,6 +8340,16 @@ impl Tool for ReadTool {
 
     fn effects(&self) -> ToolEffects {
         ToolEffects::read()
+            .union(ToolEffects::network())
+            .union(ToolEffects::process())
+    }
+
+    fn effects_for_input(&self, input: &serde_json::Value) -> ToolEffects {
+        let Ok(input) = serde_json::from_value::<ReadInput>(input.clone()) else {
+            return self.effects();
+        };
+        self.invocation_effects(&input)
+            .unwrap_or_else(|_| self.effects())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -8004,6 +8374,10 @@ impl Tool for ReadTool {
             ));
         }
 
+        if let Some(effects) = resource_read_effects(&input.path) {
+            self.require_admitted_effects(effects)?;
+        }
+
         // A reply's ignored suffix must not turn it into a structured-file
         // query before the URL router can explain that it is write-only.
         if is_interim_response_path(&input.path) {
@@ -8013,6 +8387,7 @@ impl Tool for ReadTool {
         if !input.raw
             && let Some(request) = structured_json::parse_path(&input.path)?
         {
+            self.require_admitted_effects(ToolEffects::process())?;
             return self.execute_json_query(&input, request).await;
         }
 
@@ -8120,6 +8495,7 @@ impl Tool for ReadTool {
             }
             let request = sqlite_request
                 .unwrap_or_else(|| structured_sqlite::QueryRequest::plain(input.path.clone()));
+            self.require_admitted_effects(ToolEffects::process())?;
             let mut outcome =
                 structured_sqlite::execute(request, std_file, path.clone(), sqlite_roots).await?;
             outcome.metadata["path"] = serde_json::json!(path.to_string_lossy());
@@ -8148,6 +8524,7 @@ impl Tool for ReadTool {
                     "[VIDEO_READ_OPTIONS] Video frames do not support hashline, offset, or limit; use a frame or timestamp suffix on the path",
                 ));
             }
+            self.require_admitted_effects(ToolEffects::process())?;
             return crate::media_tools::video::render_open_file(
                 std_file,
                 PathBuf::from(video.path),
@@ -8776,6 +9153,7 @@ pub struct BashTool {
     command_prefix: Option<String>,
     artifact_root: Option<PathBuf>,
     job_session_scope: crate::jobs::JobSessionScope,
+    hub_session_bound: bool,
     terminal_client: TerminalClientScope,
     /// Mediation settings (`bash.mediation*`, bd-cv653.1.7).
     mediation: Option<crate::config::BashSettings>,
@@ -9004,6 +9382,8 @@ async fn execute_bash_spawn(
     on_update: Option<&(dyn Fn(ToolUpdate) + Send + Sync)>,
     use_pty: bool,
     shell_state: Option<&bash_session::ShellTransaction>,
+    cancellation: Option<&std::sync::atomic::AtomicBool>,
+    cleanup: Option<&crate::jobs::JobScopeInvocation>,
 ) -> Result<BashRunResult> {
     if use_pty {
         run_bash_command_pty(
@@ -9014,6 +9394,8 @@ async fn execute_bash_spawn(
             timeout_secs,
             on_update,
             shell_state,
+            cancellation,
+            cleanup,
         )
         .await
     } else {
@@ -9025,6 +9407,8 @@ async fn execute_bash_spawn(
             timeout_secs,
             on_update,
             shell_state,
+            cancellation,
+            cleanup,
             None,
         )
         .await
@@ -9303,6 +9687,8 @@ pub(crate) async fn run_bash_command(
         on_update,
         None,
         None,
+        None,
+        None,
     )
     .await
 }
@@ -9336,6 +9722,10 @@ fn check_bash_wait_authority(owner: &AgentCx) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn bash_invocation_cancelled(cancellation: Option<&std::sync::atomic::AtomicBool>) -> bool {
+    cancellation.is_some_and(|signal| signal.load(std::sync::atomic::Ordering::Acquire))
 }
 
 /// Report cancellation before any shell or extension hook has started.
@@ -9390,6 +9780,8 @@ pub(crate) async fn run_bash_command_with_control_timeout(
         timeout_secs,
         None,
         None,
+        None,
+        None,
         Some(control),
     )
     .await
@@ -9404,6 +9796,8 @@ async fn run_bash_command_with_state(
     timeout_secs: Option<u64>,
     on_update: Option<&(dyn Fn(ToolUpdate) + Send + Sync)>,
     shell_state: Option<&bash_session::ShellTransaction>,
+    cancellation: Option<&std::sync::atomic::AtomicBool>,
+    cleanup: Option<&crate::jobs::JobScopeInvocation>,
     mut control: Option<BashRunControl<'_>>,
 ) -> Result<BashRunResult> {
     let timeout_secs = match timeout_secs {
@@ -9422,6 +9816,7 @@ async fn run_bash_command_with_state(
     if control
         .as_mut()
         .is_some_and(|control| (control.abort_requested)())
+        || bash_invocation_cancelled(cancellation)
         || cx.checkpoint().is_err()
     {
         return Ok(bash_cancelled_before_start(timeout_secs));
@@ -9490,6 +9885,7 @@ async fn run_bash_command_with_state(
     if control
         .as_mut()
         .is_some_and(|control| (control.abort_requested)())
+        || bash_invocation_cancelled(cancellation)
         || cx.checkpoint().is_err()
     {
         return Ok(bash_cancelled_before_start(timeout_secs));
@@ -9512,7 +9908,8 @@ async fn run_bash_command_with_state(
     // parent copies must not keep the Windows writers alive after shell exit.
     drop(cmd);
     let mut guard = ProcessGuard::new(child, ProcessCleanupMode::ProcessGroupTree)
-        .with_shell_state(shell_state);
+        .with_shell_state(shell_state)
+        .with_scope_invocation(cleanup);
 
     #[cfg(not(windows))]
     let stdout = guard
@@ -9572,6 +9969,7 @@ async fn run_bash_command_with_state(
         if control
             .as_mut()
             .is_some_and(|control| (control.abort_requested)())
+            || bash_invocation_cancelled(cancellation)
         {
             cancelled = true;
             cancellation_reason = Some(BashCancellationReason::AmbientCancellation);
@@ -9858,7 +10256,7 @@ fn assemble_bash_run_result(
 /// interactive shell. The observable tool contract — output truncation,
 /// timeout/tree-kill, cancellation, streaming updates, `BashRunResult` — is
 /// identical to the pipe path.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) async fn run_bash_command_pty(
     cwd: &Path,
     shell_path: Option<&str>,
@@ -9867,8 +10265,10 @@ pub(crate) async fn run_bash_command_pty(
     timeout_secs: Option<u64>,
     on_update: Option<&(dyn Fn(ToolUpdate) + Send + Sync)>,
     shell_state: Option<&bash_session::ShellTransaction>,
+    cancellation: Option<&std::sync::atomic::AtomicBool>,
+    cleanup: Option<&crate::jobs::JobScopeInvocation>,
 ) -> Result<BashRunResult> {
-    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+    use portable_pty::{CommandBuilder, PtySize};
 
     let timeout_secs = match timeout_secs {
         None => Some(DEFAULT_BASH_TIMEOUT_SECS),
@@ -9876,7 +10276,7 @@ pub(crate) async fn run_bash_command_pty(
         Some(value) => Some(value),
     };
     let cx = AgentCx::for_current_or_request();
-    if cx.checkpoint().is_err() {
+    if bash_invocation_cancelled(cancellation) || cx.checkpoint().is_err() {
         return Ok(bash_cancelled_before_start(timeout_secs));
     }
     check_bash_spawn_authority(&cx)?;
@@ -9900,15 +10300,13 @@ pub(crate) async fn run_bash_command_pty(
     let shell = shell_path.map_or_else(default_bash_shell, |path| Ok(path.to_string()))?;
     let shell = shell.as_str();
 
-    let pty_system = native_pty_system();
-    let pair = pty_system
-        .openpty(PtySize {
-            rows: 40,
-            cols: 120,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .map_err(|e| Error::tool("bash", format!("Failed to allocate PTY: {e}")))?;
+    let pair = open_pty_pair(PtySize {
+        rows: 40,
+        cols: 120,
+        pixel_width: 0,
+        pixel_height: 0,
+    })
+    .map_err(|e| Error::tool("bash", format!("Failed to allocate PTY: {e}")))?;
     #[cfg(unix)]
     prepare_bash_pty_master(pair.master.as_ref())?;
 
@@ -9927,14 +10325,12 @@ pub(crate) async fn run_bash_command_pty(
     // portable-pty puts the child in its own session (setsid) on unix, so the
     // child pid is its process-group id and the shared tree-kill helpers work
     // exactly as they do for the pipe path's isolated process group.
-    if cx.checkpoint().is_err() {
+    if bash_invocation_cancelled(cancellation) || cx.checkpoint().is_err() {
         return Ok(bash_cancelled_before_start(timeout_secs));
     }
-    let child = pair
-        .slave
-        .spawn_command(pty_cmd)
+    let child = spawn_pty_command(pair.slave.as_ref(), pty_cmd)
         .map_err(|e| Error::tool("bash", format!("Failed to spawn shell {shell} on PTY: {e}")))?;
-    let mut child = PtyProcessGuard::new(child, shell_state);
+    let mut child = PtyProcessGuard::new(child, shell_state, cleanup);
     // Drop our handle to the slave side so the master sees EOF when the child
     // exits; otherwise the pump thread would block forever.
     drop(pair.slave);
@@ -9956,7 +10352,13 @@ pub(crate) async fn run_bash_command_pty(
         pumps
     };
     #[cfg(not(unix))]
-    let pty_thread = thread::spawn(move || pump_stream(reader, "pty", &tx, None));
+    let pty_thread = {
+        let cleanup = cleanup.cloned();
+        thread::spawn(move || {
+            pump_stream(reader, "pty", &tx, None);
+            drop(cleanup);
+        })
+    };
 
     let max_chunks_bytes = DEFAULT_MAX_BYTES.saturating_mul(2);
     let mut bash_output = BashOutputState::new(max_chunks_bytes);
@@ -9985,6 +10387,14 @@ pub(crate) async fn run_bash_command_pty(
 
         if updated {
             emit_bash_update(&bash_output, on_update)?;
+        }
+
+        if bash_invocation_cancelled(cancellation) {
+            cancelled = true;
+            cancellation_reason = Some(BashCancellationReason::AmbientCancellation);
+            let _ = child.kill();
+            exit_code = Some(-1);
+            break;
         }
 
         match child.try_wait() {
@@ -10123,6 +10533,7 @@ impl BashTool {
             command_prefix: None,
             artifact_root: None,
             job_session_scope: crate::jobs::JobSessionScope::default(),
+            hub_session_bound: false,
             terminal_client: TerminalClientScope::default(),
             mediation: None,
         }
@@ -10139,6 +10550,7 @@ impl BashTool {
             command_prefix,
             artifact_root: None,
             job_session_scope: crate::jobs::JobSessionScope::default(),
+            hub_session_bound: false,
             terminal_client: TerminalClientScope::default(),
             mediation: None,
         }
@@ -10465,6 +10877,7 @@ impl BashTool {
             command_prefix: None,
             artifact_root: Some(artifact_root.to_path_buf()),
             job_session_scope: crate::jobs::JobSessionScope::default(),
+            hub_session_bound: false,
             terminal_client: TerminalClientScope::default(),
             mediation: None,
         }
@@ -10601,13 +11014,13 @@ impl Tool for BashTool {
 
     fn bind_job_session_scope(&mut self, scope: crate::jobs::JobSessionScope) {
         self.job_session_scope = scope;
+        self.hub_session_bound = true;
     }
 
     fn bind_terminal_client_scope(&mut self, scope: TerminalClientScope) {
         self.terminal_client = scope;
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn execute(
         &self,
         tool_call_id: &str,
@@ -10621,13 +11034,75 @@ impl Tool for BashTool {
         owner
             .checkpoint()
             .map_err(|_| Error::tool("bash", "Command cancelled before spawn"))?;
+        let cleanup = self
+            .hub_session_bound
+            .then(|| self.job_session_scope.begin_invocation())
+            .transpose()?;
+        let hub = resolve_bound_tool_hub(
+            "bash",
+            self.hub_session_bound.then_some(&self.job_session_scope),
+            &owner,
+        )
+        .await?;
+        let cancellation = self
+            .hub_session_bound
+            .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let execution = crate::agent_hub::with_registry(
+            hub,
+            owner.with_current(self.execute_in_hub(
+                tool_call_id,
+                input,
+                on_update,
+                &owner,
+                cancellation.as_ref(),
+                cleanup.as_ref(),
+            )),
+        );
+        if !self.hub_session_bound {
+            return execution.await;
+        }
+        // Direct foreground/PTY calls do not enter the jobs registry. Retire
+        // them with their live scope too, retaining the original future so
+        // its process supervisor can kill, drain and reap during cancellation.
+        // Keep cancellation local: the caller's Cx can own another live
+        // registry whose foreground command must remain available.
+        // Poll shutdown first: a closed scope must not start more work. Normal
+        // completion only drops the observer; promoted jobs keep their owner.
+        let shutdown = self.job_session_scope.wait_for_shutdown();
+        futures::pin_mut!(shutdown, execution);
+        match futures::future::select(shutdown, execution).await {
+            futures::future::Either::Left(((), execution)) => {
+                if let Some(cancellation) = &cancellation {
+                    cancellation.store(true, std::sync::atomic::Ordering::Release);
+                }
+                execution.await
+            }
+            futures::future::Either::Right((output, _)) => output,
+        }
+    }
+}
+
+impl BashTool {
+    #[allow(clippy::too_many_lines)]
+    async fn execute_in_hub(
+        &self,
+        tool_call_id: &str,
+        input: BashInput,
+        on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+        owner: &AgentCx,
+        cancellation: Option<&Arc<std::sync::atomic::AtomicBool>>,
+        cleanup: Option<&crate::jobs::JobScopeInvocation>,
+    ) -> Result<ToolOutput> {
+        if bash_invocation_cancelled(cancellation.map(Arc::as_ref)) {
+            return Err(Error::tool("bash", "Command cancelled before spawn"));
+        }
         let client_terminal = if input.background == Some(true) {
             None
         } else {
             self.terminal_client.get()?
         };
         if input.background != Some(true) && client_terminal.is_none() {
-            check_bash_wait_authority(&owner)?;
+            check_bash_wait_authority(owner)?;
         }
         // PTY auto-selection (bd-cv653.1.7): isatty-requiring commands get a
         // real pseudo-terminal when `bash.pty` is auto/always; the tool
@@ -10670,7 +11145,7 @@ impl Tool for BashTool {
                 .unwrap_or(true);
         let background_session_id =
             if input.background == Some(true) || auto_background || persistent {
-                Some(self.job_session_scope.session_id().await?)
+                Some(self.job_session_scope.invocation_session_id().await?)
             } else {
                 None
             };
@@ -10691,6 +11166,8 @@ impl Tool for BashTool {
                 .is_some_and(|name| name == "bash")
             {
                 match bash_session::acquire(
+                    self.hub_session_bound
+                        .then(|| self.job_session_scope.instance_id()),
                     background_session_id.as_deref().ok_or_else(|| {
                         Error::tool("bash", "session shell scope was not resolved")
                     })?,
@@ -10811,7 +11288,9 @@ impl Tool for BashTool {
 
         // Every execution route passes the same mediation gate above.
         if let Some(client) = client_terminal {
-            let command = self.client_terminal_command(&input)?;
+            let mut command = self.client_terminal_command(&input)?;
+            command.cancellation = cancellation.cloned();
+            command.cleanup = cleanup.cloned();
             owner
                 .checkpoint()
                 .map_err(|_| Error::tool("bash", "Command cancelled before client dispatch"))?;
@@ -10902,6 +11381,8 @@ impl Tool for BashTool {
             on_update.as_deref(),
             use_pty,
             shell_state.as_ref(),
+            cancellation.map(Arc::as_ref),
+            cleanup,
         )
         .await?;
 
@@ -10947,6 +11428,7 @@ struct JobsInput {
 /// registry (bd-cv653.5.4).
 pub struct JobsTool {
     job_session_scope: crate::jobs::JobSessionScope,
+    hub_session_bound: bool,
 }
 
 impl JobsTool {
@@ -10954,6 +11436,7 @@ impl JobsTool {
     pub fn new() -> Self {
         Self {
             job_session_scope: crate::jobs::JobSessionScope::default(),
+            hub_session_bound: false,
         }
     }
 }
@@ -10976,8 +11459,8 @@ impl Tool for JobsTool {
     }
 
     fn description(&self) -> &str {
-        "Manage this session's background bash jobs, async subagent tasks and \
-         retained eval model requests. \
+        "Manage this session's background bash jobs, async subagent tasks, \
+         whole eval cells and retained eval model requests. \
          Actions: `list` (jobs with status/pid/artifact), `wait` (wait until a job \
          settles, bounded; timeoutMs:0 polls), `cancel` (stop owned work and its \
          child process tree). Native task snapshots include their complete \
@@ -11011,8 +11494,23 @@ impl Tool for JobsTool {
         ToolEffects::process()
     }
 
+    fn effects_for_input(&self, input: &serde_json::Value) -> ToolEffects {
+        let Ok(input) = JobsInput::deserialize(input) else {
+            return self.effects();
+        };
+        match input.action.trim().to_ascii_lowercase().as_str() {
+            "list" => ToolEffects::read(),
+            // A wait observes retained work without cancelling it or consuming
+            // its completion notice. Keep the wait in order so later calls can
+            // rely on the observed settlement, including during planning.
+            "wait" => ToolEffects::read().with_ordered_execution(),
+            _ => self.effects(),
+        }
+    }
+
     fn bind_job_session_scope(&mut self, scope: crate::jobs::JobSessionScope) {
         self.job_session_scope = scope;
+        self.hub_session_bound = true;
     }
 
     async fn execute(
@@ -11023,41 +11521,46 @@ impl Tool for JobsTool {
     ) -> Result<ToolOutput> {
         let input: JobsInput =
             serde_json::from_value(input).map_err(|e| Error::validation(e.to_string()))?;
-        let owner_session_id = self.job_session_scope.session_id().await?;
-        let action = input.action.trim().to_ascii_lowercase();
-        let payload = match action.as_str() {
-            "list" => {
-                let jobs = crate::jobs::list(&owner_session_id)?;
-                serde_json::json!({ "schema": crate::jobs::JOB_SCHEMA, "jobs": jobs })
-            }
-            "wait" => {
-                let job_id = input
-                    .job_id
-                    .as_deref()
-                    .ok_or_else(|| Error::validation("jobs wait requires jobId".to_string()))?;
-                let budget_ms = input.timeout_ms.unwrap_or(30_000).min(600_000);
-                let snapshot = crate::jobs::wait_async(
-                    &owner_session_id,
-                    job_id,
-                    std::time::Duration::from_millis(budget_ms),
-                )
-                .await?;
-                serde_json::to_value(&snapshot)?
-            }
-            "cancel" => {
-                let job_id = input
-                    .job_id
-                    .as_deref()
-                    .ok_or_else(|| Error::validation("jobs cancel requires jobId".to_string()))?;
-                let snapshot = crate::jobs::cancel_async(&owner_session_id, job_id).await?;
-                serde_json::to_value(&snapshot)?
-            }
-            other => {
-                return Err(Error::validation(format!(
-                    "Unknown jobs action '{other}'; expected list, wait, or cancel"
-                )));
-            }
+        let hub = if self.hub_session_bound {
+            self.job_session_scope.invocation_agent_hub().await?
+        } else {
+            crate::agent_hub::current_registry()
         };
+        let action = input.action.trim().to_ascii_lowercase();
+        let payload = crate::agent_hub::with_registry(hub, async {
+            let owner_session_id = self.job_session_scope.invocation_session_id().await?;
+            match action.as_str() {
+                "list" => {
+                    let jobs = crate::jobs::list(&owner_session_id)?;
+                    Ok(serde_json::json!({ "schema": crate::jobs::JOB_SCHEMA, "jobs": jobs }))
+                }
+                "wait" => {
+                    let job_id = input
+                        .job_id
+                        .as_deref()
+                        .ok_or_else(|| Error::validation("jobs wait requires jobId".to_string()))?;
+                    let budget_ms = input.timeout_ms.unwrap_or(30_000).min(600_000);
+                    let snapshot = crate::jobs::wait_async(
+                        &owner_session_id,
+                        job_id,
+                        std::time::Duration::from_millis(budget_ms),
+                    )
+                    .await?;
+                    Ok(serde_json::to_value(&snapshot)?)
+                }
+                "cancel" => {
+                    let job_id = input.job_id.as_deref().ok_or_else(|| {
+                        Error::validation("jobs cancel requires jobId".to_string())
+                    })?;
+                    let snapshot = crate::jobs::cancel_async(&owner_session_id, job_id).await?;
+                    Ok(serde_json::to_value(&snapshot)?)
+                }
+                other => Err(Error::validation(format!(
+                    "Unknown jobs action '{other}'; expected list, wait, or cancel"
+                ))),
+            }
+        })
+        .await?;
         let text = match action.as_str() {
             "list" => {
                 let count = payload["jobs"].as_array().map_or(0, Vec::len);
@@ -11510,6 +12013,7 @@ struct HubReadyInput {
 pub struct HubTool {
     cwd: PathBuf,
     job_session_scope: crate::jobs::JobSessionScope,
+    hub_session_bound: bool,
 }
 
 impl HubTool {
@@ -11517,6 +12021,7 @@ impl HubTool {
         Self {
             cwd: cwd.to_path_buf(),
             job_session_scope: crate::jobs::JobSessionScope::default(),
+            hub_session_bound: false,
         }
     }
 }
@@ -11608,6 +12113,7 @@ impl Tool for HubTool {
 
     fn bind_job_session_scope(&mut self, scope: crate::jobs::JobSessionScope) {
         self.job_session_scope = scope;
+        self.hub_session_bound = true;
     }
 
     #[allow(clippy::too_many_lines)]
@@ -11620,36 +12126,44 @@ impl Tool for HubTool {
         let input: HubInput =
             serde_json::from_value(input).map_err(|e| Error::validation(e.to_string()))?;
         let op = input.op.trim().to_ascii_lowercase();
-        let dispatched = if op == "agent"
-            && input
-                .action
-                .as_deref()
-                .is_some_and(|action| action.trim().eq_ignore_ascii_case("wait"))
-        {
-            Self::dispatch_agent_wait(&input).await
-        } else if op == "agent" && crate::agent_hub::ipc::inherited_channel_present() {
-            Self::dispatch_inherited_agent(&input).await
-        } else if op == "agent"
-            && input
-                .action
-                .as_deref()
-                .is_some_and(|action| action.eq_ignore_ascii_case("revive"))
-        {
-            match input.name.as_deref().filter(|id| !id.trim().is_empty()) {
-                Some(id) => crate::subagents::revive_child(id, on_update).await,
-                None => Err(Error::validation(
-                    "hub agent revive requires name (child run id)",
-                )),
-            }
+        let hub = if self.hub_session_bound {
+            self.job_session_scope.invocation_agent_hub().await?
         } else {
-            self.dispatch(&op, &input)
-                .await
-                .map(|(text, details)| ToolOutput {
-                    content: vec![ContentBlock::Text(TextContent::new(text))],
-                    details: Some(details),
-                    is_error: false,
-                })
+            crate::agent_hub::current_registry()
         };
+        let dispatched = crate::agent_hub::with_registry(hub, async {
+            if op == "agent"
+                && input
+                    .action
+                    .as_deref()
+                    .is_some_and(|action| action.trim().eq_ignore_ascii_case("wait"))
+            {
+                Self::dispatch_agent_wait(&input).await
+            } else if op == "agent" && crate::agent_hub::ipc::inherited_channel_present() {
+                Self::dispatch_inherited_agent(&input).await
+            } else if op == "agent"
+                && input
+                    .action
+                    .as_deref()
+                    .is_some_and(|action| action.eq_ignore_ascii_case("revive"))
+            {
+                match input.name.as_deref().filter(|id| !id.trim().is_empty()) {
+                    Some(id) => crate::subagents::revive_child(id, on_update).await,
+                    None => Err(Error::validation(
+                        "hub agent revive requires name (child run id)",
+                    )),
+                }
+            } else {
+                self.dispatch(&op, &input)
+                    .await
+                    .map(|(text, details)| ToolOutput {
+                        content: vec![ContentBlock::Text(TextContent::new(text))],
+                        details: Some(details),
+                        is_error: false,
+                    })
+            }
+        })
+        .await;
         Ok(match dispatched {
             Ok(output) => output,
             Err(err) => {
@@ -12093,7 +12607,7 @@ impl HubTool {
                 .await?
             }
             "jobs" => {
-                let owner_session_id = self.job_session_scope.session_id().await?;
+                let owner_session_id = self.job_session_scope.invocation_session_id().await?;
                 let action = input
                     .action
                     .clone()
@@ -12189,6 +12703,7 @@ impl HubTool {
     /// kill / revive / send / inbox over this session's subagent children.
     #[allow(clippy::too_many_lines)] // Cohesive action dispatcher: one arm per hub op.
     fn dispatch_agent(action: &str, input: &HubInput) -> Result<(String, serde_json::Value)> {
+        let hub = crate::agent_hub::current_registry();
         let id_required = |action: &str| -> Result<String> {
             input
                 .name
@@ -12201,7 +12716,7 @@ impl HubTool {
         let from = input.from.clone().unwrap_or_else(|| "parent".to_string());
         let (text, details) = match action {
             "roster" => {
-                let entries = crate::agent_hub::registry()
+                let entries = hub
                     .lock()
                     .map_err(|_| Error::tool("hub", "agent registry lock poisoned"))?
                     .roster();
@@ -12233,7 +12748,7 @@ impl HubTool {
             }
             "transcript" => {
                 let id = id_required("transcript")?;
-                let page = crate::agent_hub::registry()
+                let page = hub
                     .lock()
                     .map_err(|_| Error::tool("hub", "agent registry lock poisoned"))?
                     .transcript_page(&id)?;
@@ -12259,7 +12774,7 @@ impl HubTool {
                         Error::validation(format!("hub agent {action} requires text"))
                     })?;
                 let message = {
-                    let mut registry = crate::agent_hub::registry()
+                    let mut registry = hub
                         .lock()
                         .map_err(|_| Error::tool("hub", "agent registry lock poisoned"))?;
                     if action == "send" {
@@ -12281,7 +12796,7 @@ impl HubTool {
             "kill" => {
                 let id = id_required("kill")?;
                 {
-                    let mut reg = crate::agent_hub::registry()
+                    let mut reg = hub
                         .lock()
                         .map_err(|_| Error::tool("hub", "agent registry lock poisoned"))?;
                     let entry = reg
@@ -12311,7 +12826,7 @@ impl HubTool {
             }
             "inbox" => {
                 let id = id_required("inbox")?;
-                let page = crate::agent_hub::registry()
+                let page = hub
                     .lock()
                     .map_err(|_| Error::tool("hub", "agent registry lock poisoned"))?
                     .inbox_page(&id, input.cursor)?;
@@ -14583,6 +15098,7 @@ pub struct GrepTool {
     backend: SearchBackend,
     allow_private_urls: bool,
     workspace: WorkspaceHandle,
+    job_session_scope: Option<crate::jobs::JobSessionScope>,
     #[cfg(test)]
     after_scope_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -14613,6 +15129,7 @@ impl GrepTool {
             backend,
             allow_private_urls: false,
             workspace: WorkspaceHandle::default(),
+            job_session_scope: None,
             #[cfg(test)]
             after_scope_hook: None,
         }
@@ -14626,6 +15143,7 @@ impl GrepTool {
             backend: SearchBackend::default(),
             allow_private_urls: false,
             workspace: WorkspaceHandle::default(),
+            job_session_scope: None,
             after_scope_hook: None,
         }
     }
@@ -14641,6 +15159,7 @@ impl GrepTool {
             backend: SearchBackend::default(),
             allow_private_urls: false,
             workspace: WorkspaceHandle::default(),
+            job_session_scope: None,
             after_scope_hook: Some(Arc::new(after_scope_hook)),
         }
     }
@@ -14648,7 +15167,11 @@ impl GrepTool {
     /// Resolve through the same admitted document surfaces as ReadTool. The
     /// worker retains the caller's restricted context and cancellation budget;
     /// agent results still use the authenticated immediate-parent resolver.
-    async fn resolve_grep_resource(&self, path: &str) -> Result<GrepResource> {
+    async fn resolve_grep_resource(
+        &self,
+        path: &str,
+        agent_hub: Option<&crate::agent_hub::SharedHub>,
+    ) -> Result<GrepResource> {
         let owner = AgentCx::for_current_or_request();
         owner
             .checkpoint()
@@ -14690,7 +15213,9 @@ impl GrepTool {
         }
         let path_owned = path.to_string();
         let cwd = self.cwd.clone();
+        let hub = agent_hub.map_or_else(crate::agent_hub::current_registry, Arc::clone);
         let resolved = asupersync::runtime::spawn_blocking(move || {
+            let _hub_scope = crate::agent_hub::enter_registry(hub);
             let _guard = owner.cx().clone().set_current_restricted();
             owner
                 .checkpoint()
@@ -14769,12 +15294,21 @@ impl GrepTool {
         let mut lines_truncated = false;
         let mut source_truncated = false;
         let owner = AgentCx::for_current_or_request();
+        // A semicolon batch is one observation. Resolve ownership once so a
+        // session switch between resource workers cannot mix parent results.
+        let agent_hub = if paths.iter().any(|path| path.starts_with("agent://")) {
+            Some(resolve_bound_tool_hub("grep", self.job_session_scope.as_ref(), &owner).await?)
+        } else {
+            None
+        };
 
         for path in paths {
             owner
                 .checkpoint()
                 .map_err(|_| Error::tool("grep", "Command cancelled"))?;
-            let mut resource = self.resolve_grep_resource(path).await?;
+            let mut resource = owner
+                .with_current(self.resolve_grep_resource(path, agent_hub.as_ref()))
+                .await?;
             if resource.content.len() > MAX_GREP_RESOURCE_BYTES {
                 return Err(Error::tool(
                     "grep",
@@ -15485,6 +16019,29 @@ fn rg_exit_failure(status: std::process::ExitStatus, stderr: &str) -> Option<Str
 #[async_trait]
 #[allow(clippy::unnecessary_literal_bound)]
 impl Tool for GrepTool {
+    fn native_read_admission(
+        &self,
+        input: &serde_json::Value,
+        cwd: Option<&str>,
+        options: &serde_json::Value,
+    ) -> Option<Result<ToolEffects>> {
+        Some((|| {
+            validate_builtin_factory_options("grep", options, &[])?;
+            let input = rebase_builtin_factory_input(
+                "grep",
+                input.clone(),
+                cwd,
+                &self.cwd,
+                &self.workspace,
+            )?;
+            Ok(self.effects_for_input(&input))
+        })())
+    }
+
+    fn bind_job_session_scope(&mut self, scope: crate::jobs::JobSessionScope) {
+        self.job_session_scope = Some(scope);
+    }
+
     fn builtin_factory_context(&self) -> Option<(&Path, &WorkspaceHandle)> {
         Some((&self.cwd, &self.workspace))
     }
@@ -15564,18 +16121,7 @@ impl Tool for GrepTool {
         paths
             .into_iter()
             .fold(ToolEffects::read(), |effects, path| {
-                let scheme = path.split_once("://").map_or("", |(scheme, _)| scheme);
-                let resource_effects = match scheme {
-                    "http" | "https" => ToolEffects::network(),
-                    "pr" | "issue" | "ssh" => ToolEffects::process().union(ToolEffects::network()),
-                    "conflict" => ToolEffects::process(),
-                    "agent" if crate::agent_hub::ipc::inherited_channel_present() => {
-                        ToolEffects::network()
-                    }
-                    "agent" | "skill" | "prompt" | "local" => ToolEffects::read(),
-                    _ => self.effects(),
-                };
-                effects.union(resource_effects)
+                effects.union(resource_read_effects(path).unwrap_or_else(|| self.effects()))
             })
     }
 
@@ -16137,9 +16683,8 @@ impl Tool for GrepTool {
             return Ok(output);
         }
 
-        let mut output_builder = HeadTruncatingLineWriter::new(DEFAULT_MAX_BYTES);
-        let mut artifact_source = String::new();
-        let mut lines_truncated = false;
+        let mut rendered = grep_context::GrepContextOutput::new();
+        let context_owner = AgentCx::for_current_or_request();
 
         // Group matches by file to merge overlapping context windows
         let mut file_order: Vec<PathBuf> = Vec::new();
@@ -16174,87 +16719,58 @@ impl Tool for GrepTool {
                 .remove(&file_path)
                 .ok_or_else(|| Error::tool("grep", "missing logical scanner result path"))?;
             let relative_path = format_grep_path(&logical_path, cwd_scope.logical_path());
-            // A pinned regular-file root renders context from the held
-            // descriptor so a post-pin rename/symlink swap of the logical
-            // path cannot redirect or break the read.
-            let lines = if scoped_root.is_file_root() {
-                get_pinned_file_lines_async(&scoped_root).await
-            } else {
-                get_file_lines_async(&file_path, &scan_read_scope).await
-            };
-
-            if lines.is_empty() {
-                if let Some(first_match) = match_lines.first() {
-                    let line = format!(
-                        "{relative_path}:{first_match}: (unable to read file or too large)"
-                    );
-                    output_builder.push_line(&line);
-                    append_artifact_source_line(&mut artifact_source, &line);
-                }
-                continue;
-            }
-
             match_lines.sort_unstable();
             match_lines.dedup();
-
-            let mut blocks: Vec<(usize, usize)> = Vec::new();
-            for &line_number in &match_lines {
-                let start = if context_value > 0 {
-                    line_number.saturating_sub(context_value).max(1)
-                } else {
-                    line_number
-                };
-                let end = if context_value > 0 {
-                    line_number.saturating_add(context_value).min(lines.len())
-                } else {
-                    line_number
-                };
-
-                if let Some(last_block) = blocks.last_mut()
-                    && start <= last_block.1.saturating_add(1)
-                {
-                    last_block.1 = last_block.1.max(end);
-                    continue;
-                }
-                blocks.push((start, end));
-            }
-
-            for (i, (start, end)) in blocks.into_iter().enumerate() {
-                if i > 0 {
-                    output_builder.push_line("--");
-                    append_artifact_source_line(&mut artifact_source, "--");
-                }
-                for current in start..=end {
-                    let line_text = lines.get(current - 1).map_or("", String::as_str);
-                    let sanitized = line_text.replace('\r', "");
-                    let truncated = truncate_line(&sanitized, GREP_MAX_LINE_LENGTH);
-                    if truncated.was_truncated {
-                        lines_truncated = true;
-                    }
-
-                    if input.hashline {
-                        let line_idx = current - 1; // 0-indexed for hashline
-                        let tag = format_hashline_tag(line_idx, &sanitized);
-                        let line = if match_lines.binary_search(&current).is_ok() {
-                            format!("{relative_path}:{tag}: {}", truncated.text)
-                        } else {
-                            format!("{relative_path}-{tag}- {}", truncated.text)
-                        };
-                        output_builder.push_line(&line);
-                        append_artifact_source_line(&mut artifact_source, &line);
-                    } else if match_lines.binary_search(&current).is_ok() {
-                        let line = format!("{relative_path}:{current}: {}", truncated.text);
-                        output_builder.push_line(&line);
-                        append_artifact_source_line(&mut artifact_source, &line);
-                    } else {
-                        let line = format!("{relative_path}-{current}- {}", truncated.text);
-                        output_builder.push_line(&line);
-                        append_artifact_source_line(&mut artifact_source, &line);
-                    }
-                }
+            let first_match = match_lines[0];
+            let hashline = input.hashline;
+            let scope = scan_read_scope.clone();
+            let owner = context_owner.clone();
+            let display_path = relative_path.clone();
+            // Unix file operands were searched through this held descriptor.
+            // Windows pins ancestors and reopens the logical file as before.
+            let file_root = scoped_root.is_file_root();
+            #[cfg(unix)]
+            let pinned = file_root.then(|| scoped_root.handle.try_clone());
+            let (updated, result) = asupersync::runtime::spawn_blocking_io(move || {
+                #[cfg(not(unix))]
+                let pinned = file_root.then(|| open_regular_file_for_capped_read(&logical_path));
+                let file = pinned.unwrap_or_else(|| {
+                    open_scoped_regular_file_for_read_with(&file_path, &scope, || {})
+                });
+                let result = file.and_then(|file| {
+                    rendered.render(
+                        file,
+                        &display_path,
+                        &match_lines,
+                        context_value,
+                        hashline,
+                        &owner,
+                    )
+                });
+                Ok((rendered, result))
+            })
+            .await
+            .map_err(|error| Error::tool("grep", error_for_line_output(&error)))?;
+            rendered = updated;
+            context_owner
+                .checkpoint()
+                .map_err(|_| Error::tool("grep", "Command cancelled"))?;
+            if let Err(error) = result {
+                tracing::debug!(
+                    "Failed to render grep result {relative_path}: {}",
+                    error_for_line_output(&error)
+                );
+                rendered.push(&format!(
+                    "{relative_path}:{first_match}: (unable to read file)"
+                ));
             }
         }
 
+        let grep_context::GrepContextOutput {
+            preview: output_builder,
+            artifact: artifact_source,
+            lines_truncated,
+        } = rendered;
         // Apply byte truncation while writing, avoiding a second joined copy.
         let mut truncation = output_builder.finish();
 
@@ -16395,6 +16911,25 @@ impl FindTool {
 #[async_trait]
 #[allow(clippy::unnecessary_literal_bound)]
 impl Tool for FindTool {
+    fn native_read_admission(
+        &self,
+        input: &serde_json::Value,
+        cwd: Option<&str>,
+        options: &serde_json::Value,
+    ) -> Option<Result<ToolEffects>> {
+        Some((|| {
+            validate_builtin_factory_options("find", options, &[])?;
+            let input = rebase_builtin_factory_input(
+                "find",
+                input.clone(),
+                cwd,
+                &self.cwd,
+                &self.workspace,
+            )?;
+            Ok(self.effects_for_input(&input))
+        })())
+    }
+
     fn builtin_factory_context(&self) -> Option<(&Path, &WorkspaceHandle)> {
         Some((&self.cwd, &self.workspace))
     }
@@ -16431,7 +16966,11 @@ impl Tool for FindTool {
     }
 
     fn effects(&self) -> ToolEffects {
-        ToolEffects::read()
+        if self.backend == SearchBackend::External {
+            ToolEffects::read().union(ToolEffects::process())
+        } else {
+            ToolEffects::read()
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -18041,6 +18580,7 @@ pub(crate) struct ProcessGuard {
     child: Option<std::process::Child>,
     cleanup_mode: ProcessCleanupMode,
     shell_process: Option<bash_session::ShellProcessLease>,
+    scope_invocation: Option<crate::jobs::JobScopeInvocation>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -18055,11 +18595,17 @@ impl ProcessGuard {
             child: Some(child),
             cleanup_mode,
             shell_process: None,
+            scope_invocation: None,
         }
     }
 
     fn with_shell_state(mut self, state: Option<&bash_session::ShellTransaction>) -> Self {
         self.shell_process = state.map(bash_session::ShellTransaction::retain_process);
+        self
+    }
+
+    fn with_scope_invocation(mut self, cleanup: Option<&crate::jobs::JobScopeInvocation>) -> Self {
+        self.scope_invocation = cleanup.cloned();
         self
     }
 
@@ -18082,7 +18628,7 @@ impl ProcessGuard {
             .map_or(Ok(None), std::process::Child::try_wait)?;
         if status.is_some()
             && self.cleanup_mode == ProcessCleanupMode::ProcessGroupTree
-            && (cfg!(windows) || self.shell_process.is_some())
+            && (cfg!(windows) || self.shell_process.is_some() || self.scope_invocation.is_some())
             && let Some(child) = &self.child
         {
             // Descendants can retain stdout after their root exits. Close the
@@ -18099,6 +18645,7 @@ impl ProcessGuard {
     pub(crate) fn kill(&mut self) -> Option<std::process::ExitStatus> {
         if let Some(mut child) = self.child.take() {
             let shell_process = self.shell_process.take();
+            let scope_invocation = self.scope_invocation.take();
             match child.try_wait() {
                 Ok(Some(status)) => {
                     if self.cleanup_mode == ProcessCleanupMode::ProcessGroupTree {
@@ -18123,8 +18670,13 @@ impl ProcessGuard {
                 }
             }
             dispatch_process_cleanup(move || {
-                let _ = child.wait();
+                if child.wait().is_err()
+                    && let Some(cleanup) = &scope_invocation
+                {
+                    cleanup.mark_unconfirmed();
+                }
                 drop(shell_process);
+                drop(scope_invocation);
             });
             // A live or unconfirmed child is reaped without blocking callers.
             return None;
@@ -18164,7 +18716,7 @@ impl ProcessGuard {
         // the child handle and its registered Windows Job available.
         let status = child.wait()?;
         if self.cleanup_mode == ProcessCleanupMode::ProcessGroupTree
-            && (cfg!(windows) || self.shell_process.is_some())
+            && (cfg!(windows) || self.shell_process.is_some() || self.scope_invocation.is_some())
         {
             terminate_reaped_child_discipline(child.id());
             self.cleanup_mode = ProcessCleanupMode::ChildOnly;
@@ -18190,7 +18742,7 @@ impl Drop for ProcessGuard {
             if matches!(status, Ok(Some(_))) {
                 if !cfg!(windows)
                     && self.cleanup_mode == ProcessCleanupMode::ProcessGroupTree
-                    && self.shell_process.is_some()
+                    && (self.shell_process.is_some() || self.scope_invocation.is_some())
                 {
                     terminate_reaped_child_discipline(child.id());
                 }
@@ -18198,13 +18750,19 @@ impl Drop for ProcessGuard {
             }
             let cleanup_mode = self.cleanup_mode;
             let shell_process = self.shell_process.take();
+            let scope_invocation = self.scope_invocation.take();
             dispatch_process_cleanup(move || {
                 if matches!(status, Ok(None)) {
                     cleanup_child(Some(child.id()), cleanup_mode);
                     let _ = child.kill();
                 }
-                let _ = child.wait();
+                if child.wait().is_err()
+                    && let Some(cleanup) = &scope_invocation
+                {
+                    cleanup.mark_unconfirmed();
+                }
                 drop(shell_process);
+                drop(scope_invocation);
             });
         }
     }
@@ -18254,18 +18812,21 @@ struct PtyProcessGuard {
     process_id: Option<u32>,
     group_active: bool,
     shell_process: Option<bash_session::ShellProcessLease>,
+    scope_invocation: Option<crate::jobs::JobScopeInvocation>,
 }
 
 impl PtyProcessGuard {
     fn new(
         child: Box<dyn portable_pty::Child + Send + Sync>,
         shell_state: Option<&bash_session::ShellTransaction>,
+        cleanup: Option<&crate::jobs::JobScopeInvocation>,
     ) -> Self {
         Self {
             process_id: child.process_id(),
             child: Some(child),
             group_active: true,
             shell_process: shell_state.map(bash_session::ShellTransaction::retain_process),
+            scope_invocation: cleanup.cloned(),
         }
     }
 
@@ -18328,16 +18889,151 @@ impl Drop for PtyProcessGuard {
             }
             let process_id = self.process_id;
             let shell_process = self.shell_process.take();
+            let scope_invocation = self.scope_invocation.take();
             dispatch_process_cleanup(move || {
                 if matches!(status, Ok(None)) {
                     cleanup_child(process_id, ProcessCleanupMode::ProcessGroupTree);
                     let _ = child.kill();
                 }
-                let _ = child.wait();
+                if child.wait().is_err()
+                    && let Some(cleanup) = &scope_invocation
+                {
+                    cleanup.mark_unconfirmed();
+                }
                 drop(shell_process);
+                drop(scope_invocation);
             });
         }
     }
+}
+
+/// Coordinate Unix `portable_pty::openpty` against concurrent `Command::spawn`
+/// calls in the same process.
+///
+/// `portable-pty` 0.9 calls `libc::openpty` (which allocates both master and
+/// slave descriptors without `O_CLOEXEC`) and inspects `ttyname_r` before
+/// applying `FD_CLOEXEC`. Any thread that forks or calls `posix_spawn` during
+/// that window inherits the live PTY slave descriptor, preventing the PTY
+/// master from observing EOF when the PTY child exits. Holding a write lock
+/// around `openpty` and a shared read lock around process spawn closes that
+/// race without serializing ordinary spawns against each other.
+#[cfg(unix)]
+static OPENPTY_CLOEXEC_GATE: std::sync::LazyLock<std::sync::RwLock<()>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(()));
+
+/// Run a Unix subprocess spawn under the shared `OPENPTY_CLOEXEC_GATE` read
+/// lock so it cannot inherit transiently non-`FD_CLOEXEC` PTY descriptors from
+/// a concurrent `open_pty_pair` call.
+#[cfg(unix)]
+pub fn guard_unix_process_spawn<T>(spawn: impl FnOnce() -> T) -> T {
+    let _guard = OPENPTY_CLOEXEC_GATE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    spawn()
+}
+
+/// Cross-platform wrapper around [`guard_unix_process_spawn`] for internal
+/// subprocess spawns that do not go through [`spawn_command_with_job_discipline`].
+pub(crate) fn guard_process_spawn<T>(spawn: impl FnOnce() -> T) -> T {
+    #[cfg(unix)]
+    {
+        guard_unix_process_spawn(spawn)
+    }
+    #[cfg(not(unix))]
+    {
+        spawn()
+    }
+}
+
+/// Retry a Unix subprocess spawn under [`guard_unix_process_spawn`] on Linux's
+/// transient `ETXTBSY` (`ErrorKind::ExecutableFileBusy`) race when another
+/// thread forked while a freshly written executable script was briefly open for
+/// writing. `OPENPTY_CLOEXEC_GATE` is released before each backoff sleep.
+#[cfg(unix)]
+fn spawn_unix_with_etxtbsy_retry<T>(
+    mut spawn: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    const MAX_ETXTBSY_RETRIES: u8 = 8;
+    let mut attempts = 0u8;
+    loop {
+        match guard_unix_process_spawn(&mut spawn) {
+            Ok(child) => return Ok(child),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempts < MAX_ETXTBSY_RETRIES =>
+            {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5 * u64::from(attempts)));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn spawn_unix_command_retrying_etxtbsy(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    spawn_unix_with_etxtbsy_retry(|| command.spawn())
+}
+
+/// Spawn a command under [`guard_process_spawn`], release `OPENPTY_CLOEXEC_GATE`
+/// immediately after `spawn()`, and then collect output via
+/// `wait_with_output()` while preserving any stdio configuration already set on
+/// `command` (for example `command.stdout(file)`).
+///
+/// Callers must configure `stdin`/`stdout`/`stderr` on `command` before calling
+/// (typically `Stdio::null()` / `Stdio::piped()` / `Stdio::piped()`, or a file
+/// redirection when capturing output to disk).
+///
+/// Wrapping `Command::output()` directly inside `guard_process_spawn` holds
+/// `OPENPTY_CLOEXEC_GATE`'s shared read lock for the entire lifetime of the
+/// child process, starving concurrent `open_pty_pair()` write locks (and, under
+/// writer-preferring `RwLock` implementations, all other guarded spawns).
+pub(crate) fn guarded_command_output(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Output> {
+    // The terminal resume credential belongs to Pi, never to commands it runs.
+    // Apply this after caller overrides so explicit env maps cannot forward it.
+    command.env_remove("OSC7577_TOKEN");
+    #[cfg(unix)]
+    let child = spawn_unix_command_retrying_etxtbsy(command)?;
+    #[cfg(not(unix))]
+    let child = guard_process_spawn(|| command.spawn())?;
+    child.wait_with_output()
+}
+
+/// Spawn a command onto a PTY slave while holding `OPENPTY_CLOEXEC_GATE`'s
+/// shared read lock on Unix so concurrent PTY-vs-PTY allocations cannot inherit
+/// each other's transiently non-`FD_CLOEXEC` slave descriptors.
+pub(crate) fn spawn_pty_command(
+    slave: &dyn portable_pty::SlavePty,
+    mut command: portable_pty::CommandBuilder,
+) -> std::result::Result<Box<dyn portable_pty::Child + Send + Sync>, String> {
+    command.env_remove("OSC7577_TOKEN");
+    let result = {
+        #[cfg(unix)]
+        let _guard = OPENPTY_CLOEXEC_GATE
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slave.spawn_command(command)
+    };
+    result.map_err(|err| err.to_string())
+}
+
+/// Open a native PTY pair while preventing concurrent guarded subprocess spawns
+/// from inheriting the descriptors before `portable-pty` marks them `FD_CLOEXEC`.
+pub(crate) fn open_pty_pair(
+    size: portable_pty::PtySize,
+) -> std::result::Result<portable_pty::PtyPair, String> {
+    let result = {
+        #[cfg(unix)]
+        let _guard = OPENPTY_CLOEXEC_GATE
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        portable_pty::native_pty_system().openpty(size)
+    };
+    result.map_err(|err| err.to_string())
 }
 
 /// Spawn with Windows Job membership established before any child code runs.
@@ -18350,10 +19046,21 @@ impl Drop for PtyProcessGuard {
 pub(crate) fn spawn_command_with_job_discipline(
     command: &mut Command,
 ) -> std::io::Result<std::process::Child> {
+    // A child must not inherit the authority to replace Pi's terminal resume
+    // record. Scrub at admission, after every caller-configured env override.
+    command.env_remove("OSC7577_TOKEN");
     #[cfg(windows)]
-    return win_job::spawn(command);
-    #[cfg(not(windows))]
-    command.spawn()
+    {
+        win_job::spawn(command)
+    }
+    #[cfg(unix)]
+    {
+        spawn_unix_command_retrying_etxtbsy(command)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        command.spawn()
+    }
 }
 
 /// Terminate descendants still covered by an already-reaped root's platform
@@ -18459,7 +19166,9 @@ mod win_job {
             return;
         }
         let pids: Vec<sysinfo::Pid> = map.keys().map(|&pid| sysinfo::Pid::from_u32(pid)).collect();
-        let mut sys = sysinfo::System::new();
+        let Ok(mut sys) = sysinfo::System::new() else {
+            return;
+        };
         sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&pids), true);
         let dead: Vec<u32> = pids
             .iter()
@@ -18732,6 +19441,464 @@ pub(crate) fn terminate_process_group_tree(pid: Option<u32>) {
     kill_process_tree_with(pid, sysinfo::Signal::Term, true);
 }
 
+/// Retain the processes observed before graceful termination. A root can exit
+/// on TERM while a descendant in another session ignores it and is reparented;
+/// that descendant can no longer be found by walking the root's numeric PID.
+/// Dropping this guard kills the retained identities and their current children.
+#[derive(Default)]
+pub(crate) struct ProcessTreeCleanup {
+    #[cfg(not(windows))]
+    processes: Vec<ObservedProcess>,
+}
+
+impl ProcessTreeCleanup {
+    pub(crate) fn capture(pid: Option<u32>) -> Self {
+        #[cfg(windows)]
+        {
+            // The retained Windows Job already contains descendants across
+            // reparenting and does not permit children to break away.
+            let _ = pid;
+            Self::default()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let Some(pid) = pid else {
+                return Self::default();
+            };
+            let snapshot = linux_process_snapshot();
+            let pid = sysinfo::Pid::from_u32(pid);
+            let mut cleanup = Self::default();
+            if let Some(root) = snapshot.get(&pid) {
+                cleanup.capture_linux_subtrees(&snapshot, &[(pid, root.start_ticks)]);
+            }
+            cleanup
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let Some(pid) = pid else {
+                return Self::default();
+            };
+            let Ok(mut system) = sysinfo::System::new() else {
+                return Self::default();
+            };
+            system.refresh_processes_specifics(
+                sysinfo::ProcessesToUpdate::All,
+                true,
+                sysinfo::ProcessRefreshKind::nothing(),
+            );
+            let children = process_children_map(&system);
+            let mut pids = Vec::new();
+            collect_process_tree(
+                sysinfo::Pid::from_u32(pid),
+                &children,
+                &mut pids,
+                &mut std::collections::HashSet::new(),
+            );
+            Self {
+                processes: pids
+                    .into_iter()
+                    .filter_map(|pid| system.process(pid).and_then(ObservedProcess::capture))
+                    .collect(),
+            }
+        }
+    }
+
+    fn kill(&mut self) {
+        #[cfg(windows)]
+        let _ = self;
+        #[cfg(target_os = "linux")]
+        {
+            if self.processes.is_empty() {
+                return;
+            }
+            let roots: Vec<_> = self
+                .processes
+                .iter()
+                .map(|process| (process.pid, process.start_ticks))
+                .collect();
+            // Retained survivors can fork during the grace period. A reused
+            // PID must never become a discovery root for unrelated children.
+            self.capture_linux_subtrees(&linux_process_snapshot(), &roots);
+            for process in self.processes.drain(..).rev() {
+                process.kill(None);
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            if self.processes.is_empty() {
+                return;
+            }
+            let mut system = sysinfo::System::new().ok();
+            if let Some(system) = system.as_mut() {
+                system.refresh_processes_specifics(
+                    sysinfo::ProcessesToUpdate::All,
+                    true,
+                    sysinfo::ProcessRefreshKind::nothing(),
+                );
+                let children = process_children_map(system);
+                let mut pids = Vec::new();
+                let mut visited = std::collections::HashSet::new();
+                for process in &self.processes {
+                    if process.matches_current(system) {
+                        // An owned survivor may have forked during the TERM
+                        // grace period. Discover its children before KILL.
+                        collect_process_tree(process.pid, &children, &mut pids, &mut visited);
+                    }
+                }
+                let retained: std::collections::HashSet<_> = self
+                    .processes
+                    .iter()
+                    .map(|process| (process.pid, process.start_time))
+                    .collect();
+                self.processes.extend(
+                    pids.into_iter()
+                        .filter_map(|pid| system.process(pid).and_then(ObservedProcess::capture))
+                        .filter(|process| !retained.contains(&(process.pid, process.start_time))),
+                );
+            }
+            for process in self.processes.drain(..).rev() {
+                process.kill(system.as_ref());
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn capture_linux_subtrees(
+        &mut self,
+        snapshot: &HashMap<sysinfo::Pid, LinuxProcessObservation>,
+        roots: &[(sysinfo::Pid, u64)],
+    ) {
+        let mut children: HashMap<sysinfo::Pid, Vec<sysinfo::Pid>> = HashMap::new();
+        for (pid, process) in snapshot {
+            children.entry(process.parent).or_default().push(*pid);
+        }
+        let mut retained: std::collections::HashSet<_> = self
+            .processes
+            .iter()
+            .map(|process| (process.pid, process.start_ticks))
+            .collect();
+        let mut visited = std::collections::HashSet::new();
+        for &(root, start_ticks) in roots {
+            if !snapshot
+                .get(&root)
+                .is_some_and(|process| process.start_ticks == start_ticks)
+            {
+                continue;
+            }
+            let mut pending = vec![(root, None)];
+            while let Some((pid, parent)) = pending.pop() {
+                if visited.contains(&pid) {
+                    continue;
+                }
+                if let Some((parent_pid, parent_ticks)) = parent
+                    && !linux_process_observation(parent_pid)
+                        .is_some_and(|process| process.start_ticks == parent_ticks)
+                {
+                    continue;
+                }
+                let Some(observation) = snapshot.get(&pid) else {
+                    continue;
+                };
+                let Some(process) = ObservedProcess::capture_linux(pid, *observation) else {
+                    // Do not descend through a process whose observed birth
+                    // or parent changed. Its recycled PID could otherwise
+                    // lend the old ancestry to an unrelated replacement.
+                    continue;
+                };
+                visited.insert(pid);
+                if retained.insert((pid, process.start_ticks)) {
+                    self.processes.push(process);
+                }
+                if let Some(children) = children.get(&pid) {
+                    pending.extend(
+                        children
+                            .iter()
+                            .map(|child| (*child, Some((pid, observation.start_ticks)))),
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ProcessTreeCleanup {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn process_children_map(system: &sysinfo::System) -> HashMap<sysinfo::Pid, Vec<sysinfo::Pid>> {
+    let mut children: HashMap<sysinfo::Pid, Vec<sysinfo::Pid>> = HashMap::new();
+    for (pid, process) in system.processes() {
+        if let Some(parent) = process.parent() {
+            children.entry(parent).or_default().push(*pid);
+        }
+    }
+    children
+}
+
+#[cfg(not(windows))]
+struct ObservedProcess {
+    pid: sysinfo::Pid,
+    #[cfg(not(target_os = "linux"))]
+    start_time: u64,
+    #[cfg(target_os = "linux")]
+    start_ticks: u64,
+    #[cfg(target_os = "linux")]
+    pidfd: Option<rustix::fd::OwnedFd>,
+}
+
+#[cfg(not(windows))]
+impl ObservedProcess {
+    #[cfg(not(target_os = "linux"))]
+    fn capture(process: &sysinfo::Process) -> Option<Self> {
+        let pid = process.pid();
+        let start_time = process.start_time();
+        (start_time != 0).then_some(Self { pid, start_time })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn capture_linux(pid: sysinfo::Pid, observation: LinuxProcessObservation) -> Option<Self> {
+        let matches = |current: LinuxProcessObservation| {
+            current.start_ticks == observation.start_ticks
+                && current.parent == observation.parent
+                && !matches!(current.state, b'Z' | b'X')
+        };
+        if !linux_process_observation(pid).is_some_and(matches) {
+            return None;
+        }
+        let raw_pid = rustix::process::Pid::from_raw(i32::try_from(pid.as_u32()).ok()?)?;
+        let pidfd = rustix::process::pidfd_open(raw_pid, rustix::process::PidfdFlags::empty()).ok();
+        // Validate against the birth observed together with ancestry, not a
+        // new birth read after discovery, on both sides of opening the pidfd.
+        if !linux_process_observation(pid).is_some_and(matches) {
+            return None;
+        }
+        Some(Self {
+            pid,
+            start_ticks: observation.start_ticks,
+            pidfd,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn matches_current(&self, system: &sysinfo::System) -> bool {
+        let Some(process) = system.process(self.pid) else {
+            return false;
+        };
+        if matches!(
+            process.status(),
+            sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead
+        ) {
+            return false;
+        }
+        process.start_time() == self.start_time
+    }
+
+    fn kill(&self, system: Option<&sysinfo::System>) {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = system;
+            if let Some(pidfd) = &self.pidfd {
+                // A pidfd continues to identify the original process even
+                // after its numeric PID has been reused. Never fall back from
+                // an exited pidfd to signalling that numeric PID.
+                let _ = rustix::process::pidfd_send_signal(pidfd, rustix::process::Signal::KILL);
+            } else if linux_process_start_ticks(self.pid) == Some(self.start_ticks)
+                && let Ok(raw_pid) = i32::try_from(self.pid.as_u32())
+                && let Some(pid) = rustix::process::Pid::from_raw(raw_pid)
+            {
+                // Older kernels may lack pidfds; require the observed birth
+                // identity immediately before the numeric-PID fallback.
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        if let Some(system) = system
+            && self.matches_current(system)
+            && let Some(process) = system.process(self.pid)
+        {
+            let _ = process.kill();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct LinuxProcessObservation {
+    parent: sysinfo::Pid,
+    start_ticks: u64,
+    state: u8,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_snapshot() -> HashMap<sysinfo::Pid, LinuxProcessObservation> {
+    let mut snapshot = HashMap::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return snapshot;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+            .map(sysinfo::Pid::from_u32)
+        else {
+            continue;
+        };
+        if let Some(process) = linux_process_observation(pid) {
+            snapshot.insert(pid, process);
+        }
+    }
+    snapshot
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_observation(pid: sysinfo::Pid) -> Option<LinuxProcessObservation> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    parse_linux_process_observation(&stat)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_linux_process_observation(stat: &[u8]) -> Option<LinuxProcessObservation> {
+    // Read ancestry and birth from the same stat record. comm may contain
+    // whitespace, ')' and non-UTF-8 bytes; numeric fields follow its last ')'.
+    let fields_start = stat.iter().rposition(|byte| *byte == b')')? + 1;
+    let mut fields = stat[fields_start..]
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|field| !field.is_empty());
+    let state = *fields.next()?.first()?;
+    let parent = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+    // After state (field 3) and ppid (field 4), starttime is field 22.
+    let start_ticks = std::str::from_utf8(fields.nth(17)?).ok()?.parse().ok()?;
+    Some(LinuxProcessObservation {
+        parent: sysinfo::Pid::from_u32(parent),
+        start_ticks,
+        state,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_start_ticks(pid: sysinfo::Pid) -> Option<u64> {
+    linux_process_observation(pid).map(|process| process.start_ticks)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod process_tree_cleanup_tests {
+    use super::*;
+
+    struct ChildGuard(std::process::Child);
+
+    impl ChildGuard {
+        fn spawn() -> Self {
+            Self(
+                Command::new("/bin/sleep")
+                    .arg("300")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn identity fixture"),
+            )
+        }
+
+        fn observe(&self) -> ObservedProcess {
+            let pid = sysinfo::Pid::from_u32(self.0.id());
+            let observation = linux_process_observation(pid).expect("live process observation");
+            ObservedProcess::capture_linux(pid, observation).expect("capture birth identity")
+        }
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn retained_cleanup_rejects_stale_ancestry_and_birth_identity() {
+        let _guard = crate::jobs::process_test_guard();
+        let mut child = ChildGuard::spawn();
+        let pid = sysinfo::Pid::from_u32(child.0.id());
+        let mut stale = linux_process_observation(pid).expect("live process observation");
+        stale.start_ticks = stale.start_ticks.checked_add(1).expect("birth ticks");
+        assert!(ObservedProcess::capture_linux(pid, stale).is_none());
+        let mut cleanup = ProcessTreeCleanup::default();
+        cleanup.capture_linux_subtrees(&HashMap::from([(pid, stale)]), &[(pid, stale.start_ticks)]);
+        assert!(
+            cleanup.processes.is_empty(),
+            "stale ancestry must not pin a replacement"
+        );
+        drop(cleanup);
+
+        // Exercise the old-kernel fallback even when this host has pidfds.
+        let mut observed = child.observe();
+        observed.pidfd = None;
+        observed.start_ticks = observed.start_ticks.checked_add(1).expect("birth ticks");
+        drop(ProcessTreeCleanup {
+            processes: vec![observed],
+        });
+        assert!(
+            child.0.try_wait().expect("poll unrelated identity").is_none(),
+            "a different birth must not authorize numeric-PID signalling"
+        );
+
+        let mut observed = child.observe();
+        observed.pidfd = None;
+        drop(ProcessTreeCleanup {
+            processes: vec![observed],
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while child.0.try_wait().expect("reap owned identity").is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the matching birth identity must still be terminated"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn retained_cleanup_does_not_signal_a_reused_numeric_pid() {
+        let _guard = crate::jobs::process_test_guard();
+        let mut original = ChildGuard::spawn();
+        let mut observed = original.observe();
+        original.0.kill().expect("terminate original process");
+        original.0.wait().expect("reap original process");
+        let mut unrelated = ChildGuard::spawn();
+        let replacement = unrelated.observe();
+        // Simulate reuse without making the kernel recycle a PID. A retained
+        // pidfd must still target the exited original even when a numeric
+        // fallback would match the unrelated live child.
+        observed.pid = replacement.pid;
+        observed.start_ticks = if observed.pidfd.is_some() {
+            replacement.start_ticks
+        } else {
+            replacement.start_ticks.checked_add(1).expect("birth ticks")
+        };
+        observed.kill(None);
+        assert!(
+            unrelated.0.try_wait().expect("poll unrelated child").is_none(),
+            "an exited pidfd must never fall back to its numeric PID"
+        );
+    }
+
+    #[test]
+    fn linux_process_observation_handles_unusual_process_names() {
+        let mut stat = b"123 (odd ) \xff name) S 42".to_vec();
+        for field in 5..22 {
+            stat.extend_from_slice(format!(" {field}").as_bytes());
+        }
+        stat.extend_from_slice(b" 98765 0 0");
+        let observation = parse_linux_process_observation(&stat).expect("parse process stat");
+        assert_eq!(observation.parent, sysinfo::Pid::from_u32(42));
+        assert_eq!(observation.start_ticks, 98_765);
+        assert_eq!(observation.state, b'S');
+    }
+}
+
 fn kill_process_tree_with(pid: Option<u32>, signal: sysinfo::Signal, include_process_group: bool) {
     let Some(pid) = pid else {
         return;
@@ -18750,19 +19917,21 @@ fn kill_process_tree_with(pid: Option<u32>, signal: sysinfo::Signal, include_pro
 
     let root = sysinfo::Pid::from_u32(pid);
 
-    let mut sys = sysinfo::System::new();
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-
-    let mut children_map: HashMap<sysinfo::Pid, Vec<sysinfo::Pid>> = HashMap::new();
-    for (p, proc_) in sys.processes() {
-        if let Some(parent) = proc_.parent() {
-            children_map.entry(parent).or_default().push(*p);
-        }
-    }
-
+    let mut sys = sysinfo::System::new().ok();
     let mut to_kill = Vec::new();
-    let mut visited = std::collections::HashSet::new();
-    collect_process_tree(root, &children_map, &mut to_kill, &mut visited);
+    if let Some(sys) = sys.as_mut() {
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+
+        let mut children_map: HashMap<sysinfo::Pid, Vec<sysinfo::Pid>> = HashMap::new();
+        for (p, proc_) in sys.processes() {
+            if let Some(parent) = proc_.parent() {
+                children_map.entry(parent).or_default().push(*p);
+            }
+        }
+
+        let mut visited = std::collections::HashSet::new();
+        collect_process_tree(root, &children_map, &mut to_kill, &mut visited);
+    }
 
     if include_process_group {
         // Some subprocess surfaces isolate the child into its own process group.
@@ -18785,12 +19954,14 @@ fn kill_process_tree_with(pid: Option<u32>, signal: sysinfo::Signal, include_pro
     }
 
     // Kill children first.
-    for pid in to_kill.into_iter().rev() {
-        if let Some(proc_) = sys.process(pid) {
-            match proc_.kill_with(signal) {
-                Some(true) => {}
-                Some(false) | None => {
-                    let _ = proc_.kill();
+    if let Some(sys) = sys.as_ref() {
+        for pid in to_kill.into_iter().rev() {
+            if let Some(proc_) = sys.process(pid) {
+                match proc_.kill_with(signal) {
+                    Some(true) => {}
+                    Some(false) | None => {
+                        let _ = proc_.kill();
+                    }
                 }
             }
         }
@@ -18989,6 +20160,7 @@ fn run_windows_share_job_child(spec_path: &Path) -> std::io::Result<i32> {
         .args(args)
         .current_dir(cwd)
         .env_remove(WINDOWS_SHARE_JOB_SPEC_ENV)
+        .env_remove("OSC7577_TOKEN")
         .status()?;
     Ok(status.code().unwrap_or(1))
 }
@@ -19001,6 +20173,7 @@ fn command_with_default_sigpipe_for_cwd(
     let program = resolve_executable_for_shell_trampoline(program, cwd)?;
     let mut command = Command::new("/bin/sh");
     command
+        .env_remove("OSC7577_TOKEN")
         .arg("-c")
         .arg(
             "trap - PIPE\n\
@@ -19021,7 +20194,8 @@ fn command_with_default_sigpipe_for_cwd(
     program: &OsStr,
     _cwd: Option<&Path>,
 ) -> std::io::Result<Command> {
-    let command = Command::new(program); // ubs:ignore policy-checked non-Unix command runner
+    let mut command = Command::new(program); // ubs:ignore policy-checked non-Unix command runner
+    command.env_remove("OSC7577_TOKEN");
     Ok(command)
 }
 
@@ -19127,142 +20301,12 @@ fn format_grep_path(file_path: &Path, cwd: &Path) -> String {
     path_for_line_output(file_path)
 }
 
-async fn get_file_lines_async(path: &Path, cwd: &Path) -> Vec<String> {
-    // Match Node's `readFileSync(..., "utf-8")` behavior: decode lossily rather than failing.
-    // Open the exact result path without following a terminal link and
-    // verify its descriptor identity against the scoped path snapshot.
-    // This prevents a concurrent workspace mutation from swapping an rg
-    // result to an out-of-scope file between search and context rendering.
-    let path_for_read = path.to_path_buf();
-    let cwd_for_read = cwd.to_path_buf();
-    let bytes = match asupersync::runtime::spawn_blocking_io(move || {
-        read_scoped_file_capped_sync(&path_for_read, &cwd_for_read, GREP_CONTEXT_MAX_FILE_BYTES)
-    })
-    .await
-    {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            tracing::debug!(
-                "Failed to read grep file {}: {}",
-                path_for_line_output(path),
-                error_for_line_output(&err)
-            );
-            return Vec::new();
-        }
-    };
-    split_grep_context_lines(&bytes, path)
-}
-
-/// Render grep context lines for a pinned regular-file scan root by reading
-/// the held descriptor itself (offset-independent `read_at`/`seek_read`), so
-/// a rename/symlink swap of the logical path after pinning cannot redirect or
-/// break context rendering.
-async fn get_pinned_file_lines_async(scoped_root: &ScopedScanRoot) -> Vec<String> {
-    let logical = scoped_root.logical_path().to_path_buf();
-    #[cfg(unix)]
-    let handle = match scoped_root.handle.try_clone() {
-        Ok(handle) => handle,
-        Err(err) => {
-            tracing::debug!(
-                "Failed to clone pinned grep file handle {}: {}",
-                path_for_line_output(&logical),
-                error_for_line_output(&err)
-            );
-            return Vec::new();
-        }
-    };
-    #[cfg(unix)]
-    let bytes = {
-        let read = asupersync::runtime::spawn_blocking_io(move || {
-            use std::os::unix::fs::FileExt as _;
-
-            let cap = usize::try_from(GREP_CONTEXT_MAX_FILE_BYTES).unwrap_or(usize::MAX);
-            let mut bytes = Vec::new();
-            let mut offset = 0u64;
-            // Heap-allocated: 64KiB on the stack trips clippy::large_stack_arrays.
-            let mut chunk = vec![0u8; 64 * 1024];
-            loop {
-                let read = handle.read_at(&mut chunk, offset)?;
-                if read == 0 {
-                    break;
-                }
-                bytes.extend_from_slice(&chunk[..read]);
-                offset = offset.saturating_add(read as u64);
-                if bytes.len() > cap {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("pinned grep file exceeds {GREP_CONTEXT_MAX_FILE_BYTES} bytes"),
-                    ));
-                }
-            }
-            Ok(bytes)
-        })
-        .await;
-        match read {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                tracing::debug!(
-                    "Failed to read pinned grep file {}: {}",
-                    path_for_line_output(&logical),
-                    error_for_line_output(&err)
-                );
-                return Vec::new();
-            }
-        }
-    };
-    // Windows pins parent components rather than the file itself; the
-    // logical-path read below matches the platform's established posture.
-    #[cfg(not(unix))]
-    let bytes = {
-        let path_for_read = logical.clone();
-        match asupersync::runtime::spawn_blocking_io(move || {
-            read_file_capped_sync(&path_for_read, GREP_CONTEXT_MAX_FILE_BYTES)
-        })
-        .await
-        {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                tracing::debug!(
-                    "Failed to read pinned grep file {}: {}",
-                    path_for_line_output(&logical),
-                    error_for_line_output(&err)
-                );
-                return Vec::new();
-            }
-        }
-    };
-    split_grep_context_lines(&bytes, &logical)
-}
-
-/// Lossily decode grep file bytes into display lines, normalizing `\r`
-/// variants and enforcing [`GREP_CONTEXT_MAX_LINES`].
-fn split_grep_context_lines(bytes: &[u8], path: &Path) -> Vec<String> {
-    let content = String::from_utf8_lossy(bytes);
-    let mut lines = Vec::new();
-    for line in content.split('\n') {
-        let trimmed = line.strip_suffix('\r').unwrap_or(line);
-        for piece in trimmed.split('\r') {
-            if lines.len() == GREP_CONTEXT_MAX_LINES {
-                tracing::debug!(
-                    "Refusing to materialize more than {GREP_CONTEXT_MAX_LINES} grep context lines from {}",
-                    path_for_line_output(path)
-                );
-                return Vec::new();
-            }
-            lines.push(piece.to_string());
-        }
-    }
-    if content.ends_with('\n') && lines.last().is_some_and(std::string::String::is_empty) {
-        lines.pop();
-    }
-    lines
-}
-
 fn find_fd_binary() -> Option<&'static str> {
     static BINARY: OnceLock<Option<&'static str>> = OnceLock::new();
     *BINARY.get_or_init(|| {
         if std::process::Command::new("fd")
             .arg("--version")
+            .env_remove("OSC7577_TOKEN")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -19272,6 +20316,7 @@ fn find_fd_binary() -> Option<&'static str> {
         }
         if std::process::Command::new("fdfind")
             .arg("--version")
+            .env_remove("OSC7577_TOKEN")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -19288,6 +20333,7 @@ fn find_rg_binary() -> Option<&'static str> {
     *BINARY.get_or_init(|| {
         if std::process::Command::new("rg")
             .arg("--version")
+            .env_remove("OSC7577_TOKEN")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -19297,6 +20343,7 @@ fn find_rg_binary() -> Option<&'static str> {
         }
         if std::process::Command::new("ripgrep")
             .arg("--version")
+            .env_remove("OSC7577_TOKEN")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -19899,6 +20946,78 @@ mod tests {
     use proptest::prelude::*;
     #[cfg(target_os = "linux")]
     use std::time::Duration;
+
+    #[cfg(unix)]
+    #[test]
+    fn subprocess_boundaries_do_not_forward_terminal_resume_token() {
+        const ROLE_ENV: &str = "PI_TEST_TERMINAL_RESUME_TOKEN_DRIVER";
+        const FIXTURE: &str =
+            "tools::tests::subprocess_boundaries_do_not_forward_terminal_resume_token";
+        const PROBE: &str =
+            "test -z \"${OSC7577_TOKEN+x}\" && test \"$PI_TEST_RESUME_PRESERVED\" = kept";
+
+        if std::env::var_os(ROLE_ENV).is_none() {
+            // Seed an isolated process instead of mutating the multithreaded
+            // test runner's environment. Only this fixture receives a token.
+            let output = Command::new(std::env::current_exe().expect("test executable"))
+                .args(["--exact", FIXTURE, "--nocapture"])
+                .env(ROLE_ENV, "1")
+                .env("OSC7577_TOKEN", "fixture-terminal-resume-token")
+                .env("PI_TEST_RESUME_PRESERVED", "kept")
+                .output()
+                .expect("isolated terminal resume fixture");
+            assert!(
+                output.status.success(),
+                "terminal resume fixture failed: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
+        assert!(std::env::var_os("OSC7577_TOKEN").is_some());
+        let probe = |mut command: Command| {
+            command
+                .args(["-c", PROBE])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            command
+        };
+
+        for explicit_override in [false, true] {
+            let mut command = probe(Command::new("/bin/sh"));
+            if explicit_override {
+                command.env("OSC7577_TOKEN", "caller-override-token");
+            }
+            let output = guarded_command_output(&mut command).expect("guarded output probe");
+            assert!(output.status.success(), "guarded output forwarded token");
+
+            let mut command = probe(Command::new("/bin/sh"));
+            if explicit_override {
+                command.env("OSC7577_TOKEN", "caller-override-token");
+            }
+            let output = spawn_command_with_job_discipline(&mut command)
+                .expect("disciplined spawn probe")
+                .wait_with_output()
+                .expect("disciplined probe output");
+            assert!(output.status.success(), "disciplined spawn forwarded token");
+
+            let pair = open_pty_pair(portable_pty::PtySize::default()).expect("probe PTY");
+            let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+            command.args(["-c", PROBE]);
+            if explicit_override {
+                command.env("OSC7577_TOKEN", "caller-override-token");
+            }
+            let mut child = spawn_pty_command(pair.slave.as_ref(), command).expect("PTY probe");
+            assert_eq!(child.wait().expect("PTY probe exit").exit_code(), 0);
+        }
+
+        // Native grep/find use the SIGPIPE-restoring builder directly.
+        let mut command = probe(command_with_default_sigpipe("/bin/sh").expect("SIGPIPE command"));
+        assert!(command.output().expect("SIGPIPE probe").status.success());
+    }
 
     /// A Windows-shaped environment for [`find_windows_bash`] with the given
     /// `PATH`. Which files exist is up to each test. Paths are built with
@@ -21149,6 +22268,31 @@ mod tests {
                     .contains("entry-0000-")
             );
         });
+    }
+
+    #[test]
+    fn fingerprint_scan_charges_siblings_before_descending() {
+        let tmp = tempfile::tempdir().expect("cache workspace");
+        let branch = tmp.path().join("a");
+        std::fs::create_dir(&branch).unwrap();
+        std::fs::write(tmp.path().join("z"), []).unwrap();
+        std::fs::write(branch.join("b"), []).unwrap();
+        std::fs::write(branch.join("c"), []).unwrap();
+
+        let mut pending = Vec::new();
+        let mut remaining = 4;
+        queue_fingerprint_children(tmp.path(), &mut pending, &mut remaining).unwrap();
+        assert_eq!(pending.pop().unwrap(), branch);
+        assert_eq!(remaining, 2);
+        queue_fingerprint_children(&branch, &mut pending, &mut remaining).unwrap();
+        assert_eq!(remaining, 0);
+        assert_eq!(pending.pop().unwrap(), branch.join("b"));
+        assert_eq!(pending.pop().unwrap(), branch.join("c"));
+        assert_eq!(pending.pop().unwrap(), tmp.path().join("z"));
+
+        let mut remaining = 1;
+        assert!(queue_fingerprint_children(&branch, &mut pending, &mut remaining).is_none());
+        assert_eq!(pending.len(), 1, "over-budget entries must never be queued");
     }
 
     #[cfg(unix)]
@@ -22720,7 +23864,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_get_file_lines_async_unreadable_file_returns_empty() {
+    fn grep_context_rejects_an_unreadable_file() {
         asupersync::test_utils::run_test(|| async {
             let tmp = tempfile::tempdir().unwrap();
             let path = tmp.path().join("secret.txt");
@@ -22736,14 +23880,14 @@ mod tests {
                 std::io::ErrorKind::PermissionDenied
             );
 
-            let lines = get_file_lines_async(&path, tmp.path()).await;
-            assert!(lines.is_empty());
+            let err = open_scoped_regular_file_for_read_with(&path, tmp.path(), || {}).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         });
     }
 
     #[cfg(unix)]
     #[test]
-    fn test_get_file_lines_async_unsearchable_parent_returns_empty() {
+    fn grep_context_rejects_an_unsearchable_parent() {
         asupersync::test_utils::run_test(|| async {
             let tmp = tempfile::tempdir().expect("create temp dir");
             let locked_dir = tmp.path().join("locked");
@@ -22760,8 +23904,8 @@ mod tests {
                 std::io::ErrorKind::PermissionDenied
             );
 
-            let lines = get_file_lines_async(&path, tmp.path()).await;
-            assert!(lines.is_empty());
+            let err = open_scoped_regular_file_for_read_with(&path, tmp.path(), || {}).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         });
     }
 
@@ -22919,6 +24063,116 @@ mod tests {
     // ========================================================================
     // Read Tool Tests
     // ========================================================================
+
+    #[test]
+    fn read_effects_follow_query_and_descriptor_backends_without_remote_resolution() {
+        let root = tempfile::tempdir().expect("workspace");
+        for name in ["plain.txt", "notes.db", "clip.mp4", "report.pdf"] {
+            std::fs::write(root.path().join(name), "plain text data\n").expect("text source");
+        }
+        std::fs::write(root.path().join("opaque.data"), b"SQLite format 3\0")
+            .expect("database header");
+        let tool = ReadTool::new(root.path());
+        for (path, raw, process, network) in [
+            ("plain.txt", false, false, false),
+            ("notes.db", false, false, false),
+            ("report.pdf", false, false, false),
+            ("missing.txt", false, false, false),
+            ("opaque.data", false, true, false),
+            ("opaque.data", true, false, false),
+            ("data.db:items", false, true, false),
+            ("data.json?q=.", false, true, false),
+            ("local://data.json?q=.", false, true, false),
+            ("https://example.invalid/data.json?q=.", false, true, true),
+            ("https://example.invalid/data.json?q=.", true, false, true),
+            ("bundle.zip:items.json?q=.", false, true, false),
+            ("bundle.zip:items.db:rows", false, false, false),
+            ("clip.mp4:42", false, true, false),
+            ("clip.mp4", true, false, false),
+        ] {
+            let effects = tool.effects_for_input(&serde_json::json!({"path": path, "raw": raw}));
+            assert_eq!(effects.processes(), process, "{path} raw={raw}");
+            assert_eq!(effects.networks(), network, "{path} raw={raw}");
+            assert_eq!(effects.parallel_safe(), !process, "{path} raw={raw}");
+        }
+        #[cfg(unix)]
+        {
+            std::fs::write(root.path().join("clip.mp4:42"), "literal colon file")
+                .expect("literal video-looking filename");
+            assert_eq!(
+                tool.effects_for_input(&serde_json::json!({"path": "clip.mp4:42"})),
+                ToolEffects::read()
+            );
+        }
+    }
+
+    #[test]
+    fn admitted_read_cannot_start_a_worker_after_the_descriptor_changes() {
+        asupersync::test_utils::run_test(|| async {
+            let root = tempfile::tempdir().expect("workspace");
+            let path = root.path().join("changing.txt");
+            std::fs::write(&path, "plain text data\n").expect("read-only source");
+            let changed = path.clone();
+            let tool = ReadTool::with_after_open_hook(root.path(), move || {
+                // Mutate the same inode, after admission and after the real
+                // execution descriptor opens, before its backend is selected.
+                std::fs::write(&changed, b"SQLite format 3\0").expect("replace source bytes");
+            });
+            let input = serde_json::json!({"path": "changing.txt"});
+            let admitted = tool.effects_for_input(&input);
+            assert_eq!(admitted, ToolEffects::read());
+            let error = tool
+                .execute_with_admitted_effects("changed-backend", input, None, None, admitted)
+                .await
+                .expect_err("a descriptor changing format cannot acquire process authority");
+            assert!(error.to_string().contains("READ_EFFECTS_CHANGED"), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"SQLite format 3\0");
+            assert!(
+                ReadTool::new(root.path())
+                    .effects_for_input(&serde_json::json!({"path": "changing.txt"}))
+                    .processes()
+            );
+        });
+    }
+
+    #[test]
+    fn native_read_factory_classifies_rebased_input_and_retains_its_effect_ceiling() {
+        asupersync::test_utils::run_test(|| async {
+            let root = tempfile::tempdir().expect("workspace");
+            let nested = root.path().join("nested");
+            std::fs::create_dir(&nested).expect("factory directory");
+            std::fs::write(root.path().join("data.bin"), "plain text data\n")
+                .expect("original source");
+            std::fs::write(nested.join("data.bin"), b"SQLite format 3\0")
+                .expect("rebased database");
+            let tool = ReadTool::new(root.path());
+            let input = serde_json::json!({"path": "data.bin"});
+            let options = serde_json::json!({});
+            let admitted = tool
+                .native_read_admission(&input, None, &options)
+                .expect("native read admission")
+                .expect("original classification");
+            assert_eq!(admitted, ToolEffects::read());
+            assert!(
+                tool.native_read_admission(&input, Some("nested"), &options)
+                    .expect("native factory admission")
+                    .expect("rebased classification")
+                    .processes()
+            );
+            let error = tool
+                .execute_from_factory_with_admitted_effects(
+                    "rebased-backend",
+                    input,
+                    Some("nested"),
+                    &options,
+                    None,
+                    admitted,
+                )
+                .await
+                .expect_err("factory rebasing cannot widen granted authority");
+            assert!(error.to_string().contains("READ_EFFECTS_CHANGED"), "{error}");
+        });
+    }
 
     #[test]
     fn read_video_respects_image_policy_before_decoder_dispatch() {
@@ -24499,6 +25753,8 @@ mod tests {
                             None,
                             use_pty,
                             None,
+                            None,
+                            None,
                         ))
                         .await
                         .expect_err("the polling runtime cannot supply missing authority");
@@ -24518,6 +25774,8 @@ mod tests {
                 Some(5),
                 None,
                 false,
+                None,
+                None,
                 None,
             )
             .await
@@ -24557,6 +25815,8 @@ mod tests {
                             None,
                             use_pty,
                             None,
+                            None,
+                            None,
                         ))
                         .await
                         .expect("pre-cancellation must win before shell lookup or PTY startup");
@@ -24576,7 +25836,7 @@ mod tests {
     #[test]
     fn bash_tool_does_not_launch_after_its_session_resolver_cancels_the_owner() {
         asupersync::test_utils::run_test(|| async {
-            for background in [None, Some(true)] {
+            for background in [None, Some(false), Some(true)] {
                 let root = tempfile::tempdir().expect("isolated shell workspace");
                 let artifacts = root.path().join("artifacts");
                 let owner_id = format!("bash-resolver-cancel-{}", uuid::Uuid::new_v4().simple());
@@ -24835,14 +26095,28 @@ mod tests {
             let tmp = tempfile::tempdir().expect("temporary command directory");
             // The independent watchdog makes a regressed, starving receiver
             // fail by ordinary process exit instead of hanging the suite.
+            // Emit 64 KiB per stream per iteration (128 KiB/iter) so the loop
+            // crosses the 1 MiB DEFAULT_MAX_BYTES spill threshold in ~8
+            // iterations even under heavy host CPU load before the 2s timeout.
             let command = "(sleep 15; kill -KILL $$) & \
-                while :; do printf '%8192s' stdout; printf '%8192s' stderr >&2; done";
+                while :; do printf '%65536s\n' stdout; printf '%65536s\n' stderr >&2; done";
 
             for use_pty in [false, true] {
                 let result = if use_pty {
-                    run_bash_command_pty(tmp.path(), None, None, command, Some(1), None, None).await
+                    run_bash_command_pty(
+                        tmp.path(),
+                        None,
+                        None,
+                        command,
+                        Some(2),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
                 } else {
-                    run_bash_command(tmp.path(), None, None, command, Some(1), None).await
+                    run_bash_command(tmp.path(), None, None, command, Some(2), None).await
                 }
                 .expect("flooding command must return its timeout result");
 
@@ -24880,6 +26154,8 @@ mod tests {
                         command,
                         Some(30),
                         Some(&on_update),
+                        None,
+                        None,
                         None,
                     )
                     .await
@@ -25092,9 +26368,8 @@ mod tests {
         #[cfg(unix)]
         #[test]
         fn dropping_owner_retires_idle_pty_reader_while_slave_stays_open() {
-            let pair = portable_pty::native_pty_system()
-                .openpty(portable_pty::PtySize::default())
-                .expect("native PTY endpoints");
+            let pair =
+                open_pty_pair(portable_pty::PtySize::default()).expect("native PTY endpoints");
             prepare_bash_pty_master(pair.master.as_ref()).expect("nonblocking PTY master");
             let reader = pair.master.try_clone_reader().expect("native PTY reader");
             drop(pair.master);
@@ -25118,9 +26393,8 @@ mod tests {
         #[cfg(unix)]
         #[test]
         fn closed_pty_slave_is_clean_eof_instead_of_a_capture_error() {
-            let pair = portable_pty::native_pty_system()
-                .openpty(portable_pty::PtySize::default())
-                .expect("native PTY endpoints");
+            let pair =
+                open_pty_pair(portable_pty::PtySize::default()).expect("native PTY endpoints");
             prepare_bash_pty_master(pair.master.as_ref()).expect("nonblocking PTY master");
             let reader = pair.master.try_clone_reader().expect("native PTY reader");
             drop(pair.master);
@@ -25134,6 +26408,247 @@ mod tests {
                 matches!(terminal_frame, Err(mpsc::RecvTimeoutError::Disconnected)),
                 "closing the slave must end capture without an EIO frame: {terminal_frame:?}"
             );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn open_pty_pair_does_not_leak_slave_fd_to_concurrent_guarded_spawns() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::time::Instant;
+
+            struct ChildReaper {
+                plain: Vec<std::process::Child>,
+                pty: Vec<(
+                    Box<dyn portable_pty::MasterPty + Send>,
+                    Box<dyn portable_pty::Child + Send + Sync>,
+                )>,
+            }
+            impl Drop for ChildReaper {
+                fn drop(&mut self) {
+                    for child in &mut self.plain {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    for (_master, child) in &mut self.pty {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                }
+            }
+
+            struct SpawnerGuard {
+                stop: Arc<AtomicBool>,
+                handle: Option<thread::JoinHandle<()>>,
+            }
+            impl Drop for SpawnerGuard {
+                fn drop(&mut self) {
+                    self.stop.store(true, Ordering::Release);
+                    if let Some(handle) = self.handle.take() {
+                        let _ = handle.join();
+                    }
+                }
+            }
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let spawner_stop = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                let mut children = ChildReaper {
+                    plain: Vec::new(),
+                    pty: Vec::new(),
+                };
+                while !spawner_stop.load(Ordering::Acquire)
+                    && (children.plain.len() + children.pty.len()) < 16
+                {
+                    let mut cmd = Command::new("/bin/sh");
+                    cmd.args(["-c", "exec sleep 10"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                    if let Ok(child) = guard_process_spawn(|| cmd.spawn()) {
+                        children.plain.push(child);
+                    }
+                    if let Ok(other_pair) = open_pty_pair(portable_pty::PtySize::default()) {
+                        let mut pty_cmd = portable_pty::CommandBuilder::new("/bin/sh");
+                        pty_cmd.args(["-c", "exec sleep 10"]);
+                        if let Ok(child) = spawn_pty_command(other_pair.slave.as_ref(), pty_cmd) {
+                            drop(other_pair.slave);
+                            children.pty.push((other_pair.master, child));
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                while !spawner_stop.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            });
+            let mut spawner = SpawnerGuard {
+                stop,
+                handle: Some(handle),
+            };
+
+            let mut buf = [0u8; 64];
+            for iteration in 0..24 {
+                let pair =
+                    open_pty_pair(portable_pty::PtySize::default()).expect("native PTY endpoints");
+                prepare_bash_pty_master(pair.master.as_ref()).expect("nonblocking PTY master");
+                let mut reader = pair.master.try_clone_reader().expect("native PTY reader");
+                drop(pair.master);
+                drop(pair.slave);
+
+                let deadline = Instant::now() + Duration::from_millis(500);
+                let mut saw_eof = false;
+                let mut unexpected_err = None;
+                while Instant::now() < deadline {
+                    match reader.read(&mut buf) {
+                        Ok(0) => {
+                            saw_eof = true;
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                            ) =>
+                        {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(err) => {
+                            unexpected_err = Some(err.to_string());
+                            break;
+                        }
+                    }
+                }
+                assert!(
+                    unexpected_err.is_none(),
+                    "unexpected PTY read error on iteration {iteration}: {unexpected_err:?}"
+                );
+                assert!(
+                    saw_eof,
+                    "PTY master did not reach EOF within 500ms on iteration {iteration}; a concurrent spawn inherited the slave fd"
+                );
+            }
+
+            spawner.stop.store(true, Ordering::Release);
+            spawner
+                .handle
+                .take()
+                .expect("spawner handle")
+                .join()
+                .expect("spawner thread panicked");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn guarded_command_output_releases_openpty_gate_before_child_exits() {
+            use std::thread;
+            use std::time::{Duration, Instant};
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ready = dir.path().join("ready");
+            let release = dir.path().join("release");
+            let ready_for_child = ready.clone();
+            let release_for_child = release.clone();
+
+            let worker = thread::spawn(move || {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args([
+                    "-c",
+                    "printf ok > \"$1\"; while [ ! -e \"$2\" ]; do sleep 0.01; done; printf done",
+                    "guarded-output-test",
+                ])
+                .arg(&ready_for_child)
+                .arg(&release_for_child)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+                guarded_command_output(&mut cmd)
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                ready.exists(),
+                "child did not signal readiness before timeout"
+            );
+
+            // While the child is still alive inside wait_with_output(), acquiring
+            // OPENPTY_CLOEXEC_GATE's exclusive write lock must succeed immediately;
+            // wrapping Command::output() inside guard_process_spawn() would deadlock here.
+            let pair =
+                open_pty_pair(portable_pty::PtySize::default()).expect("open_pty_pair unblocked");
+            drop(pair);
+
+            std::fs::write(&release, b"go").expect("signal child exit");
+            let output = worker
+                .join()
+                .expect("worker thread panicked")
+                .expect("guarded_command_output succeeded");
+            assert!(output.status.success(), "child exited non-zero: {output:?}");
+            assert_eq!(output.stdout, b"done");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn guarded_command_output_preserves_caller_stdout_file_redirection() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let redirected_path = dir.path().join("stdout.bin");
+            let file = std::fs::File::create(&redirected_path).expect("create redirect file");
+
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "printf redirected; printf err >&2"])
+                .stdin(std::process::Stdio::null())
+                .stdout(file)
+                .stderr(std::process::Stdio::piped());
+
+            let output = guarded_command_output(&mut cmd).expect("guarded_command_output");
+            assert!(output.status.success(), "child exited non-zero: {output:?}");
+            assert!(
+                output.stdout.is_empty(),
+                "caller-redirected stdout must go to the file, not a replacement pipe"
+            );
+            assert_eq!(output.stderr, b"err");
+            assert_eq!(
+                std::fs::read(&redirected_path).expect("read redirected file"),
+                b"redirected"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn spawn_unix_with_etxtbsy_retry_retries_transient_busy_only() {
+            let mut busy_attempts = 0usize;
+            let value = spawn_unix_with_etxtbsy_retry(|| {
+                busy_attempts += 1;
+                if busy_attempts < 3 {
+                    Err(std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy))
+                } else {
+                    Ok(42usize)
+                }
+            })
+            .expect("transient ETXTBSY should succeed on retry");
+            assert_eq!(value, 42);
+            assert_eq!(busy_attempts, 3);
+
+            let mut not_found_attempts = 0usize;
+            let err = spawn_unix_with_etxtbsy_retry::<()>(|| {
+                not_found_attempts += 1;
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            })
+            .expect_err("non-ETXTBSY error must fail immediately");
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+            assert_eq!(not_found_attempts, 1);
+
+            let mut persistent_busy_attempts = 0usize;
+            let err = spawn_unix_with_etxtbsy_retry::<()>(|| {
+                persistent_busy_attempts += 1;
+                Err(std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy))
+            })
+            .expect_err("persistent ETXTBSY must exhaust bounded retries");
+            assert_eq!(err.kind(), std::io::ErrorKind::ExecutableFileBusy);
+            assert_eq!(persistent_busy_attempts, 9);
         }
     }
 
@@ -25760,6 +27275,11 @@ mod tests {
             );
             let tool = GrepTool::new(temp.path());
             let path = format!("agent://{}/findings/0/path", accepted.id);
+            let read = ReadTool::new(temp.path())
+                .execute("standalone-result", serde_json::json!({"path":path}), None)
+                .await
+                .unwrap();
+            assert!(get_text(&read.content).contains("src/needle.rs"));
             let output = tool
                 .execute(
                     "accepted-result",
@@ -25783,6 +27303,440 @@ mod tests {
                 }), None).await.unwrap_err();
                 assert!(error.to_string().contains(code), "{error}");
             }
+        });
+    }
+
+    fn direct_agent_resource_registry(cwd: &Path, session: &str, dir: &Path) -> ToolRegistry {
+        let registry = ToolRegistry::new(&["read", "grep"], cwd, None);
+        let session = session.to_string();
+        let captured = session.clone();
+        registry.bind_job_session_resolver(Arc::new(move || {
+            let session = captured.clone();
+            Box::pin(async move { Some(session) })
+        }));
+        std::fs::create_dir_all(dir).unwrap();
+        registry
+            .job_session_scope()
+            .agent_hub_for_session(&session)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .set_dir_for_tests(dir.to_path_buf());
+        registry
+    }
+
+    fn publish_direct_agent_resource(
+        hub: &crate::agent_hub::SharedHub,
+        name: &str,
+        marker: &str,
+    ) -> crate::agent_hub::ChildEntry {
+        let entry = {
+            let mut hub = hub.lock().unwrap();
+            let entry = hub.register(name, marker).unwrap();
+            hub.settle(&entry.id, crate::agent_hub::ChildStatus::Done);
+            hub.get(&entry.id).unwrap()
+        };
+        crate::url_router::agent::publish(
+            &entry,
+            marker,
+            Some(&serde_json::json!({
+                "needle": marker,
+                "record.json": {"needle": marker},
+            })),
+            Some(true),
+            None,
+        );
+        entry
+    }
+
+    #[test]
+    fn direct_registry_reads_and_searches_use_their_own_live_parent_results() {
+        asupersync::test_utils::run_test(|| async {
+            let root = tempfile::tempdir().unwrap();
+            let first = direct_agent_resource_registry(
+                root.path(),
+                "same-saved-session",
+                &root.path().join("first"),
+            );
+            let second = direct_agent_resource_registry(
+                root.path(),
+                "same-saved-session",
+                &root.path().join("second"),
+            );
+            let first_hub = first.job_session_scope().agent_hub().await.unwrap();
+            let second_hub = second.job_session_scope().agent_hub().await.unwrap();
+            let first_entry =
+                publish_direct_agent_resource(&first_hub, "shared", "first private needle");
+            let second_entry =
+                publish_direct_agent_resource(&second_hub, "shared", "second private needle");
+            let foreign =
+                publish_direct_agent_resource(&first_hub, "first-only", "foreign private needle");
+            assert_eq!(first_entry.id, second_entry.id);
+
+            for (registry, marker, absent) in [
+                (&first, "first private needle", "second private needle"),
+                (&second, "second private needle", "first private needle"),
+            ] {
+                for (name, input) in [
+                    (
+                        "read",
+                        serde_json::json!({"path":format!("agent://{}/needle", first_entry.id)}),
+                    ),
+                    (
+                        "grep",
+                        serde_json::json!({"pattern":"needle", "path":format!("agent://{}/needle", first_entry.id)}),
+                    ),
+                ] {
+                    let output = registry
+                        .get(name)
+                        .unwrap()
+                        .execute("direct-result", input, None)
+                        .await
+                        .unwrap();
+                    let text = get_text(&output.content);
+                    assert!(text.contains(marker), "{name}: {text}");
+                    assert!(!text.contains(absent), "{name}: {text}");
+                }
+            }
+            for name in ["read", "grep"] {
+                let path = format!("agent://{}/needle", foreign.id);
+                let input = if name == "read" {
+                    serde_json::json!({"path":path})
+                } else {
+                    serde_json::json!({"pattern":"needle", "path":path})
+                };
+                let tool = second.get(name).unwrap();
+                let error = crate::agent_hub::with_registry(
+                    Arc::clone(&first_hub),
+                    tool.execute("foreign-context", input, None),
+                )
+                .await
+                .unwrap_err();
+                assert!(error.to_string().contains("PI_URL_AGENT_NOT_FOUND"));
+                assert!(!error.to_string().contains("foreign private needle"));
+            }
+
+            // An Agent has already captured its owner before entering the tool.
+            // A later live resolver change must not retarget that invocation.
+            first.bind_job_session_resolver(Arc::new(|| Box::pin(async { None })));
+            let read = first.get("read").unwrap();
+            let output = crate::agent_hub::with_registry(
+                first_hub,
+                read.execute(
+                    "retained-owner",
+                    serde_json::json!({"path":format!("agent://{}/needle", first_entry.id)}),
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+            assert!(get_text(&output.content).contains("first private needle"));
+        });
+    }
+
+    #[test]
+    fn direct_grep_resource_batch_captures_one_parent_before_worker_dispatch() {
+        asupersync::test_utils::run_test(|| async {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let root = tempfile::tempdir().unwrap();
+            let registry = direct_agent_resource_registry(
+                root.path(),
+                "first-session",
+                &root.path().join("first"),
+            );
+            let scope = registry.job_session_scope();
+            let first = scope.agent_hub_for_session("first-session").unwrap();
+            let second = scope.agent_hub_for_session("second-session").unwrap();
+            std::fs::create_dir_all(root.path().join("second")).unwrap();
+            second
+                .lock()
+                .unwrap()
+                .set_dir_for_tests(root.path().join("second"));
+            let original = publish_direct_agent_resource(&first, "shared", "original needle");
+            let replacement =
+                publish_direct_agent_resource(&second, "shared", "replacement needle");
+            assert_eq!(original.id, replacement.id);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&calls);
+            scope.bind(Arc::new(move || {
+                let first = observed.fetch_add(1, Ordering::SeqCst) == 0;
+                Box::pin(async move {
+                    Some(
+                        if first {
+                            "first-session"
+                        } else {
+                            "second-session"
+                        }
+                        .to_string(),
+                    )
+                })
+            }));
+            let output = registry
+                .get("grep")
+                .unwrap()
+                .execute(
+                    "one-parent",
+                    serde_json::json!({
+                        "pattern":"needle",
+                        "path":format!("agent://{0}/needle;agent://{0}/record.json", original.id),
+                    }),
+                    None,
+                )
+                .await
+                .unwrap();
+            let text = get_text(&output.content);
+            assert!(text.contains("original needle"));
+            assert!(!text.contains("replacement needle"));
+            assert_eq!(
+                output.details.as_ref().unwrap()["resources"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2,
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn direct_tool_session_lookup_fails_closed_and_remains_cancellable() {
+        asupersync::test_utils::run_test(|| async {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("visible.txt"), "ordinary needle").unwrap();
+            let mut registry = direct_agent_resource_registry(
+                root.path(),
+                "resource-owner",
+                &root.path().join("hub"),
+            );
+            registry.push(Box::new(BashTool::new(root.path())));
+            let scope = registry.job_session_scope();
+            let hub = scope.agent_hub_for_session("resource-owner").unwrap();
+            let entry = publish_direct_agent_resource(&hub, "shared", "private needle");
+            let request = |name: &str| {
+                let path = format!("agent://{}/needle", entry.id);
+                match name {
+                    "read" => serde_json::json!({"path":path}),
+                    "grep" => serde_json::json!({"pattern":"needle", "path":path}),
+                    "bash" => {
+                        serde_json::json!({"command":"printf forbidden > started", "background":true})
+                    }
+                    _ => unreachable!("fixture tool"),
+                }
+            };
+            scope.bind(Arc::new(|| Box::pin(async { None })));
+            for name in ["read", "grep"] {
+                let tool = registry.get(name).unwrap();
+                let error = tool
+                    .execute("unavailable", request(name), None)
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("PI_JOBS_SESSION_UNAVAILABLE"));
+                let local = if name == "read" {
+                    serde_json::json!({"path":"visible.txt"})
+                } else {
+                    serde_json::json!({"pattern":"needle", "path":"visible.txt"})
+                };
+                let output = tool.execute("local-resource", local, None).await.unwrap();
+                assert!(get_text(&output.content).contains("ordinary needle"));
+            }
+            let query_error = registry
+                .get("read")
+                .unwrap()
+                .execute(
+                    "query-owner",
+                    serde_json::json!({"path":format!("agent://{}/record.json?q=.needle", entry.id)}),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                query_error
+                    .to_string()
+                    .contains("PI_JOBS_SESSION_UNAVAILABLE")
+            );
+            let bash_error = registry
+                .get("bash")
+                .unwrap()
+                .execute("unavailable-shell", request("bash"), None)
+                .await
+                .unwrap_err();
+            assert!(
+                bash_error
+                    .to_string()
+                    .contains("PI_JOBS_SESSION_UNAVAILABLE")
+            );
+
+            for name in ["read", "grep", "bash"] {
+                scope.bind(Arc::new(|| Box::pin(futures::future::pending())));
+                let owner = AgentCx::for_request();
+                let tool = registry.get(name).unwrap();
+                let mut pending = Box::pin(owner.with_current(tool.execute(
+                    "pending-owner",
+                    request(name),
+                    None,
+                )));
+                assert!(futures::poll!(pending.as_mut()).is_pending());
+                owner.set_cancel_requested(true);
+                let std::task::Poll::Ready(Err(error)) = futures::poll!(pending.as_mut()) else {
+                    panic!("cancelled session lookup must retire without waiting for its resolver");
+                };
+                assert!(error.to_string().contains("cancelled"));
+                drop(pending);
+
+                let owner = AgentCx::for_request();
+                let resolver_owner = owner.clone();
+                scope.bind(Arc::new(move || {
+                    resolver_owner.set_cancel_requested(true);
+                    Box::pin(async { Some("resource-owner".to_string()) })
+                }));
+                let error = owner
+                    .with_current(tool.execute("ready-cancelled", request(name), None))
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("cancelled"));
+            }
+            assert!(!root.path().join("started").exists());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_registry_can_read_and_search_a_child_it_actually_launched() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        asupersync::test_utils::run_test(|| async {
+            let root = tempfile::tempdir().unwrap();
+            let global = root.path().join("global");
+            std::fs::create_dir_all(global.join("agents")).unwrap();
+            std::fs::write(
+                global.join("agents/scout.md"),
+                "---\nname: scout\ndescription: direct SDK result fixture\n---\nComplete the task.\n",
+            )
+            .unwrap();
+            let child = root.path().join("child.sh");
+            std::fs::write(
+                &child,
+                r#"#!/bin/sh
+cat >/dev/null
+printf '%s\n' '{"type":"agent_end","messages":[{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"direct SDK native needle"}]}]}'
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut registry = direct_agent_resource_registry(
+                root.path(),
+                "native-result-owner",
+                &root.path().join("hub"),
+            );
+            registry.push(Box::new(crate::subagents::SubagentTool::with_paths(
+                root.path().to_path_buf(),
+                global,
+                child,
+            )));
+            let output = registry
+                .get("subagent")
+                .unwrap()
+                .execute(
+                    "native-child",
+                    serde_json::json!({"agent":"scout", "task":"return a result"}),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(!output.is_error, "{output:?}");
+            let id = output.details.as_ref().unwrap()["results"][0]["hubId"]
+                .as_str()
+                .unwrap();
+            for (name, input) in [
+                ("read", serde_json::json!({"path":format!("agent://{id}")})),
+                (
+                    "grep",
+                    serde_json::json!({"pattern":"native needle", "path":format!("agent://{id}")}),
+                ),
+            ] {
+                let output = registry
+                    .get(name)
+                    .unwrap()
+                    .execute("native-result", input, None)
+                    .await
+                    .unwrap();
+                assert!(get_text(&output.content).contains("direct SDK native needle"));
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_registry_shell_jobs_keep_their_live_parent_authority() {
+        let _guard = crate::jobs::process_test_guard();
+        asupersync::test_utils::run_test(|| async {
+            let root = tempfile::tempdir().unwrap();
+            let owner = format!("direct-shell-{}", uuid::Uuid::new_v4());
+            let mut registry =
+                direct_agent_resource_registry(root.path(), &owner, &root.path().join("hub"));
+            registry.push(Box::new(BashTool::with_artifact_root(
+                root.path(),
+                root.path(),
+            )));
+            registry.push(Box::new(JobsTool::new()));
+            let output = registry
+                .get("bash")
+                .unwrap()
+                .execute(
+                    "direct-shell",
+                    serde_json::json!({"command":"printf owned-shell-result", "background":true, "timeout":5}),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(!output.is_error, "{output:?}");
+            let id = output.details.as_ref().unwrap()["id"].as_str().unwrap();
+            let result = registry
+                .get("jobs")
+                .unwrap()
+                .execute(
+                    "owned-wait",
+                    serde_json::json!({"action":"wait", "jobId":id, "timeoutMs":5000}),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(!result.is_error);
+            assert!(get_text(&result.content).contains("owned-shell-result"));
+
+            let mut foreign = JobsTool::new();
+            foreign.bind_job_session_scope(crate::jobs::JobSessionScope::fixed(owner.clone()));
+            let visible = foreign
+                .execute("foreign-list", serde_json::json!({"action":"list"}), None)
+                .await
+                .unwrap();
+            assert!(
+                visible.details.as_ref().unwrap()["jobs"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+            let error = foreign
+                .execute(
+                    "foreign-wait",
+                    serde_json::json!({"action":"wait", "jobId":id, "timeoutMs":0}),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("PI_JOBS_UNKNOWN_ID"));
+
+            let hub = registry
+                .job_session_scope()
+                .agent_hub_for_session(&owner)
+                .unwrap();
+            let notices = crate::agent_hub::with_registry(hub, async {
+                crate::jobs::take_completion_notices(&owner)
+            })
+            .await;
+            assert_eq!(notices.len(), 1);
         });
     }
 
@@ -26179,6 +28133,59 @@ mod tests {
                     || text.to_lowercase().contains("no results"),
                 "expected no-match indication, got: {text}"
             );
+        });
+    }
+
+    #[test]
+    fn grep_renders_late_matches_and_edit_anchors_in_large_files() {
+        asupersync::test_utils::run_test(|| async {
+            for backend in [SearchBackend::Inproc, SearchBackend::External] {
+                if backend == SearchBackend::External && !rg_available() {
+                    continue;
+                }
+                let tmp = tempfile::tempdir().unwrap();
+                let log = tmp.path().join("large.txt");
+                let mut writer = std::io::BufWriter::new(std::fs::File::create(&log).unwrap());
+                for _ in 0..200_000 {
+                    writer
+                        .write_all(b"completed compilation of a dependency in the project\r\n")
+                        .unwrap();
+                }
+                writer
+                    .write_all(b"before\r\nneedle one\r\nbetween\r\nneedle two\r\nafter")
+                    .unwrap();
+                writer.flush().unwrap();
+                drop(writer);
+                assert!(std::fs::metadata(&log).unwrap().len() > 10 * 1024 * 1024);
+                let tool = GrepTool::with_backend(tmp.path(), backend);
+                for (path, hashline) in [("large.txt", false), (".", true)] {
+                    let out = tool
+                        .execute(
+                            "large-log",
+                            serde_json::json!({
+                                "pattern": "needle", "path": path, "context": 1, "hashline": hashline
+                            }),
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    let text = get_text(&out.content);
+                    let mut expected = Vec::new();
+                    for (idx, line) in ["before", "needle one", "between", "needle two", "after"]
+                        .iter()
+                        .enumerate()
+                    {
+                        let tag = if hashline {
+                            format_hashline_tag(200_000 + idx, line)
+                        } else {
+                            (200_001 + idx).to_string()
+                        };
+                        let sep = if line.starts_with("needle") { ':' } else { '-' };
+                        expected.push(format!("large.txt{sep}{tag}{sep} {line}"));
+                    }
+                    assert_eq!(text, expected.join("\n"), "{backend:?} {path}");
+                }
+            }
         });
     }
 
@@ -29909,7 +31916,8 @@ mod known_tool_name_tests {
         // `--tools`' own default must not contain a name pi drops.
         use clap::Parser as _;
         let cli = crate::cli::Cli::parse_from(["pi"]);
-        let requested = cli.enabled_tools(&Config::default());
+        let config = Config::default();
+        let requested = cli.enabled_tools(&config);
         assert!(!requested.is_empty(), "the default set should not be empty");
         assert!(
             unknown_tool_names(&requested).is_empty(),

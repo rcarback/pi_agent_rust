@@ -827,6 +827,314 @@ fn new_session_thinking_level_resolves_configured_default() {
 }
 
 #[test]
+fn classic_ask_keyboard_navigation_multiselect_and_typed_other() {
+    let dir = tempdir();
+    let mut app = build_test_app(dir.path().to_path_buf());
+    let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+    tool.register_channel_ui_request_for_tests("keyboard-ask");
+    app.ask_tool = Some(tool);
+    let request: crate::ask::AskRequest = serde_json::from_value(json!({
+        "questions": [
+            {"question":"Choose tools?","multi":true,"options":[
+                {"label":"Alpha"},{"label":"Beta"},{"label":"Gamma"}]},
+            {"question":"Anything else?","options":[{"label":"Yes"},{"label":"No"}]}
+        ]
+    }))
+    .unwrap();
+    app.handle_pi_message(PiMsg::AskUiRequest(crate::ask::AskUiRequest {
+        id: "keyboard-ask".to_string(),
+        request,
+    }));
+    app.agent_state = AgentState::ToolRunning;
+
+    // Empty multi-select is not implicitly confirmed.
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Enter)));
+    assert_eq!(app.active_ask_ui.as_ref().unwrap().question_index, 0);
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Down)));
+    assert_eq!(app.active_ask_ui.as_ref().unwrap().selected, 1);
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Space)));
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Up)));
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Space)));
+    let card = app.active_ask_ui.as_ref().unwrap();
+    assert!(
+        app.messages[card.message_index]
+            .content
+            .contains("> [x] 1) Alpha")
+    );
+    assert_eq!(card.checked, vec![1, 0]);
+
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Enter)));
+    let card = app.active_ask_ui.as_ref().expect("second question");
+    assert_eq!(card.question_index, 1);
+    assert_eq!(card.answers[0].selected, vec!["Alpha", "Beta"]);
+    assert!(
+        card.checked.is_empty(),
+        "selection must reset for next question"
+    );
+    assert_eq!(card.selected, 0);
+
+    // Text still bypasses the cursor; arbitrary Other is not coerced to Yes.
+    app.input.set_value("custom free text");
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Enter)));
+    assert!(app.active_ask_ui.is_none());
+    assert!(app.message_queue.lock().unwrap().pop_steering().is_empty());
+}
+
+#[test]
+fn program_status_tracks_classic_approval_and_turn_outcome() {
+    let dir = tempdir();
+    let mut app = build_test_app(dir.path().to_path_buf());
+    let _ = app.update(Message::new(PiMsg::AgentStart));
+    assert_eq!(app.program_status.reported(), Some(TerminalStatus::Working));
+    let _ = app.update(Message::new(PiMsg::ExtensionUiRequest(
+        ExtensionUiRequest::new_capability_prompt("permission", "example", "read", json!({})),
+    )));
+    assert_eq!(
+        app.program_status.reported(),
+        Some(TerminalStatus::Permission)
+    );
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Esc)));
+    assert_eq!(app.program_status.reported(), Some(TerminalStatus::Working));
+    let _ = app.update(Message::new(PiMsg::AgentDone {
+        usage: None,
+        stop_reason: StopReason::Aborted,
+        error_message: Some("cancelled".into()),
+    }));
+    assert_eq!(app.program_status.reported(), Some(TerminalStatus::Idle));
+    let _ = app.update(Message::new(PiMsg::AgentError("provider failed".into())));
+    assert_eq!(app.program_status.reported(), Some(TerminalStatus::Error));
+}
+
+#[test]
+fn classic_resume_follows_accepted_saves_and_retires_replaced_sessions() {
+    let dir = tempdir();
+    let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+    let mut app = build_test_app(dir.path().to_path_buf());
+    app.save_enabled = true;
+    let session_id = {
+        let mut session = app.session.try_lock().expect("session");
+        session.session_dir = Some(dir.path().to_path_buf());
+        session.reserve_persistence_path().expect("reserved path");
+        session.header.id.clone()
+    };
+    let _ = app.update(Message::new(PiMsg::System(String::from("unsaved"))));
+    assert!(app.program_resume.target_session().is_none());
+    {
+        let mut session = app.session.try_lock().expect("session");
+        runtime.block_on(session.save()).expect("accepted save");
+    }
+    let _ = app.update(Message::new(PiMsg::System(String::from("saved"))));
+    assert_eq!(
+        app.program_resume.target_session(),
+        Some(session_id.as_str())
+    );
+    app.save_enabled = false;
+    app.refresh_program_resume();
+    assert!(app.program_resume.target_session().is_none());
+    app.save_enabled = true;
+    app.refresh_program_resume();
+    assert_eq!(
+        app.program_resume.target_session(),
+        Some(session_id.as_str())
+    );
+
+    let replacement_id = {
+        let mut session = app.session.try_lock().expect("session");
+        *session = Session::in_memory();
+        session.session_dir = Some(dir.path().to_path_buf());
+        session.header.id.clone()
+    };
+    let _ = app.update(Message::new(PiMsg::System(String::from("replacement"))));
+    assert!(app.program_resume.target_session().is_none());
+    {
+        let mut session = app.session.try_lock().expect("session");
+        runtime.block_on(session.save()).expect("replacement save");
+    }
+    app.refresh_program_resume();
+    assert_eq!(
+        app.program_resume.target_session(),
+        Some(replacement_id.as_str())
+    );
+    let _ = app.quit_cmd();
+    app.refresh_program_resume();
+    assert!(app.program_resume.target_session().is_none());
+}
+
+#[test]
+fn classic_resume_approval_tracks_live_restrictions_before_journal_or_frame_refresh() {
+    use crate::approval::ApprovalMode;
+
+    let dir = tempdir();
+    let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+    let mut stored = Session::in_memory();
+    stored.session_dir = Some(dir.path().to_path_buf());
+    runtime.block_on(stored.save()).expect("accepted save");
+    let session_id = stored.header.id.clone();
+    let (mut app, _receiver, events) =
+        classic_plan_fixture(dir.path().to_path_buf(), &runtime, stored, true);
+    let state = app
+        .agent
+        .try_lock()
+        .expect("agent")
+        .approval_state()
+        .expect("configured approval");
+    state.set_mode(ApprovalMode::Yolo);
+    app.refresh_program_resume();
+    assert_eq!(app.program_resume.approval_mode(), Some(ApprovalMode::Yolo));
+    assert_eq!(
+        app.program_resume.target_session(),
+        Some(session_id.as_str())
+    );
+
+    // Live policy changes even if the optional journal append cannot acquire
+    // its lock. Reporting must not wait for another frame or successful save.
+    let store = Arc::clone(&app.session);
+    let guard = store.try_lock().expect("hold session journal");
+    let _ = app.submit_message("/approval always-ask");
+    assert_eq!(state.mode(), ApprovalMode::AlwaysAsk);
+    assert_eq!(
+        app.program_resume.approval_mode(),
+        Some(ApprovalMode::AlwaysAsk)
+    );
+    assert_eq!(
+        app.program_resume.target_session(),
+        Some(session_id.as_str())
+    );
+    drop(guard);
+
+    // A running turn owns the agent lock. It must retain the known current
+    // restriction while session receipt refreshes continue independently.
+    let owner = Arc::clone(&app.agent);
+    let guard = owner.try_lock().expect("hold live agent");
+    app.refresh_program_resume();
+    let _ = app.submit_message("/approval yolo");
+    assert_eq!(state.mode(), ApprovalMode::AlwaysAsk);
+    assert_eq!(
+        app.program_resume.approval_mode(),
+        Some(ApprovalMode::AlwaysAsk)
+    );
+    assert_eq!(
+        app.program_resume.target_session(),
+        Some(session_id.as_str())
+    );
+    assert_eq!(events.load(Ordering::SeqCst), 0);
+    drop(guard);
+}
+
+#[test]
+fn classic_new_retires_resume_at_commit_without_a_following_ui_update() {
+    let dir = tempdir();
+    let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+    let mut app = build_test_app(dir.path().to_path_buf());
+    app.save_enabled = true;
+    let old_id = {
+        let mut session = app.session.try_lock().expect("session");
+        session.session_dir = Some(dir.path().to_path_buf());
+        runtime.block_on(session.save()).expect("accepted save");
+        session.header.id.clone()
+    };
+    app.refresh_program_resume();
+    assert_eq!(app.program_resume.target_session(), Some(old_id.as_str()));
+
+    let store = Arc::clone(&app.session);
+    let guard = store.try_lock().expect("hold session lock");
+    let _ = app.submit_message("/new");
+    assert_eq!(app.displayed_session_id.as_deref(), Some(old_id.as_str()));
+    assert_eq!(
+        app.program_resume.target_session(),
+        Some(old_id.as_str()),
+        "a refused /new must keep the current saved session"
+    );
+    drop(guard);
+
+    // Invoke the synchronous command directly, without update()'s later
+    // session refresh hiding a missing clear at the identity boundary.
+    let _ = app.submit_message("/new");
+    let guard = store.try_lock().expect("replacement session");
+    assert_ne!(guard.header.id, old_id);
+    assert_eq!(
+        app.displayed_session_id.as_deref(),
+        Some(guard.header.id.as_str())
+    );
+    assert!(
+        app.program_resume.target_session().is_none(),
+        "/new must retire the old command before returning"
+    );
+    app.refresh_program_resume();
+    assert!(app.program_resume.target_session().is_none());
+}
+
+#[test]
+fn classic_ask_duplicate_typed_selections_deliver_one_valid_answer_per_option() {
+    let dir = tempdir();
+    let mut app = build_test_app(dir.path().to_path_buf());
+    let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+    let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+    let (ui_tx, mut ui_rx) = mpsc::channel(1);
+    tool.install_channel_ui(ui_tx);
+    app.ask_tool = Some(tool.clone());
+    let request: crate::ask::AskRequest = serde_json::from_value(json!({
+        "questions": [{
+            "id": "choices", "question": "Which choices?", "multi": true,
+            "options": [{"label": "A"}, {"label": "B"}, {"label": "C"}]
+        }]
+    }))
+    .expect("ask request");
+    let mut pending = Box::pin(tool.prompt_installed(request));
+    let request = runtime.block_on(async {
+        assert!(futures::poll!(pending.as_mut()).is_pending());
+        ui_rx.try_recv().expect("real Ask reaches the UI")
+    });
+    let request_id = request.id.clone();
+    app.input.set_value("saved draft");
+    app.handle_pi_message(PiMsg::AskUiRequest(request));
+    app.agent_state = AgentState::ToolRunning;
+    app.input.set_value("1,2,1");
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Enter)));
+
+    assert!(app.active_ask_ui.is_none());
+    assert!(!tool.channel_ui_request_is_pending(&request_id));
+    assert_eq!(app.input.value(), "saved draft");
+    let response = runtime.block_on(pending).expect("valid answer delivered");
+    assert!(!response.dismissed);
+    assert_eq!(response.answers.len(), 1);
+    assert_eq!(response.answers[0].question_id, "choices");
+    assert_eq!(response.answers[0].selected, vec!["A", "B"]);
+    assert!(response.answers[0].other.is_none());
+    assert!(app.message_queue.lock().unwrap().pop_steering().is_empty());
+}
+
+#[test]
+fn classic_ask_escape_does_not_submit_selected_option() {
+    let dir = tempdir();
+    let mut app = build_test_app(dir.path().to_path_buf());
+    let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+    let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+    let (ui_tx, mut ui_rx) = mpsc::channel(1);
+    tool.install_channel_ui(ui_tx);
+    app.ask_tool = Some(tool.clone());
+    let request: crate::ask::AskRequest = serde_json::from_value(json!({
+        "questions": [{"question":"Approve?","options":[{"label":"Yes"},{"label":"No"}]}]
+    }))
+    .unwrap();
+    let mut pending = Box::pin(tool.prompt_installed(request));
+    let ui_request = runtime.block_on(async {
+        assert!(futures::poll!(pending.as_mut()).is_pending());
+        ui_rx.try_recv().expect("real Ask reaches the UI")
+    });
+    let request_id = ui_request.id.clone();
+    app.handle_pi_message(PiMsg::AskUiRequest(ui_request));
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Down)));
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Esc)));
+    assert!(app.active_ask_ui.is_none());
+    assert!(!tool.channel_ui_request_is_pending(&request_id));
+    assert_eq!(app.status_message.as_deref(), Some("Question dismissed"));
+    let response = runtime.block_on(pending).expect("dismissal delivered");
+    assert!(response.dismissed);
+    assert!(response.answers.is_empty());
+}
+
+#[test]
 fn cancelled_ask_cards_release_the_editor_for_a_successor() {
     let dir = tempdir();
     let mut app = build_test_app(dir.path().to_path_buf());
@@ -854,7 +1162,8 @@ fn cancelled_ask_cards_release_the_editor_for_a_successor() {
                 answers: Vec::new(),
                 dismissed: true,
             },
-        );
+        )
+        .expect("dismissal is valid");
     }
     let _ = app.handle_pi_message(PiMsg::AskUiRequest(crate::ask::AskUiRequest {
         id: "successor".to_string(),
@@ -878,7 +1187,8 @@ fn cancelled_ask_cards_release_the_editor_for_a_successor() {
             answers: Vec::new(),
             dismissed: true,
         },
-    );
+    )
+    .expect("dismissal is valid");
     let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Enter)));
     assert!(app.active_ask_ui.is_none());
     assert_eq!(app.input.value(), "original draft");
@@ -1032,6 +1342,114 @@ fn ask_card_answer_is_not_queued_as_steering_while_agent_busy() {
         "Escape on a card must not abort the turn"
     );
     assert_eq!(app.agent_state, AgentState::ToolRunning);
+}
+
+#[test]
+fn classic_extension_confirm_and_select_support_arrows_and_preserve_typed_input() {
+    let dir = tempdir();
+    let mut app = build_test_app(dir.path().to_path_buf());
+    let manager = crate::extensions::ExtensionManager::new();
+    let (ui_tx, mut ui_rx) = mpsc::channel(8);
+    manager.set_ui_sender(ui_tx);
+    app.extensions = Some(manager.clone());
+    let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+    let mut ask = |app: &mut PiApp, request: ExtensionUiRequest, keys: &[KeyType]| {
+        let mut request_future = Box::pin(manager.request_ui(request.with_timeout_ms(5_000)));
+        let delivered = runtime.block_on(async {
+            assert!(futures::poll!(request_future.as_mut()).is_pending());
+            let cx = asupersync::Cx::for_request();
+            ui_rx.recv(&cx).await.expect("extension request delivered")
+        });
+        app.handle_pi_message(PiMsg::ExtensionUiRequest(delivered));
+        for &code in keys {
+            let _ = app.update(Message::new(KeyMsg::from_type(code)));
+        }
+        runtime
+            .block_on(request_future)
+            .expect("prompt resolves")
+            .expect("extension response")
+    };
+
+    // A bare Enter is a denial; explicit Up+Enter is an approval.
+    let confirm =
+        |id| ExtensionUiRequest::new(id, "confirm", json!({"title":"Approve?","message":"Run?"}));
+    let denied = ask(&mut app, confirm("confirm-no"), &[KeyType::Enter]);
+    assert_eq!(denied.value, Some(json!(false)));
+    let allowed = ask(
+        &mut app,
+        confirm("confirm-yes"),
+        &[KeyType::Up, KeyType::Enter],
+    );
+    assert_eq!(allowed.value, Some(json!(true)));
+    let cancelled = ask(&mut app, confirm("confirm-cancel"), &[KeyType::Esc]);
+    assert!(cancelled.cancelled);
+
+    let select = |id| {
+        ExtensionUiRequest::new(
+            id,
+            "select",
+            json!({
+                "title":"Deploy",
+                "options":[{"label":"Test","value":"test"},{"label":"Production","value":"prod"}]
+            }),
+        )
+    };
+    let chosen = ask(
+        &mut app,
+        select("select-arrow"),
+        &[KeyType::Down, KeyType::Enter],
+    );
+    assert_eq!(chosen.value, Some(json!("prod")));
+    // Numeric replies still work with the existing parser.
+    let mut request_future =
+        Box::pin(manager.request_ui(select("select-typed").with_timeout_ms(5_000)));
+    let delivered = runtime.block_on(async {
+        assert!(futures::poll!(request_future.as_mut()).is_pending());
+        let cx = asupersync::Cx::for_request();
+        ui_rx.recv(&cx).await.expect("typed request delivered")
+    });
+    app.handle_pi_message(PiMsg::ExtensionUiRequest(delivered));
+    app.input.set_value("1");
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Enter)));
+    assert_eq!(
+        runtime.block_on(request_future).unwrap().unwrap().value,
+        Some(json!("test"))
+    );
+    assert!(app.active_extension_ui_navigation.is_none());
+}
+
+#[test]
+fn classic_extension_navigation_only_updates_its_current_card() {
+    let dir = tempdir();
+    let mut app = build_test_app(dir.path().to_path_buf());
+    app.handle_pi_message(PiMsg::ExtensionUiRequest(ExtensionUiRequest::new(
+        "selection",
+        "select",
+        json!({
+            "title":"Target", "options":["one","two","three"]
+        }),
+    )));
+    let nav = app
+        .active_extension_ui_navigation
+        .as_ref()
+        .expect("selection navigation");
+    let original_index = nav.message_index;
+    assert_eq!(nav.selected, 0);
+    let before = app.messages.len();
+    // Up wraps and updates the original card instead of emitting new lines.
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Up)));
+    let nav = app.active_extension_ui_navigation.as_ref().unwrap();
+    assert_eq!(nav.selected, 2);
+    assert!(app.messages[original_index].content.contains("> 3) three"));
+    assert_eq!(app.messages.len(), before);
+    // Input-only prompts never appropriate arrows for selection.
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Esc)));
+    app.handle_pi_message(PiMsg::ExtensionUiRequest(ext_input_card(
+        "input",
+        "Free text?",
+    )));
+    assert!(app.active_extension_ui_navigation.is_none());
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Esc)));
 }
 
 /// bd-1qol9 harness helpers: a minimal text-answer extension card.
@@ -1529,4 +1947,522 @@ fn export_paths_are_chosen_the_same_way_for_both_stacks() {
         std::path::PathBuf::from("/work/project/pi-session.html"),
         "whitespace is not a filename"
     );
+}
+
+const CLASSIC_PLAN_INSTRUCTIONS: &str =
+    "Original instructions.\nAn unrelated approved-plan heading stays.";
+const CLASSIC_PLAN_PROPOSAL: &str =
+    "Inspect the parser, update its validation, and verify behavior.";
+
+fn classic_plan_fixture(
+    cwd: PathBuf,
+    runtime: &asupersync::runtime::Runtime,
+    stored: Session,
+    save: bool,
+) -> (
+    PiApp,
+    mpsc::Receiver<PiMsg>,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let config = Config::default();
+    // Use the native SDK owner and its actual registered submit_plan tool.
+    // No command in these tests may start a provider request.
+    let provider = Arc::new(
+        crate::providers::openai::OpenAIProvider::new("classic-plan-fixture")
+            .with_base_url("http://127.0.0.1:1/v1"),
+    );
+    let agent = Agent::new(
+        provider,
+        ToolRegistry::new(&[], &cwd, Some(&config)),
+        AgentConfig {
+            system_prompt: Some(CLASSIC_PLAN_INSTRUCTIONS.to_string()),
+            approval_state: Some(crate::approval::ApprovalState::default()),
+            ..AgentConfig::default()
+        },
+    );
+    let resources = ResourceLoader::empty(config.enable_skill_commands());
+    let resource_cli = ResourceCliOptions {
+        no_skills: false,
+        no_prompt_templates: false,
+        no_extensions: false,
+        no_themes: false,
+        skill_paths: Vec::new(),
+        prompt_paths: Vec::new(),
+        extension_paths: Vec::new(),
+        theme_paths: Vec::new(),
+    };
+    let mut entry = test_model_entry();
+    entry.model.id = "classic-plan-fixture".to_string();
+    entry.model.api = "openai-completions".to_string();
+    entry.model.base_url = "http://127.0.0.1:1/v1".to_string();
+    let (sender, receiver) = mpsc::channel(64);
+    let app = PiApp::new(
+        agent,
+        Arc::new(Mutex::new(stored)),
+        config,
+        resources,
+        resource_cli,
+        cwd,
+        entry.clone(),
+        vec![entry.clone()],
+        vec![entry],
+        None,
+        Vec::new(),
+        sender,
+        runtime.handle(),
+        save,
+        false,
+        None,
+        Some(KeyBindings::new()),
+        Vec::new(),
+        Usage::default(),
+        None,
+    );
+    let events = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = Arc::clone(&events);
+    let _ = app.agent.try_lock().unwrap().handle.subscribe(move |_| {
+        observed.fetch_add(1, Ordering::SeqCst);
+    });
+    (app, receiver, events)
+}
+
+async fn classic_plan_event(receiver: &mut mpsc::Receiver<PiMsg>) -> PiMsg {
+    let cx = Cx::for_request();
+    asupersync::time::timeout(
+        asupersync::time::wall_now(),
+        std::time::Duration::from_secs(10),
+        receiver.recv(&cx),
+    )
+    .await
+    .expect("plan control settles")
+    .expect("plan completion reaches the classic UI")
+}
+
+async fn classic_plan_command(
+    app: &mut PiApp,
+    receiver: &mut mpsc::Receiver<PiMsg>,
+    args: &str,
+) -> String {
+    assert!(app.submit_message(&format!("/plan {args}")).is_none());
+    assert!(app.plan_request.is_some(), "plan command was admitted");
+    assert_eq!(app.agent_state, AgentState::Processing);
+    let event = classic_plan_event(receiver).await;
+    let PiMsg::PlanCommandFinished { message, .. } = &event else {
+        panic!("plan controls must produce their own completion event");
+    };
+    let message = message.clone();
+    let previous_messages = app.messages.len();
+    assert!(app.handle_pi_message(event).is_none());
+    assert!(app.plan_request.is_none());
+    assert_eq!(app.agent_state, AgentState::Idle);
+    assert_eq!(app.messages.len(), previous_messages + 1);
+    assert!(
+        app.agent.try_lock().is_ok(),
+        "owner released before completion"
+    );
+    message
+}
+
+async fn classic_submit_plan(app: &PiApp, text: &str) -> crate::tools::ToolOutput {
+    let tools = app.agent.try_lock().unwrap().shared_tools().snapshot();
+    let output = tools
+        .get("submit_plan")
+        .expect("enter installs the SDK-bound native tool")
+        .execute("classic-proposal", json!({"plan": text}), None)
+        .await
+        .expect("submit_plan executes");
+    assert!(!output.is_error, "proposal accepted: {output:?}");
+    output
+}
+
+fn classic_review_id(report: &str) -> String {
+    report
+        .lines()
+        .find_map(|line| line.strip_prefix("Review ID: "))
+        .expect("the displayed proposal has a review capability")
+        .to_string()
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn classic_fork_rebinds_selected_checkpoints_before_saving_and_requires_fresh_review() {
+    for saved_state in ["invalid_checkpoint", "invalid_mode", "valid"] {
+        let dir = tempdir();
+        let sessions = dir.path().join("sessions");
+        let runtime = RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+            .build()
+            .unwrap();
+        let mut source = Session::create_with_dir(Some(sessions.clone()));
+        source.header.cwd = dir.path().display().to_string();
+        let source_id = source.header.id.clone();
+        let checkpoint = source.append_custom_entry(
+            "plan_checkpoint".to_string(),
+            Some(json!({
+                "schema": if saved_state == "invalid_checkpoint" {
+                    "invalid"
+                } else {
+                    "pi.plan.checkpoint.v1"
+                },
+                "sessionId": source_id,
+                "mode": "approved",
+                "plan": "The copied plan must be reviewed again",
+            })),
+        );
+        if saved_state == "invalid_mode" {
+            source.append_custom_entry("plan_mode".to_string(), Some(json!({"mode": "invalid"})));
+        }
+        let selection = source.append_message(SessionMessage::User {
+            content: UserContent::Text("Continue from the saved proposal".to_string()),
+            timestamp: Some(0),
+        });
+        runtime.block_on(source.save()).unwrap();
+        let source_path = source.path.clone().unwrap();
+        let source_bytes = std::fs::read(&source_path).unwrap();
+        let file_count = std::fs::read_dir(&sessions).unwrap().count();
+        let (mut app, mut receiver, events) =
+            classic_plan_fixture(dir.path().to_path_buf(), &runtime, source, true);
+        runtime.block_on(async {
+            assert!(app.handle_slash_fork(&selection).is_none());
+            assert_eq!(app.agent_state, AgentState::Processing);
+            let terminal = classic_plan_event(&mut receiver).await;
+            if saved_state != "valid" {
+                let PiMsg::AgentError(error) = terminal else {
+                    panic!("invalid inherited checkpoint must reject the fork");
+                };
+                assert!(error.contains("PLAN_CHECKPOINT_INVALID"));
+                assert_eq!(app.session.try_lock().unwrap().header.id, source_id);
+                assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), file_count);
+                assert_eq!(std::fs::read(&source_path).unwrap(), source_bytes);
+                return;
+            }
+            assert!(matches!(terminal, PiMsg::ConversationReset { .. }));
+            assert!(app.handle_pi_message(terminal).is_none());
+            let restore = classic_plan_event(&mut receiver).await;
+            assert!(matches!(restore, PiMsg::SetEditorText { .. }));
+            assert!(app.handle_pi_message(restore).is_none());
+            let (fork_id, fork_path) = {
+                let fork = app.session.try_lock().unwrap();
+                assert_ne!(fork.header.id, source_id);
+                let SessionEntry::Custom(inherited) = fork.get_entry(&checkpoint).unwrap() else {
+                    panic!("selected checkpoint retained");
+                };
+                let data = inherited.data.as_ref().unwrap();
+                assert_eq!(data["sessionId"], fork.header.id);
+                assert_eq!(data["mode"], "pending_approval");
+                (
+                    fork.header.id.clone(),
+                    fork.path.clone().expect("fork saved before installation"),
+                )
+            };
+            let state = app.agent.try_lock().unwrap().plan_state();
+            assert_eq!(state.mode(), crate::plan::PlanMode::Planning);
+            assert!(!state.allows_effects(crate::tools::ToolEffects::write()));
+            assert_eq!(
+                app.agent.try_lock().unwrap().system_prompt(),
+                Some(CLASSIC_PLAN_INSTRUCTIONS)
+            );
+            assert!(
+                app.agent
+                    .try_lock()
+                    .unwrap()
+                    .handle
+                    .pending_plan_review()
+                    .unwrap()
+                    .is_none()
+            );
+            let output = classic_submit_plan(&app, "Fresh proposal for this fork").await;
+            assert_eq!(output.details.unwrap()["checkpointPersistence"], "saved");
+            let report = classic_plan_command(&mut app, &mut receiver, "review").await;
+            let review = classic_review_id(&report);
+            let approved =
+                classic_plan_command(&mut app, &mut receiver, &format!("approve {review}")).await;
+            assert!(approved.contains("Saved to the session"));
+            assert_eq!(state.mode(), crate::plan::PlanMode::Approved);
+            let reopened = Session::open(fork_path.to_str().unwrap()).await.unwrap();
+            assert_eq!(reopened.header.id, fork_id);
+            assert_eq!(
+                crate::plan::startup_plan_mode(&reopened).unwrap(),
+                crate::plan::PlanMode::Approved
+            );
+            assert_eq!(std::fs::read(&source_path).unwrap(), source_bytes);
+            assert_eq!(events.load(Ordering::SeqCst), 0);
+        });
+    }
+}
+
+#[test]
+fn classic_plan_commands_review_exact_submission_and_remove_only_owned_context() {
+    let dir = tempdir();
+    let runtime = RuntimeBuilder::current_thread()
+        .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+        .build()
+        .unwrap();
+    let (mut app, mut receiver, events) = classic_plan_fixture(
+        dir.path().to_path_buf(),
+        &runtime,
+        Session::in_memory(),
+        false,
+    );
+    runtime.block_on(async {
+        let entered = classic_plan_command(&mut app, &mut receiver, "enter").await;
+        assert!(entered.contains("Memory-only"));
+        let state = app.agent.try_lock().unwrap().plan_state();
+        assert_eq!(state.mode(), crate::plan::PlanMode::Planning);
+        assert!(!state.allows_effects(crate::tools::ToolEffects::write()));
+        assert!(!state.allows_effects(crate::tools::ToolEffects::process()));
+        let _ = classic_submit_plan(&app, CLASSIC_PLAN_PROPOSAL).await;
+        assert_eq!(state.mode(), crate::plan::PlanMode::PendingApproval);
+
+        let report = classic_plan_command(&mut app, &mut receiver, "review").await;
+        assert!(report.contains(CLASSIC_PLAN_PROPOSAL));
+        let first_id = classic_review_id(&report);
+        assert!(app.submit_message("/plan approve").is_none());
+        assert!(app.plan_request.is_none());
+        assert!(receiver.try_recv().is_err());
+        assert!(app.status_message.as_deref().unwrap().contains("usage:"));
+        assert_eq!(state.mode(), crate::plan::PlanMode::PendingApproval);
+
+        let wrong = classic_plan_command(
+            &mut app,
+            &mut receiver,
+            &format!("approve {}", uuid::Uuid::new_v4()),
+        )
+        .await;
+        assert!(wrong.contains("does not match the displayed proposal"));
+        assert_eq!(state.mode(), crate::plan::PlanMode::PendingApproval);
+
+        // Another authorized SDK client replaces even identical proposal text.
+        // The old UI capability must not approve this new submission.
+        {
+            let mut agent = app.agent.try_lock().unwrap();
+            let review = agent.handle.pending_plan_review().unwrap().unwrap();
+            let rejected = agent
+                .handle
+                .reject_plan_review(&crate::agent_cx::AgentCx::for_request(), &review)
+                .await
+                .unwrap();
+            assert_eq!(rejected.mode, crate::plan::PlanMode::Planning);
+        }
+        let _ = classic_submit_plan(&app, CLASSIC_PLAN_PROPOSAL).await;
+        let stale =
+            classic_plan_command(&mut app, &mut receiver, &format!("approve {first_id}")).await;
+        assert!(stale.contains("PLAN_REVIEW_STALE"));
+        assert_eq!(state.mode(), crate::plan::PlanMode::PendingApproval);
+        assert_eq!(
+            app.agent.try_lock().unwrap().system_prompt(),
+            Some(CLASSIC_PLAN_INSTRUCTIONS)
+        );
+
+        let report = classic_plan_command(&mut app, &mut receiver, "review").await;
+        let reviewed_id = classic_review_id(&report);
+        assert_ne!(reviewed_id, first_id);
+        app.pending_inputs.push_back(PendingInput::Text(
+            "execution still needs an explicit submit".to_string(),
+        ));
+        let approved =
+            classic_plan_command(&mut app, &mut receiver, &format!("approve {reviewed_id}")).await;
+        assert!(approved.contains("No execution turn was started"));
+        assert_eq!(state.mode(), crate::plan::PlanMode::Approved);
+        let suffix = "\nAdditional instructions from an unrelated extension.";
+        {
+            let mut agent = app.agent.try_lock().unwrap();
+            let prompt = agent.system_prompt().unwrap().to_string();
+            assert!(prompt.starts_with(CLASSIC_PLAN_INSTRUCTIONS));
+            assert_eq!(prompt.matches(CLASSIC_PLAN_PROPOSAL).count(), 1);
+            assert_eq!(
+                agent.approval_state().unwrap().mode(),
+                crate::approval::ApprovalMode::AlwaysAsk
+            );
+            agent.set_system_prompt(Some(format!("{prompt}{suffix}")));
+        }
+        assert!(app.pending_inputs_paused_by_plan_control);
+        assert!(app.handle_pi_message(PiMsg::RunPending).is_none());
+        assert_eq!(app.pending_inputs.len(), 1);
+
+        let exited = classic_plan_command(&mut app, &mut receiver, "off").await;
+        assert!(exited.contains("Plan mode: off"));
+        assert_eq!(state.mode(), crate::plan::PlanMode::Off);
+        assert_eq!(
+            app.agent.try_lock().unwrap().system_prompt(),
+            Some(format!("{CLASSIC_PLAN_INSTRUCTIONS}{suffix}").as_str())
+        );
+        assert_eq!(app.pending_inputs.len(), 1);
+        assert_eq!(events.load(Ordering::SeqCst), 0);
+        assert!(app.agent.try_lock().unwrap().messages().is_empty());
+    });
+}
+
+#[test]
+fn classic_plan_unconfirmed_approval_is_reported_and_saved_without_replaying_decision() {
+    let dir = tempdir();
+    let path = dir.path().join("plan.jsonl");
+    let blocked_parent = dir.path().join("not-a-directory");
+    std::fs::write(&blocked_parent, b"existing unrelated file").unwrap();
+    let mut stored = Session::in_memory();
+    stored.path = Some(path.clone());
+    let runtime = RuntimeBuilder::current_thread()
+        .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+        .build()
+        .unwrap();
+    let (mut app, mut receiver, events) =
+        classic_plan_fixture(dir.path().to_path_buf(), &runtime, stored, true);
+    runtime.block_on(async {
+        let entered = classic_plan_command(&mut app, &mut receiver, "enter").await;
+        assert!(entered.contains("Saved to the session"));
+        let submitted = classic_submit_plan(&app, CLASSIC_PLAN_PROPOSAL).await;
+        assert_eq!(submitted.details.unwrap()["checkpointPersistence"], "saved");
+        let report = classic_plan_command(&mut app, &mut receiver, "review").await;
+        let id = classic_review_id(&report);
+        let durable_pending = std::fs::read(&path).unwrap();
+        app.session.try_lock().unwrap().path = Some(blocked_parent.join("plan.jsonl"));
+
+        let report = classic_plan_command(&mut app, &mut receiver, &format!("approve {id}")).await;
+        assert!(report.contains("Saving was NOT confirmed"));
+        assert!(report.contains("Live plan state was not rolled back"));
+        assert!(report.contains("/plan save"));
+        assert!(report.contains("do not repeat the approval decision"));
+        assert!(!report.contains("Saved to the session"));
+        assert_eq!(
+            app.agent.try_lock().unwrap().plan_state().mode(),
+            crate::plan::PlanMode::Approved
+        );
+        assert!(
+            app.agent
+                .try_lock()
+                .unwrap()
+                .system_prompt()
+                .unwrap()
+                .contains(CLASSIC_PLAN_PROPOSAL)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), durable_pending);
+        assert_eq!(
+            std::fs::read(&blocked_parent).unwrap(),
+            b"existing unrelated file"
+        );
+        let replay = classic_plan_command(&mut app, &mut receiver, &format!("approve {id}")).await;
+        assert!(replay.contains("No displayed proposal"));
+
+        app.session.try_lock().unwrap().path = Some(path.clone());
+        let saved = classic_plan_command(&mut app, &mut receiver, "save").await;
+        assert!(saved.contains("Saved to the session"));
+        let reopened = Session::open(path.to_str().unwrap()).await.unwrap();
+        assert_eq!(
+            crate::plan::replayed_plan_mode(&reopened),
+            crate::plan::PlanMode::Approved
+        );
+        assert_eq!(
+            app.agent
+                .try_lock()
+                .unwrap()
+                .system_prompt()
+                .unwrap()
+                .matches(CLASSIC_PLAN_PROPOSAL)
+                .count(),
+            1
+        );
+        assert_eq!(events.load(Ordering::SeqCst), 0);
+    });
+}
+
+#[test]
+fn classic_stale_plan_completion_cannot_release_newer_foreground_request() {
+    let dir = tempdir();
+    let runtime = RuntimeBuilder::current_thread()
+        .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+        .build()
+        .unwrap();
+    let (mut app, mut receiver, events) = classic_plan_fixture(
+        dir.path().to_path_buf(),
+        &runtime,
+        Session::in_memory(),
+        false,
+    );
+    runtime.block_on(async {
+        assert!(app.submit_message("/plan enter").is_none());
+        let completion = classic_plan_event(&mut receiver).await;
+        let PiMsg::PlanCommandFinished {
+            owner_session_id, ..
+        } = &completion
+        else {
+            panic!("expected a real plan completion");
+        };
+        let owner_session_id = owner_session_id.clone();
+        assert_eq!(app.agent_state, AgentState::Processing);
+        assert!(app.plan_request.is_some());
+        assert!(
+            app.handle_pi_message(PiMsg::EnqueuePendingInput {
+                session_id: owner_session_id.clone(),
+                input: PendingInput::GeneratedText(
+                    "arrived while plan control was settling".to_string(),
+                ),
+            })
+            .is_none()
+        );
+        assert!(
+            app.handle_pi_message(PiMsg::EnqueuePendingInput {
+                session_id: "a different session".to_string(),
+                input: PendingInput::GeneratedText("foreign queued input".to_string()),
+            })
+            .is_none()
+        );
+        assert_eq!(app.pending_inputs.len(), 1);
+        assert!(matches!(
+            app.pending_inputs.front(),
+            Some(PendingInput::GeneratedText(text))
+                if text == "arrived while plan control was settling"
+        ));
+        let newer_id = uuid::Uuid::new_v4().to_string();
+        app.plan_request = Some(PlanCommandRequest {
+            id: newer_id.clone(),
+            owner_session_id: owner_session_id.clone(),
+            origin: app.session_action_admission.capture_origin(),
+        });
+        app.pending_inputs
+            .push_back(PendingInput::Text("keep this queued".to_string()));
+        let before = app.messages.len();
+        assert!(app.handle_pi_message(completion).is_none());
+        assert!(
+            app.handle_pi_message(PiMsg::PlanCommandFinished {
+                owner_session_id: "a different session".to_string(),
+                request_id: newer_id.clone(),
+                message: "a stale completion must not appear".to_string(),
+            })
+            .is_none()
+        );
+        assert_eq!(app.messages.len(), before);
+        assert_eq!(app.agent_state, AgentState::Processing);
+        assert_eq!(app.plan_request.as_ref().unwrap().id, newer_id);
+        assert!(
+            app.handle_pi_message(PiMsg::AgentDone {
+                usage: None,
+                stop_reason: StopReason::Stop,
+                error_message: None,
+            })
+            .is_none()
+        );
+        assert_eq!(app.agent_state, AgentState::Processing);
+        assert_eq!(app.plan_request.as_ref().unwrap().id, newer_id);
+        assert_eq!(app.pending_inputs.len(), 2);
+
+        assert!(
+            app.handle_pi_message(PiMsg::PlanCommandFinished {
+                owner_session_id,
+                request_id: newer_id,
+                message: "the current request finished".to_string(),
+            })
+            .is_none()
+        );
+        assert!(app.plan_request.is_none());
+        assert_eq!(app.agent_state, AgentState::Idle);
+        assert_eq!(app.messages.len(), before + 1);
+        assert!(app.handle_pi_message(PiMsg::RunPending).is_none());
+        assert_eq!(app.pending_inputs.len(), 2);
+        assert!(matches!(
+            app.pending_inputs.front(),
+            Some(PendingInput::GeneratedText(text))
+                if text == "arrived while plan control was settling"
+        ));
+        assert_eq!(events.load(Ordering::SeqCst), 0);
+    });
 }

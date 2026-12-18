@@ -452,6 +452,7 @@ pub(super) fn set_worker_limits() -> io::Result<()> {
         // Darwin 22 (macOS 13) and newer enforce it in the VM map allocator.
         #[cfg(target_vendor = "apple")]
         if !sysinfo::System::kernel_version()
+            .ok()
             .and_then(|version| version.split('.').next()?.parse::<u32>().ok())
             .is_some_and(|major| major >= 22)
         {
@@ -672,7 +673,14 @@ fn query_funs() -> impl Iterator<Item = native::Fun<QueryData>> {
                 .into_iter()
                 .map(native::run),
         )
-        .chain(replacements.into_vec().into_iter().map(native::run))
+        // Name `D`: released compilers cannot infer it through the
+        // higher-ranked `RunPtr` signature here (#295).
+        .chain(
+            replacements
+                .into_vec()
+                .into_iter()
+                .map(native::run::<QueryData>),
+        )
 }
 
 fn tabular_value(value: &Val, tsv: bool) -> jaq_json::ValR {

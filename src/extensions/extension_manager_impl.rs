@@ -6,6 +6,219 @@
 // graph; narrower leaf modules use explicit imports instead.
 use super::*;
 
+/// Values that belong to one provider request, never to the registry cache.
+struct ContextRequest {
+    usage: Option<ExtensionContextUsage>,
+    tools: Vec<Value>,
+    system_prompt: String,
+}
+
+const EXTENSION_MAX_SAFE_TOKENS: u64 = 9_007_199_254_740_991;
+
+/// Paging calibrates against provider usage plus the persistent tail, not an
+/// estimate of the whole outgoing request. Work from the already prepared
+/// branch, so restores and compactions cannot revive a cached measurement.
+fn context_usage_for_branch(
+    payload: &Value,
+    request_usage: ExtensionContextUsage,
+) -> ExtensionContextUsage {
+    let Some(branch) = payload.get("sessionBranch").and_then(Value::as_array) else {
+        // Standalone agents have no authoritative session projection.
+        return request_usage;
+    };
+    let model = payload.get("model");
+    let provider = model
+        .and_then(|model| model.get("provider"))
+        .and_then(Value::as_str)
+        .filter(|provider| !provider.is_empty());
+    let model_id = model
+        .and_then(|model| model.get("id"))
+        .and_then(Value::as_str)
+        .filter(|model_id| !model_id.is_empty());
+    let api = model
+        .and_then(|model| model.get("api"))
+        .and_then(Value::as_str)
+        .filter(|api| !api.is_empty());
+    let mut trailing_tokens = Some(0_u64);
+    for entry in branch.iter().rev() {
+        let kind = entry.get("type").and_then(Value::as_str);
+        if matches!(kind, Some("compaction" | "context_edit")) {
+            return request_usage.with_tokens(None);
+        }
+        if kind == Some("message")
+            && let Some(message) = entry.get("message").filter(|value| value.is_object())
+            && message.get("role").and_then(Value::as_str) == Some("assistant")
+            && !matches!(
+                message.get("stopReason").and_then(Value::as_str),
+                Some("aborted" | "error")
+            )
+        {
+            // Never search past a successful response from another reader for
+            // an older, superficially matching usage checkpoint. Older session
+            // entries may omit api, so compare it only when both sides know it.
+            let message_api = message
+                .get("api")
+                .and_then(Value::as_str)
+                .filter(|api| !api.is_empty());
+            if provider.is_none()
+                || model_id.is_none()
+                || message.get("provider").and_then(Value::as_str) != provider
+                || message.get("model").and_then(Value::as_str) != model_id
+                || matches!((api, message_api), (Some(active), Some(previous)) if active != previous)
+            {
+                return request_usage.with_tokens(None);
+            }
+            match extension_reported_tokens(message) {
+                Ok(Some(measured)) => {
+                    let tokens = trailing_tokens
+                        .and_then(|tail| measured.checked_add(tail))
+                        .filter(|tokens| *tokens <= EXTENSION_MAX_SAFE_TOKENS);
+                    return request_usage.with_tokens(tokens);
+                }
+                Err(()) => return request_usage.with_tokens(None),
+                Ok(None) => {}
+            }
+        }
+        trailing_tokens = trailing_tokens.and_then(|tail| {
+            tail.checked_add(extension_entry_tokens(entry)?)
+        });
+    }
+    // Without a successful positive measurement, the extension cannot have a
+    // persistent calibration anchor. Retain the native first-request estimate.
+    request_usage
+}
+
+fn extension_reported_tokens(message: &Value) -> std::result::Result<Option<u64>, ()> {
+    let Some(usage) = message.get("usage").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let total = usage.get("totalTokens").filter(|value| !value.is_null());
+    let total = match total {
+        Some(value) => value.as_u64().ok_or(())?,
+        None => 0,
+    };
+    let tokens = if total > 0 {
+        total
+    } else {
+        let mut sum = 0_u64;
+        for field in ["input", "output", "cacheRead", "cacheWrite"] {
+            let Some(value) = usage.get(field).and_then(Value::as_u64) else {
+                return Ok(None);
+            };
+            sum = sum.checked_add(value).ok_or(())?;
+        }
+        sum
+    };
+    if tokens > EXTENSION_MAX_SAFE_TOKENS {
+        return Err(());
+    }
+    Ok((tokens > 0).then_some(tokens))
+}
+
+fn extension_utf16_chars(text: &str) -> Option<u64> {
+    u64::try_from(text.encode_utf16().count()).ok()
+}
+
+fn extension_content_chars(content: Option<&Value>) -> Option<u64> {
+    match content {
+        None | Some(Value::Null) => Some(0),
+        Some(Value::String(text)) => extension_utf16_chars(text),
+        Some(Value::Array(blocks)) => blocks.iter().try_fold(0_u64, |chars, block| {
+            let count = match block.get("type").and_then(Value::as_str) {
+                Some("text") => extension_utf16_chars(block.get("text")?.as_str()?)?,
+                Some("image") => 4_800,
+                _ => 0,
+            };
+            chars.checked_add(count)
+        }),
+        _ => None,
+    }
+}
+
+/// Integer JSON values have the same serialization length in serde and JS.
+/// Decline fractional/oversized numbers rather than pretend a Rust rendering
+/// is JSON.stringify's rendering. Depth is bounded independently of input size.
+fn extension_json_chars(value: &Value) -> Option<u64> {
+    fn exact_numbers(value: &Value, depth: usize) -> bool {
+        if depth > 128 {
+            return false;
+        }
+        match value {
+            Value::Number(number) => number
+                .as_i64()
+                .is_some_and(|number| number.unsigned_abs() <= EXTENSION_MAX_SAFE_TOKENS),
+            Value::Array(values) => values.iter().all(|value| exact_numbers(value, depth + 1)),
+            Value::Object(values) => values.values().all(|value| exact_numbers(value, depth + 1)),
+            _ => true,
+        }
+    }
+    if !exact_numbers(value, 0) {
+        return None;
+    }
+    extension_utf16_chars(&serde_json::to_string(value).ok()?)
+}
+
+fn extension_message_tokens(message: &Value) -> Option<u64> {
+    let chars = match message.get("role").and_then(Value::as_str) {
+        Some("system") => {
+            let mut chars = extension_content_chars(message.get("content"))?;
+            if let Some(sections) = message.get("sections").filter(|value| !value.is_null()) {
+                for section in sections.as_object()?.values() {
+                    if !section.is_null() {
+                        chars = chars.checked_add(extension_utf16_chars(section.as_str()?)?)?;
+                    }
+                }
+            }
+            if let Some(tools) = message.get("toolsAdded").filter(|value| !value.is_null()) {
+                chars = chars.checked_add(extension_json_chars(tools)?)?;
+            }
+            chars
+        }
+        Some("user" | "custom" | "toolResult") => {
+            extension_content_chars(message.get("content"))?
+        }
+        Some("assistant") => {
+            let Some(content) = message.get("content").filter(|value| !value.is_null()) else {
+                return Some(0);
+            };
+            content.as_array()?.iter().try_fold(0_u64, |chars, block| {
+                let count = match block.get("type").and_then(Value::as_str) {
+                    Some("text") => extension_utf16_chars(block.get("text")?.as_str()?)?,
+                    Some("thinking") => extension_utf16_chars(block.get("thinking")?.as_str()?)?,
+                    Some("toolCall") => extension_utf16_chars(block.get("name")?.as_str()?)?
+                        .checked_add(extension_json_chars(block.get("arguments")?)?)?,
+                    _ => 0,
+                };
+                chars.checked_add(count)
+            })?
+        }
+        Some("bashExecution") => extension_utf16_chars(message.get("command")?.as_str()?)?
+            .checked_add(extension_utf16_chars(message.get("output")?.as_str()?)?)?,
+        Some("branchSummary" | "compactionSummary") => {
+            extension_utf16_chars(message.get("summary")?.as_str()?)?
+        }
+        _ => 0,
+    };
+    Some(chars.div_ceil(4))
+}
+
+fn extension_entry_tokens(entry: &Value) -> Option<u64> {
+    match entry.get("type").and_then(Value::as_str) {
+        Some("message") => entry
+            .get("message")
+            .filter(|message| message.is_object())
+            .map_or(Some(0), extension_message_tokens),
+        Some("custom_message") => {
+            extension_content_chars(entry.get("content")).map(|chars| chars.div_ceil(4))
+        }
+        Some("branch_summary") => match entry.get("summary") {
+            None | Some(Value::Null) => Some(0),
+            Some(summary) => extension_utf16_chars(summary.as_str()?).map(|chars| chars.div_ceil(4)),
+        },
+        _ => Some(0),
+    }
+}
+
 struct PendingExtensionUiLease {
     inner: Arc<Mutex<ExtensionManagerInner>>,
     id: String,
@@ -191,6 +404,7 @@ impl ExtensionManager {
             mcp_servers: inner.mcp_servers.clone(),
             flags: inner.flags.clone(),
             cwd: inner.cwd.clone(),
+            project_trusted: inner.project_trusted,
             model_registry_values: inner.model_registry_values.clone(),
             current_provider: inner.current_provider.clone(),
             current_model_id: inner.current_model_id.clone(),
@@ -661,13 +875,21 @@ impl ExtensionManager {
             return QuotaCheckResult::Allowed;
         };
 
-        // Resolve quota config: per-extension override > global default.
-        let quota_config = policy
+        // Package-specific configuration may tighten or replace the global
+        // default, but cannot discard a bound on the old filename identity.
+        let exact_quota = policy
             .per_extension
             .get(ext_id)
-            .and_then(|ovr| ovr.quota.as_ref())
+            .and_then(|ovr| ovr.quota.as_ref());
+        let inherited_quota = package_extension_policy_alias(ext_id)
+            .and_then(|alias| policy.per_extension.get(alias))
+            .and_then(|ovr| ovr.quota.as_ref());
+        let mut quota_config = exact_quota
             .cloned()
             .unwrap_or_else(|| guard.quota_config.clone());
+        if let Some(inherited) = inherited_quota {
+            quota_config.restrict_to(inherited);
+        }
 
         let state = guard.quota_states.entry(ext_id.to_string()).or_default();
 
@@ -680,12 +902,7 @@ impl ExtensionManager {
                 extension_id: ext_id.to_string(),
                 capability: capability.to_string(),
                 reason: reason.clone(),
-                quota_config_source: if policy
-                    .per_extension
-                    .get(ext_id)
-                    .and_then(|ovr| ovr.quota.as_ref())
-                    .is_some()
-                {
+                quota_config_source: if exact_quota.is_some() || inherited_quota.is_some() {
                     "per_extension"
                 } else {
                     "global"
@@ -2468,6 +2685,9 @@ impl ExtensionManager {
     /// Check if the reactor mesh is enabled.
     #[must_use]
     pub fn hostcall_reactor_enabled(&self) -> bool {
+        if !HostcallReactorMesh::any_active() {
+            return false;
+        }
         self.inner
             .lock()
             .is_ok_and(|guard| guard.hostcall_reactor.is_some())
@@ -2484,6 +2704,9 @@ impl ExtensionManager {
         opcode: CommonHostcallOpcode,
         params: Value,
     ) -> Option<std::result::Result<HostcallReactorRequest, HostcallReactorBackpressure>> {
+        if !HostcallReactorMesh::any_active() {
+            return None;
+        }
         let mut guard = self.inner.lock().ok()?;
         let reactor = guard.hostcall_reactor.as_mut()?;
         let result = reactor.submit(call_id, opcode, params);
@@ -2491,8 +2714,36 @@ impl ExtensionManager {
         Some(result)
     }
 
+    /// Submit a fast-lane hostcall without allocating or locking when no reactor is active.
+    ///
+    /// Checks the process-wide RAII active counter first, and even when another
+    /// manager has a reactor enabled, confirms `self.inner.hostcall_reactor.is_some()`
+    /// before cloning `call_id` or stripping `"op"` from `params`.
+    pub(crate) fn reactor_submit_lazy(
+        &self,
+        call_id: &str,
+        opcode: CommonHostcallOpcode,
+        params: &Value,
+    ) -> Option<std::result::Result<HostcallReactorRequest, HostcallReactorBackpressure>> {
+        if !HostcallReactorMesh::any_active() {
+            return None;
+        }
+        let mut guard = self.inner.lock().ok()?;
+        let reactor = guard.hostcall_reactor.as_mut()?;
+        let result = reactor.submit(
+            call_id.to_string(),
+            opcode,
+            params_without_key(params, "op"),
+        );
+        drop(guard);
+        Some(result)
+    }
+
     /// Record completion for a fast-lane hostcall that was dispatched directly.
     pub(crate) fn reactor_record_completion(&self, shard_id: usize, global_seq: u64) -> bool {
+        if !HostcallReactorMesh::any_active() {
+            return false;
+        }
         self.inner
             .lock()
             .ok()
@@ -2525,6 +2776,9 @@ impl ExtensionManager {
         shard_id: usize,
         budget: usize,
     ) -> Vec<HostcallReactorRequest> {
+        if !HostcallReactorMesh::any_active() {
+            return Vec::new();
+        }
         self.inner
             .lock()
             .ok()
@@ -2539,6 +2793,9 @@ impl ExtensionManager {
 
     /// Drain pending requests in deterministic global sequence order.
     pub fn reactor_drain_global(&self, budget: usize) -> Vec<HostcallReactorRequest> {
+        if !HostcallReactorMesh::any_active() {
+            return Vec::new();
+        }
         self.inner
             .lock()
             .ok()
@@ -2554,6 +2811,9 @@ impl ExtensionManager {
     /// Get reactor mesh telemetry snapshot.
     #[must_use]
     pub fn reactor_telemetry(&self) -> Option<HostcallReactorTelemetry> {
+        if !HostcallReactorMesh::any_active() {
+            return None;
+        }
         self.inner.lock().ok().and_then(|guard| {
             guard
                 .hostcall_reactor
@@ -2920,27 +3180,38 @@ impl ExtensionManager {
     ///
     /// Sends a graceful shutdown to the configured extension runtime thread and waits up to
     /// `budget` for it to exit.  Returns `true` if the runtime exited
-    /// cleanly within the budget.
+    /// within the budget and no replacement remained at completion.
     pub async fn shutdown(&self, budget: Duration) -> bool {
-        let runtime = {
-            let guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.runtime.clone()
-        };
+        self.shutdown_runtime(self.runtime(), budget).await
+    }
 
+    /// Stop a captured runtime, preserving a replacement installed while
+    /// shutdown hooks or actor cleanup were running.
+    pub(super) async fn shutdown_runtime(
+        &self,
+        runtime: Option<ExtensionRuntimeHandle>,
+        budget: Duration,
+    ) -> bool {
         if let Some(runtime) = runtime {
-            let ok = runtime.shutdown(budget).await;
-            // Clear the runtime handle so subsequent calls are no-ops.
+            if !runtime.shutdown(budget).await {
+                // An unconfirmed exit must stay observable and retryable.
+                return false;
+            }
             let mut guard = self
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.runtime = None;
-            ok
+            if guard
+                .runtime
+                .as_ref()
+                .is_some_and(|current| current.same_runtime(&runtime))
+            {
+                guard.runtime = None;
+            }
+            // Confirming the old actor cannot certify a live replacement.
+            guard.runtime.is_none()
         } else {
-            true
+            self.runtime().is_none()
         }
     }
 
@@ -3068,7 +3339,21 @@ impl ExtensionManager {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.cwd.as_deref() != Some(cwd.as_str()) {
+            guard.project_trusted = false;
+        }
         guard.cwd = Some(cwd);
+        guard.ctx_generation = guard.ctx_generation.wrapping_add(1);
+        self.refresh_snapshot_with_guard_release(guard);
+    }
+
+    /// Update the project admission observed by subsequent extension hooks.
+    pub fn set_project_trusted(&self, trusted: bool) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.project_trusted = trusted && guard.cwd.is_some();
         guard.ctx_generation = guard.ctx_generation.wrapping_add(1);
         self.refresh_snapshot_with_guard_release(guard);
     }
@@ -3152,7 +3437,7 @@ impl ExtensionManager {
         extension_id: &str,
         capability: &str,
     ) -> Option<bool> {
-        let (decision, extension_version) = {
+        let (decision, inherited, extension_version) = {
             let guard = self
                 .inner
                 .lock()
@@ -3162,20 +3447,29 @@ impl ExtensionManager {
                 .get(extension_id)
                 .and_then(|by_cap| by_cap.get(capability))
                 .cloned();
+            let inherited = package_extension_policy_alias(extension_id)
+                .and_then(|alias| guard.policy_prompt_cache.get(alias))
+                .and_then(|by_cap| by_cap.get(capability))
+                .filter(|decision| !decision.allow)
+                .cloned();
             let extension_version = guard.extension_versions.get(extension_id).cloned();
             drop(guard);
-            (decision, extension_version)
+            (decision, inherited, extension_version)
         };
-        let dec = decision?;
-
-        if let Some(range) = &dec.version_range {
-            let version = extension_version?;
-            if !check_version_constraint(&version, range) {
-                return None;
-            }
+        let applies = |decision: &PersistedDecision| {
+            decision.version_range.as_ref().is_none_or(|range| {
+                extension_version
+                    .as_ref()
+                    .is_some_and(|version| check_version_constraint(version, range))
+            })
+        };
+        // A saved filename denial remains restrictive for both newly named
+        // packages, while a saved filename allow never crosses that boundary.
+        // Version-scoped decisions retain their original applicability rules.
+        if inherited.as_ref().is_some_and(applies) {
+            return Some(false);
         }
-
-        Some(dec.allow)
+        decision.filter(applies).map(|decision| decision.allow)
     }
 
     /// Cache using the manager's default persistence scope.
@@ -3790,6 +4084,7 @@ impl ExtensionManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.active_tools = Some(tools);
+        guard.ctx_generation = guard.ctx_generation.wrapping_add(1);
         self.refresh_snapshot_with_guard_release(guard);
     }
 
@@ -3899,6 +4194,25 @@ impl ExtensionManager {
     pub fn has_command(&self, name: &str) -> bool {
         let needle = normalize_command(name);
         self.read_snapshot().command_names.contains(&needle)
+    }
+
+    /// Resolve the command as registered. The JavaScript handler map uses
+    /// case-sensitive keys, even though interactive lookup accepts folded names.
+    pub(crate) fn resolve_command_name(&self, name: &str) -> Option<String> {
+        let name = js_command_route_name(name);
+        let snapshot = self.read_snapshot();
+        if name.is_empty() || !snapshot.command_names.contains(&name.to_ascii_lowercase()) {
+            return None;
+        }
+        let mut names = snapshot
+            .all_commands
+            .iter()
+            .filter_map(|command| command.get("name")?.as_str().map(js_command_route_name));
+        names
+            .clone()
+            .find(|registered| *registered == name)
+            .or_else(|| names.find(|registered| registered.eq_ignore_ascii_case(name)))
+            .map(str::to_owned)
     }
 
     pub fn has_callable_command(&self, name: &str) -> bool {
@@ -4018,8 +4332,9 @@ impl ExtensionManager {
                 continue;
             }
             if extension.slash_commands.iter().any(|command| {
-                extract_slash_command_name(command)
-                    .is_some_and(|existing| js_command_route_name(&existing) == normalized_name)
+                !is_non_callable_compat_inferred(command)
+                    && extract_slash_command_name(command)
+                        .is_some_and(|existing| js_command_route_name(&existing) == normalized_name)
             }) {
                 return Err(Error::extension(format!(
                     "registerCommand: command name collision: {normalized_name}"
@@ -4359,8 +4674,9 @@ impl ExtensionManager {
                     continue;
                 }
                 if extension.slash_commands.iter().any(|command| {
-                    extract_slash_command_name(command)
-                        .is_some_and(|existing| js_command_route_name(&existing) == name)
+                    !is_non_callable_compat_inferred(command)
+                        && extract_slash_command_name(command)
+                            .is_some_and(|existing| js_command_route_name(&existing) == name)
                 }) {
                     return Err(Error::extension(format!(
                         "registerCommand: command name collision: {name}"
@@ -4369,6 +4685,8 @@ impl ExtensionManager {
             }
         }
         let target = &mut guard.extensions[target_index];
+        // A host may have replaced an owned command since the last publication.
+        // Retire only the exact accepted definitions, never a name alone.
         let mut commands = target
             .slash_commands
             .iter()
@@ -4378,9 +4696,20 @@ impl ExtensionManager {
         for replacement in replacements {
             if let Some(name) = extract_slash_command_name(replacement) {
                 let normalized = js_command_route_name(&name);
+                if commands.iter().any(|existing| {
+                    !is_non_callable_compat_inferred(existing)
+                        && extract_slash_command_name(existing)
+                            .is_some_and(|other| js_command_route_name(&other) == normalized)
+                }) {
+                    return Err(Error::extension(format!(
+                        "registerCommand: command name collision: {normalized}"
+                    )));
+                }
+                // Live runtime registration supersedes any static-scan compat stub.
                 commands.retain(|existing| {
-                    extract_slash_command_name(existing)
-                        .is_none_or(|other| js_command_route_name(&other) != normalized)
+                    !is_non_callable_compat_inferred(existing)
+                        || extract_slash_command_name(existing)
+                            .is_none_or(|other| js_command_route_name(&other) != normalized)
                 });
             }
             commands.push(replacement.clone());
@@ -4558,7 +4887,7 @@ impl ExtensionManager {
             }
         } else {
             context.await
-        };
+        }?;
         drop(snapshot);
         runtime
             .execute_interaction_with_abort(interaction, Arc::new(context), timeout_ms, abort)
@@ -4589,7 +4918,7 @@ impl ExtensionManager {
             }
         } else {
             context.await
-        };
+        }?;
         drop(snapshot);
 
         let normalized_name = normalize_command(command_name);
@@ -5282,7 +5611,7 @@ impl ExtensionManager {
     ///
     /// This is extracted so that it can be called once and the result cached
     /// across multiple rapid-fire event dispatches.
-    async fn build_ctx_payload(snap: &RegistrySnapshot) -> Value {
+    async fn build_ctx_payload(snap: &RegistrySnapshot) -> Result<Value> {
         let has_ui = snap.has_ui;
         let session = snap.session.clone();
         let cwd_override = snap.cwd.clone();
@@ -5294,6 +5623,16 @@ impl ExtensionManager {
 
         let mut ctx = serde_json::Map::new();
         ctx.insert("hasUI".into(), Value::Bool(has_ui));
+        ctx.insert("projectTrusted".into(), Value::Bool(snap.project_trusted));
+        if !snap.all_tool_defs.is_empty() {
+            ctx.insert(
+                "extensionTools".into(),
+                Value::Array(snap.all_tool_defs.clone()),
+            );
+        }
+        if let Some(active) = &snap.active_tools {
+            ctx.insert("activeTools".into(), json!(active));
+        }
         if let Some(cwd) = cwd_override.or_else(|| {
             std::env::current_dir()
                 .ok()
@@ -5311,21 +5650,22 @@ impl ExtensionManager {
         }
 
         if let Some(session) = session {
+            session.prepare_history().await?;
             let state = session.get_state().await;
             let entries = session.get_entries().await;
             let branch = session.get_branch().await;
-            let leaf_entry = entries.last().cloned().unwrap_or(Value::Null);
+            let leaf_entry = branch.last().cloned().unwrap_or(Value::Null);
             ctx.insert("sessionState".into(), state);
             ctx.insert("sessionEntries".into(), Value::Array(entries));
             ctx.insert("sessionBranch".into(), Value::Array(branch));
             ctx.insert("sessionLeafEntry".into(), leaf_entry);
         }
 
-        // ctx.model parity with upstream pi-mono's ExtensionContext (gh #167):
-        // prefer the session's serialized model entry (the interactive bridge
-        // supplies the full upstream `Model` shape — id/provider/api/name/
-        // baseUrl/reasoning/contextWindow/maxTokens), falling back to the
-        // manager's current provider/model pair when no session is attached.
+        // Session headers normally carry only the provider and model ID.
+        // Resolve that identity against the public catalog so paging can use
+        // the API, context window and output limit before its first request.
+        // A richer session adapter may supply effective per-session overrides;
+        // retain those fields instead of replacing the whole model object.
         let mut model = ctx
             .get("sessionState")
             .and_then(|state| state.get("model"))
@@ -5338,6 +5678,20 @@ impl ExtensionManager {
                 "provider": provider,
                 "id": model_id,
             }));
+        }
+        if let Some(Value::Object(selected)) = model.as_mut()
+            && let (Some(provider), Some(model_id)) = (
+                selected.get("provider").and_then(Value::as_str),
+                selected.get("id").and_then(Value::as_str),
+            )
+            && let Some(Value::Object(catalog_entry)) = extension_models.iter().find(|entry| {
+                entry.get("provider").and_then(Value::as_str) == Some(provider)
+                    && entry.get("id").and_then(Value::as_str) == Some(model_id)
+            })
+        {
+            for (key, value) in catalog_entry {
+                selected.entry(key.clone()).or_insert_with(|| value.clone());
+            }
         }
         if let Some(model) = model {
             ctx.insert("model".into(), model);
@@ -5356,7 +5710,25 @@ impl ExtensionManager {
             ctx.insert("systemPrompt".into(), Value::String(prompt.to_string()));
         }
 
-        Value::Object(ctx)
+        Ok(Value::Object(ctx))
+    }
+
+    /// Tool registrations live across many turns. Resolve the live branch
+    /// here, without retaining a session or cloning the whole session tree.
+    pub(crate) async fn tool_context(&self, mut payload: Arc<Value>) -> Result<Arc<Value>> {
+        let snapshot = self.read_snapshot();
+        if let Some(session) = &snapshot.session {
+            session.prepare_history().await?;
+            let branch = session.get_branch().await;
+            if let Some(ctx) = Arc::make_mut(&mut payload).as_object_mut() {
+                ctx.insert("sessionBranch".into(), Value::Array(branch));
+                ctx.insert(
+                    "projectTrusted".into(),
+                    Value::Bool(snapshot.project_trusted),
+                );
+            }
+        }
+        Ok(payload)
     }
 
     /// Obtain the context payload, using the cache when the generation matches.
@@ -5392,7 +5764,7 @@ impl ExtensionManager {
         // Rebuild directly from the snapshot to avoid cloning the full
         // model-registry map on cache misses.
         let snap = self.read_snapshot();
-        let payload = Arc::new(Self::build_ctx_payload(&snap).await);
+        let payload = Arc::new(Self::build_ctx_payload(&snap).await?);
         drop(snap);
 
         // Store in cache (best-effort; if another thread updated generation
@@ -5415,13 +5787,33 @@ impl ExtensionManager {
         Ok(payload)
     }
 
+    const fn event_refreshes_session_context(event: ExtensionEventName) -> bool {
+        matches!(
+            event,
+            ExtensionEventName::Context
+                | ExtensionEventName::TurnStart
+                | ExtensionEventName::TurnEnd
+                | ExtensionEventName::SessionStart
+                | ExtensionEventName::SessionBeforeSwitch
+                | ExtensionEventName::SessionSwitch
+                | ExtensionEventName::SessionBeforeFork
+                | ExtensionEventName::SessionFork
+                | ExtensionEventName::SessionBeforeCompact
+                | ExtensionEventName::SessionCompact
+                | ExtensionEventName::SessionBeforeTree
+                | ExtensionEventName::SessionTree
+                | ExtensionEventName::SessionShutdown
+                | ExtensionEventName::ModelSelect
+        )
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn dispatch_event_value(
         &self,
         event: ExtensionEventName,
         data: Option<Value>,
         timeout_ms: u64,
-        context_usage: Option<ExtensionContextUsage>,
+        request: Option<ContextRequest>,
     ) -> Result<Option<Value>> {
         box_send_future(async move {
             let started_at = Instant::now();
@@ -5477,16 +5869,32 @@ impl ExtensionManager {
                 "Extension event dispatch start"
             );
 
-            // --- Use cached context when generation hasn't changed ---
-            let mut ctx_payload = self.get_or_build_ctx_payload().await?;
-            if let Some(usage) = context_usage {
-                // This request's estimate must never enter the generation-cached
-                // base context: messages can advance without registry mutations,
-                // and other events must not inherit another request's usage.
-                if let Some(ctx) = Arc::make_mut(&mut ctx_payload).as_object_mut() {
-                    ctx.insert("contextUsage".into(), json!(usage));
-                }
+            // Native transcript appends and branch navigation do not change
+            // the registry generation. Refresh at lifecycle boundaries so
+            // paging can classify restored exchanges and observe completed
+            // turns. Streaming updates reuse the latest boundary snapshot.
+            if Self::event_refreshes_session_context(event) {
+                self.invalidate_ctx_cache();
             }
+            let ctx_payload = if event == ExtensionEventName::Context {
+                if let Some(actions) = self.host_actions() {
+                    actions.refresh_model_catalog()?;
+                }
+                let snapshot = self.read_snapshot();
+                let mut payload = Self::build_ctx_payload(&snapshot).await?;
+                // Keep request-specific schemas and usage out of the cache.
+                // Mutate before sharing, without cloning the session history.
+                if let Some(request) = request {
+                    payload["requestTools"] = Value::Array(request.tools);
+                    payload["requestSystemPrompt"] = Value::String(request.system_prompt);
+                    if let Some(usage) = request.usage {
+                        payload["contextUsage"] = json!(context_usage_for_branch(&payload, usage));
+                    }
+                }
+                Arc::new(payload)
+            } else {
+                self.get_or_build_ctx_payload().await?
+            };
 
             let event_payload = match data {
                 None => json!({ "type": event_name }),
@@ -5513,36 +5921,39 @@ impl ExtensionManager {
                         timeout_ms,
                     )
                     .await?;
+                if event == ExtensionEventName::Context
+                    && js_response.get("__pi_context_aborted") == Some(&Value::Bool(true))
+                {
+                    return Ok(Some(js_response));
+                }
                 Some(js_response)
             } else {
                 None
             };
 
             #[cfg(feature = "wasm-host")]
-            let response = if has_hook_wasm
-                && (event != ExtensionEventName::UserBash
-                    || response.as_ref().is_none_or(Value::is_null))
-            {
-                let timeout_ms = if event == ExtensionEventName::UserBash {
-                    user_bash_remaining_timeout(timeout_ms, started_at)?
+            let response =
+                if has_hook_wasm && should_dispatch_wasm_event(&event_name, response.as_ref()) {
+                    let timeout_ms = if event == ExtensionEventName::UserBash {
+                        user_bash_remaining_timeout(timeout_ms, started_at)?
+                    } else {
+                        timeout_ms
+                    };
+                    let mut wasm_payload = event_payload;
+                    if let Value::Object(map) = &mut wasm_payload {
+                        map.insert("ctx".into(), (*ctx_payload).clone());
+                    }
+                    Self::dispatch_wasm_event_value(
+                        &wasm_extensions,
+                        &event_name,
+                        &wasm_payload,
+                        timeout_ms,
+                    )
+                    .await?
+                    .or(response)
                 } else {
-                    timeout_ms
+                    response
                 };
-                let mut wasm_payload = event_payload;
-                if let Value::Object(map) = &mut wasm_payload {
-                    map.insert("ctx".into(), (*ctx_payload).clone());
-                }
-                Self::dispatch_wasm_event_value(
-                    &wasm_extensions,
-                    &event_name,
-                    &wasm_payload,
-                    timeout_ms,
-                )
-                .await?
-                .or(response)
-            } else {
-                response
-            };
 
             let duration_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
             tracing::info!(
@@ -5602,10 +6013,9 @@ impl ExtensionManager {
         // carries its own `Arc<AsyncMutex<Instance>>`, so these futures
         // don't share a lock.
         //
-        // Results are still aggregated with "last-wins" semantics (in
-        // stable iteration order over the filtered extension list), so
-        // behavior matches the prior sequential loop when extensions
-        // return a response deterministically.
+        // Aggregate in stable subscription order. Session before-events
+        // retain the first veto; other events keep last-response semantics.
+        // All started handlers still settle and report their errors.
         let calls = extensions
             .iter()
             .filter(|ext| ext.event_hooks().iter().any(|hook| hook == event_name))
@@ -5633,7 +6043,7 @@ impl ExtensionManager {
             match result {
                 Ok(Some(value)) => {
                     if first_err.is_none() {
-                        response = Some(value);
+                        merge_wasm_event_response(event_name, &mut response, value);
                     }
                 }
                 Ok(None) => {}
@@ -5694,10 +6104,21 @@ impl ExtensionManager {
         &self,
         data: Value,
         usage: Option<ExtensionContextUsage>,
+        tools: Vec<Value>,
+        system_prompt: String,
         timeout_ms: u64,
     ) -> Result<Option<Value>> {
-        self.dispatch_event_value(ExtensionEventName::Context, Some(data), timeout_ms, usage)
-            .await
+        self.dispatch_event_value(
+            ExtensionEventName::Context,
+            Some(data),
+            timeout_ms,
+            Some(ContextRequest {
+                usage,
+                tools,
+                system_prompt,
+            }),
+        )
+        .await
     }
 
     /// Dispatch `user_bash` for a `!command` the user typed. A hook that ran
@@ -5843,15 +6264,7 @@ impl ExtensionManager {
             return Ok(false);
         };
 
-        Ok(response.as_bool() == Some(false)
-            || response
-                .get("cancelled")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            || response
-                .get("cancel")
-                .and_then(Value::as_bool)
-                .unwrap_or(false))
+        Ok(event_response_cancels(&response))
     }
 
     /// Dispatch multiple fire-and-forget events to subscribed runtimes.
@@ -5900,9 +6313,11 @@ impl ExtensionManager {
         // Filter to events with hooks using snapshot (no mutex) for hook check.
         let snap = self.read_snapshot();
         let mut filtered = Vec::with_capacity(events.len());
+        let mut refresh_session_context = false;
         for (event, data) in &events {
             let event_name = event.to_string();
             if snap.hook_bitmap.contains(&event_name) {
+                refresh_session_context |= Self::event_refreshes_session_context(*event);
                 let event_payload = match data {
                     None => json!({ "type": event_name }),
                     Some(Value::Object(map)) => {
@@ -5933,6 +6348,9 @@ impl ExtensionManager {
             return Ok(());
         }
 
+        if refresh_session_context {
+            self.invalidate_ctx_cache();
+        }
         let ctx_payload = self.get_or_build_ctx_payload().await?;
 
         if let Some(runtime) = runtime {
@@ -6257,6 +6675,173 @@ impl ExtensionManager {
     }
 }
 
+#[cfg(any(feature = "wasm-host", test))]
+fn should_dispatch_wasm_event(event_name: &str, response: Option<&Value>) -> bool {
+    response.is_none_or(|value| {
+        !session_event_response_cancels(event_name, value)
+            && (event_name != "user_bash" || value.is_null())
+    })
+}
+
+#[cfg(any(feature = "wasm-host", test))]
+fn merge_wasm_event_response(event_name: &str, response: &mut Option<Value>, value: Value) {
+    if !response
+        .as_ref()
+        .is_some_and(|current| session_event_response_cancels(event_name, current))
+    {
+        *response = Some(value);
+    }
+}
+
+#[cfg(test)]
+mod context_usage_tests {
+    use super::{context_usage_for_branch, extension_message_tokens};
+    use crate::extensions::ExtensionContextUsage;
+    use serde_json::{Value, json};
+
+    fn anchor(provider: &str, model: &str) -> Value {
+        json!({
+            "type": "message", "id": "response",
+            "message": {
+                "role": "assistant", "provider": provider, "model": model, "api": "api",
+                "content": [{"type": "text", "text": "response"}], "stopReason": "stop",
+                "usage": {"input": 14_000, "output": 1_000, "cacheRead": 0,
+                          "cacheWrite": 0, "totalTokens": 15_000}
+            }
+        })
+    }
+
+    fn observe(branch: Vec<Value>) -> Value {
+        serde_json::to_value(context_usage_for_branch(
+            &json!({"model": {"provider": "p", "id": "m", "api": "api"}, "sessionBranch": branch}),
+            ExtensionContextUsage::from_tokens(101_500, 128_000).unwrap(),
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn context_usage_keeps_the_provider_basis_and_only_adds_the_persistent_tail() {
+        let usage = observe(vec![
+            json!({"type": "message", "message": {"role": "user", "content": "o".repeat(360_000)}}),
+            anchor("p", "m"),
+            json!({"type": "message", "message": {"role": "user", "content": "n".repeat(2_000)}}),
+        ]);
+        assert_eq!(usage["tokens"], 15_500);
+        assert_eq!(usage["contextWindow"], 128_000);
+        assert!(usage["percent"].as_f64().unwrap() > 12.0);
+        assert!(usage["percent"].as_f64().unwrap() < 13.0);
+
+        // No measurement yet: the native estimate still describes fresh input.
+        assert_eq!(observe(Vec::new())["tokens"], 101_500);
+        let unscoped = serde_json::to_value(context_usage_for_branch(
+            &json!({}),
+            ExtensionContextUsage::from_tokens(101_500, 128_000).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(unscoped["tokens"], 101_500);
+    }
+
+    #[test]
+    fn context_usage_refuses_invalidated_foreign_and_ambiguous_measurements() {
+        let mut branches = vec![
+            vec![anchor("p", "m"), json!({"type": "compaction", "summary": "changed"})],
+            vec![anchor("p", "m"), json!({"type": "context_edit", "targetId": "response"})],
+            vec![anchor("p", "m"), anchor("other-provider", "m")],
+            vec![anchor("p", "m"), anchor("p", "m-alias")],
+        ];
+        let mut different_api = anchor("p", "m");
+        different_api["message"]["api"] = json!("different-api");
+        branches.push(vec![anchor("p", "m"), different_api]);
+        let mut oversized = anchor("p", "m");
+        oversized["message"]["usage"]["totalTokens"] = json!(9_007_199_254_740_992_u64);
+        branches.push(vec![oversized]);
+        let mut unsupported = anchor("p", "m");
+        unsupported["message"]["usage"] = json!({
+            "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0
+        });
+        unsupported["message"]["content"] = json!([
+            {"type": "toolCall", "name": "tool", "arguments": {"fraction": 0.1}}
+        ]);
+        branches.push(vec![anchor("p", "m"), unsupported]);
+        for branch in branches {
+            let usage = observe(branch);
+            assert_eq!(usage["tokens"], Value::Null, "{usage}");
+            assert_eq!(usage["percent"], Value::Null, "{usage}");
+            assert_eq!(usage["contextWindow"], 128_000, "{usage}");
+        }
+
+        // A successful response after an invalidation supplies a new basis.
+        let usage = observe(vec![json!({"type": "compaction"}), anchor("p", "m")]);
+        assert_eq!(usage["tokens"], 15_000);
+        let mut older_message = anchor("p", "m");
+        older_message["message"].as_object_mut().unwrap().remove("api");
+        assert_eq!(observe(vec![older_message.clone()])["tokens"], 15_000);
+        older_message["message"]["api"] = json!("");
+        assert_eq!(observe(vec![older_message])["tokens"], 15_000);
+        let older_model = serde_json::to_value(context_usage_for_branch(
+            &json!({"model": {"provider": "p", "id": "m"},
+                    "sessionBranch": [anchor("p", "m")]}),
+            ExtensionContextUsage::from_tokens(101_500, 128_000).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(older_model["tokens"], 15_000);
+    }
+
+    #[test]
+    fn context_usage_ignores_failed_measurements_and_preserves_cached_usage_components() {
+        let mut branch = vec![anchor("p", "m")];
+        for reason in ["error", "aborted"] {
+            let mut failed = anchor("foreign", "foreign");
+            failed["message"]["stopReason"] = json!(reason);
+            failed["message"]["usage"]["totalTokens"] = json!(999_999);
+            failed["message"]["content"] = json!([{"type": "text", "text": "tail"}]);
+            branch.push(failed);
+        }
+        assert_eq!(observe(branch)["tokens"], 15_002);
+        let mut measured = anchor("p", "m");
+        measured["message"]["usage"] = json!({
+            "input": 10, "output": 20, "cacheRead": 30, "cacheWrite": 40, "totalTokens": 0
+        });
+        assert_eq!(observe(vec![measured.clone()])["tokens"], 100);
+        measured["message"]["usage"]["totalTokens"] = json!(50);
+        assert_eq!(observe(vec![measured])["tokens"], 50);
+    }
+
+    #[test]
+    fn context_usage_tail_costs_match_content_estimates_without_serializing_metadata() {
+        let large = "encoded".repeat(40_000);
+        let usage = observe(vec![
+            anchor("p", "m"),
+            json!({"type": "message", "message": {
+                "role": "toolResult", "content": [
+                    {"type": "text", "text": "abcd"},
+                    {"type": "image", "data": large, "mimeType": "image/png"}
+                ], "details": large
+            }}),
+            json!({"type": "custom_message", "content": "😀😀😀", "details": large}),
+            json!({"type": "branch_summary", "summary": "12345"}),
+            json!({"type": "custom", "data": large}),
+        ]);
+        assert_eq!(usage["tokens"], 16_205);
+        for (message, expected) in [
+            (json!({"role": "user", "content": ""}), 0),
+            (json!({"role": "assistant", "content": null}), 0),
+            (json!({"role": "bashExecution", "command": "ls", "output": "file"}), 2),
+            (json!({"role": "compactionSummary", "summary": "12345"}), 2),
+            (json!({"role": "system", "content": "abcd",
+                    "sections": {"identity": "efgh", "rules": "ijkl", "empty": ""},
+                    "toolsAdded": [{"name": "t"}]}), 7),
+            (json!({"role": "assistant", "content": [
+                {"type": "text", "text": "abcd", "textSignature": large},
+                {"type": "thinking", "thinking": "12345678", "thinkingSignature": large},
+                {"type": "toolCall", "name": "read", "arguments": {"q": "x"}}
+            ]}), 7),
+        ] {
+            assert_eq!(extension_message_tokens(&message), Some(expected), "{message}");
+        }
+    }
+}
+
 #[cfg(feature = "wasm-host")]
 fn user_bash_remaining_timeout(timeout_ms: u64, started_at: Instant) -> Result<u64> {
     let remaining = Duration::from_millis(timeout_ms)
@@ -6368,8 +6953,167 @@ fn user_bash_result(result: &Value) -> Option<crate::tools::BashRunResult> {
 }
 
 #[cfg(test)]
+mod session_event_veto_tests {
+    use super::{merge_wasm_event_response, should_dispatch_wasm_event};
+    use serde_json::{Value, json};
+
+    #[test]
+    fn wasm_session_aggregation_preserves_the_first_veto_and_stops_runtime_handoff() {
+        for event_name in [
+            "session_before_switch",
+            "session_before_fork",
+            "session_before_compact",
+            "session_before_tree",
+        ] {
+            for veto in [
+                json!(false),
+                json!({"cancel": true, "reason": "first veto"}),
+                json!({"cancelled": true, "reason": "first veto"}),
+            ] {
+                let mut response = None;
+                for value in [
+                    json!(true),
+                    json!({"cancel": 1, "cancelled": "true"}),
+                    veto.clone(),
+                    json!({"cancel": false, "cancelled": false}),
+                    json!({"cancelled": true, "reason": "later veto"}),
+                    Value::Null,
+                ] {
+                    merge_wasm_event_response(event_name, &mut response, value);
+                }
+                assert_eq!(
+                    response,
+                    Some(veto),
+                    "{event_name} must retain the first veto"
+                );
+                assert!(
+                    !should_dispatch_wasm_event(event_name, response.as_ref()),
+                    "{event_name} must not reach another runtime after a veto"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wasm_session_aggregation_keeps_strict_flags_and_other_event_semantics() {
+        for event_name in [
+            "session_before_switch",
+            "session_before_fork",
+            "session_before_compact",
+            "session_before_tree",
+        ] {
+            let mut response = None;
+            for value in [
+                json!(true),
+                json!({"cancel": 1}),
+                json!({"cancel": "true"}),
+                json!({"cancelled": [true]}),
+                json!({"cancelled": false, "reason": "allowed"}),
+            ] {
+                assert!(should_dispatch_wasm_event(event_name, Some(&value)));
+                merge_wasm_event_response(event_name, &mut response, value);
+            }
+            assert_eq!(
+                response,
+                Some(json!({"cancelled": false, "reason": "allowed"}))
+            );
+        }
+
+        for event_name in ["session_start", "session_before_custom", "tool_result"] {
+            let mut response = None;
+            merge_wasm_event_response(event_name, &mut response, json!(false));
+            merge_wasm_event_response(event_name, &mut response, json!({"cancel": true}));
+            merge_wasm_event_response(event_name, &mut response, json!({"last": true}));
+            assert_eq!(response, Some(json!({"last": true})));
+            assert!(should_dispatch_wasm_event(event_name, response.as_ref()));
+        }
+
+        assert!(should_dispatch_wasm_event("user_bash", None));
+        assert!(should_dispatch_wasm_event("user_bash", Some(&Value::Null)));
+        assert!(!should_dispatch_wasm_event(
+            "user_bash",
+            Some(&json!(false))
+        ));
+        assert!(!should_dispatch_wasm_event(
+            "user_bash",
+            Some(&json!({"result": {"output": "already executed"}}))
+        ));
+    }
+}
+
+#[cfg(test)]
 mod provider_catalog_tests {
     use super::*;
+
+    #[test]
+    fn context_model_resolves_public_limits_for_session_and_manager_identities() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        runtime.block_on(async {
+            let first = json!({
+                "provider": "first", "id": "shared", "api": "openai-completions",
+                "contextWindow": 32_768, "maxTokens": 4_096,
+            });
+            let second = json!({
+                "provider": "second", "id": "shared", "api": "anthropic-messages",
+                "contextWindow": 200_000, "maxTokens": 16_384,
+                "reasoning": true, "input": ["text", "image"],
+            });
+            let manager = ExtensionManager::new();
+            manager.set_extension_models(vec![first.clone(), second.clone()]);
+            manager.set_current_model(Some("first".into()), Some("shared".into()));
+            let fallback = manager.get_or_build_ctx_payload().await.unwrap();
+            assert_eq!(fallback["model"], first);
+
+            // A restored branch is authoritative even if the manager still
+            // holds the old selection. Matching the ID alone picks the wrong
+            // provider's context window and API.
+            let mut session = crate::session::Session::create();
+            session.append_model_change("second".into(), "shared".into());
+            manager.set_session(Arc::new(crate::session::SessionHandle(Arc::new(
+                asupersync::sync::Mutex::new(session),
+            ))));
+            let restored = manager.get_or_build_ctx_payload().await.unwrap();
+            assert_eq!(restored["model"], second);
+            assert_eq!(
+                restored["sessionState"]["model"],
+                json!({"provider": "second", "id": "shared"}),
+                "model enrichment must not rewrite persisted session identity",
+            );
+
+            // Model configuration changes must invalidate the cached limits.
+            let mut updated = second;
+            updated["contextWindow"] = json!(300_000);
+            manager.set_extension_models(vec![first, updated.clone()]);
+            let refreshed = manager.get_or_build_ctx_payload().await.unwrap();
+            assert_eq!(refreshed["model"], updated);
+            assert_eq!(restored["model"]["contextWindow"], json!(200_000));
+        });
+    }
+
+    #[test]
+    fn unknown_context_model_does_not_borrow_another_providers_limits() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        runtime.block_on(async {
+            let manager = ExtensionManager::new();
+            manager.set_extension_models(vec![json!({
+                "provider": "registered", "id": "shared",
+                "contextWindow": 200_000, "maxTokens": 16_384,
+            })]);
+            manager.set_current_model(Some("local".into()), Some("shared".into()));
+            let payload = manager.get_or_build_ctx_payload().await.unwrap();
+            assert_eq!(
+                payload["model"],
+                json!({"provider": "local", "id": "shared"}),
+            );
+            manager.set_current_model(None, None);
+            let payload = manager.get_or_build_ctx_payload().await.unwrap();
+            assert!(payload.get("model").is_none());
+        });
+    }
 
     #[test]
     fn delayed_snapshot_cannot_overwrite_a_newer_provider_catalog() {

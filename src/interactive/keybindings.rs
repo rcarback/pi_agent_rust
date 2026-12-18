@@ -44,13 +44,133 @@ impl PiApp {
         Some(first)
     }
 
+    /// Physical prompt keys remain available when editor actions are rebound.
+    /// Input/editor requests retain their own Enter handling.
+    pub(super) fn handle_extension_card_navigation(&mut self, key: &KeyMsg) -> bool {
+        if key.paste || key.alt {
+            return false;
+        }
+        if self.active_input_card_kind != Some(InputCardKind::Extension) {
+            return false;
+        }
+        if key.key_type == KeyType::Esc {
+            return self.dismiss_active_input_card();
+        }
+        let Some(request) = self.active_extension_ui.as_ref() else {
+            return false;
+        };
+        let input = self.input.value();
+        if !input.trim().is_empty() {
+            return key.key_type == KeyType::Enter
+                && matches!(request.method.as_str(), "confirm" | "select")
+                && self.resolve_active_extension_ui_with_line(&input);
+        }
+        let Some(nav) = self.active_extension_ui_navigation.as_mut() else {
+            return false;
+        };
+        if request.id != nav.request_id {
+            return false;
+        }
+        let count = match request.method.as_str() {
+            "confirm" => 2,
+            "select" => request
+                .payload
+                .get("options")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len),
+            _ => 0,
+        };
+        if count == 0 {
+            return false;
+        }
+        match key.key_type {
+            KeyType::Up => nav.selected = (nav.selected + count - 1) % count,
+            KeyType::Down => nav.selected = (nav.selected + 1) % count,
+            KeyType::Enter => {
+                let input = if request.method == "confirm" {
+                    if nav.selected == 0 {
+                        "yes".to_string()
+                    } else {
+                        "no".to_string()
+                    }
+                } else {
+                    (nav.selected + 1).to_string()
+                };
+                return self.resolve_active_extension_ui_with_line(&input);
+            }
+            _ => return false,
+        }
+        self.refresh_active_extension_card();
+        true
+    }
+
+    /// Ask owns unmodified Enter/Esc independently of editor keybindings.
+    /// Typed replies use the number/label/Other parser; arrows and Space only
+    /// move or toggle choices while the reply editor is empty.
+    pub(super) fn handle_ask_card_navigation(&mut self, key: &KeyMsg) -> bool {
+        if key.paste || key.alt {
+            return false;
+        }
+        if self.active_input_card_kind != Some(InputCardKind::Ask) {
+            return false;
+        }
+        if key.key_type == KeyType::Esc {
+            return self.dismiss_active_ask_ui();
+        }
+        let input = self.input.value();
+        if !input.trim().is_empty() {
+            return key.key_type == KeyType::Enter && self.handle_ask_ui_input(&input);
+        }
+        let Some(card) = self.active_ask_ui.as_mut() else {
+            return false;
+        };
+        let Some(question) = card.request.request.questions.get(card.question_index) else {
+            return false;
+        };
+        let count = question.options.len();
+        if count == 0 {
+            return false;
+        }
+        match key.key_type {
+            KeyType::Up => card.selected = (card.selected + count - 1) % count,
+            KeyType::Down => card.selected = (card.selected + 1) % count,
+            KeyType::Space if question.multi => {
+                if let Some(index) = card.checked.iter().position(|&i| i == card.selected) {
+                    card.checked.remove(index);
+                } else {
+                    card.checked.push(card.selected);
+                }
+            }
+            KeyType::Enter => {
+                let input = if question.multi {
+                    if card.checked.is_empty() {
+                        return true;
+                    }
+                    let mut choices = card.checked.clone();
+                    choices.sort_unstable();
+                    choices
+                        .iter()
+                        .map(|i| (i + 1).to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                } else {
+                    (card.selected + 1).to_string()
+                };
+                return self.handle_ask_ui_input(&input);
+            }
+            _ => return false,
+        }
+        self.refresh_active_ask_card();
+        true
+    }
+
     pub(super) fn handle_capability_prompt_key(&mut self, key: &KeyMsg) -> Option<Cmd> {
         let prompt = self.capability_prompt.as_mut()?;
 
         match key.key_type {
             // Navigate between buttons.
-            KeyType::Right | KeyType::Tab => prompt.focus_next(),
-            KeyType::Left => prompt.focus_prev(),
+            KeyType::Right | KeyType::Down | KeyType::Tab => prompt.focus_next(),
+            KeyType::Left | KeyType::Up => prompt.focus_prev(),
             KeyType::Runes if key.runes == ['l'] => prompt.focus_next(),
             KeyType::Runes if key.runes == ['h'] => prompt.focus_prev(),
 
@@ -171,8 +291,7 @@ impl PiApp {
 
     #[allow(clippy::missing_const_for_fn)]
     pub(super) fn paste_image_from_clipboard() -> Option<PathBuf> {
-        // GH #242: WSL has no display for arboard; ask Windows for the image.
-        if super::commands::running_under_wsl()
+        if super::commands::windows_clipboard_images_use_powershell()
             && let Some(path) = paste_image_via_powershell()
         {
             return Some(path);
@@ -250,6 +369,7 @@ impl PiApp {
         // The shell properly handles quoting, arguments, and PATH lookup
         #[cfg(unix)]
         let status = std::process::Command::new("sh")
+            .env_remove("OSC7577_TOKEN")
             .args(["-c", &format!("{editor} \"$1\"")])
             .arg("--") // separator for positional args
             .arg(&temp_path)
@@ -257,6 +377,7 @@ impl PiApp {
 
         #[cfg(not(unix))]
         let status = std::process::Command::new("cmd")
+            .env_remove("OSC7577_TOKEN")
             .args(["/c", &format!("{} \"{}\"", editor, temp_path.display())])
             .status();
 
@@ -461,56 +582,49 @@ impl PiApp {
     }
 
     pub(super) fn cycle_thinking_level(&mut self) {
-        let levels = self.model_entry.available_thinking_levels();
-        if levels.len() <= 1 {
-            self.status_message = Some("Current model does not support thinking".to_string());
-            return;
-        }
-
-        let Ok(mut agent_guard) = self.agent.try_lock() else {
-            self.status_message = Some("Agent busy; try again".to_string());
-            return;
+        let next = {
+            let Ok(agent_guard) = self.agent.try_lock() else {
+                self.status_message = Some("Agent busy; try again".to_string());
+                return;
+            };
+            let Ok(session_guard) = self.session.try_lock() else {
+                self.status_message = Some("Session busy; try again".to_string());
+                return;
+            };
+            let entry = agent_guard
+                .handle
+                .session()
+                .current_model_entry()
+                .unwrap_or_else(|| self.model_entry.clone());
+            let levels = entry.available_thinking_levels();
+            if levels.len() <= 1 {
+                self.status_message = Some(if entry.has_fixed_reasoning() {
+                    "This model uses fixed reasoning (always on); its effort cannot be changed"
+                        .to_string()
+                } else {
+                    "Current model does not support thinking".to_string()
+                });
+                return;
+            }
+            let current = session_guard
+                .effective_thinking_level_for_current_path()
+                .as_deref()
+                .and_then(|value| value.parse::<crate::model::ThinkingLevel>().ok())
+                .or_else(|| agent_guard.stream_options().thinking_level)
+                .unwrap_or_default();
+            let current_index = levels
+                .iter()
+                .position(|level| *level == current)
+                .unwrap_or(0);
+            levels[(current_index + 1) % levels.len()]
         };
-        let Ok(mut session_guard) = self.session.try_lock() else {
-            self.status_message = Some("Session busy; try again".to_string());
-            return;
-        };
-
-        let current = session_guard
-            .effective_thinking_level_for_current_path()
-            .as_deref()
-            .and_then(|value| value.parse::<crate::model::ThinkingLevel>().ok())
-            .or_else(|| agent_guard.stream_options().thinking_level)
-            .unwrap_or_default();
-
-        let current_index = levels
-            .iter()
-            .position(|level| *level == current)
-            .unwrap_or(0);
-        let next = levels[(current_index + 1) % levels.len()];
-
-        let previous_level = session_guard
-            .effective_thinking_level_for_current_path()
-            .as_deref()
-            .and_then(|value| value.parse::<crate::model::ThinkingLevel>().ok());
-        session_guard.header.thinking_level = Some(next.to_string());
-        let changed = previous_level != Some(next);
-        if changed {
-            session_guard.append_thinking_level_change(next.to_string());
+        if let Err(error) = self.request_manual_thinking_selection(next) {
+            self.status_message = Some(error);
         }
-
-        agent_guard.stream_options_mut().thinking_level = Some(next);
-        drop(session_guard);
-        drop(agent_guard);
-
-        if changed {
-            self.spawn_save_session();
-        }
-
-        self.status_message = Some(format!("Thinking level: {next}"));
     }
 
     pub(super) fn quit_cmd(&mut self) -> Cmd {
+        self.program_resume.user_quit();
         self.retire_login();
         self.abort_agent();
         if let Some(handle) = self.abort_handle.take() {
@@ -659,7 +773,11 @@ impl PiApp {
                     // Send SIGTSTP to our process. When resumed via `fg`, status() returns
                     // and we show the resumed message.
                     let pid = std::process::id().to_string();
-                    let _ = Command::new("kill").args(["-TSTP", &pid]).status();
+                    let _ = Command::new("kill")
+                        .env_remove("OSC7577_TOKEN")
+                        .args(["-TSTP", &pid])
+                        .status();
+                    self.program_resume.regained_terminal();
                     self.status_message = Some("Resumed from background".to_string());
                 }
                 #[cfg(not(unix))]
@@ -684,6 +802,7 @@ impl PiApp {
                         self.status_message = Some(format!("Editor error: {e}"));
                     }
                 }
+                self.program_resume.regained_terminal();
                 None
             }
             AppAction::Help => self.handle_slash_command(SlashCommand::Help, ""),
@@ -1066,50 +1185,109 @@ fn encode_custom_ui_key(key: &KeyMsg) -> Option<String> {
     }
 }
 
-/// The PowerShell that saves Windows' clipboard image as a PNG at
-/// `windows_path` (exit 1 when the clipboard holds no image).
-fn powershell_save_clipboard_png(windows_path: &str) -> String {
-    let quoted = windows_path.replace('\'', "''");
-    format!(
-        "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; \
-         $img = [System.Windows.Forms.Clipboard]::GetImage(); \
-         if ($null -eq $img) {{ exit 1 }}; \
-         $img.Save('{quoted}', [System.Drawing.Imaging.ImageFormat]::Png)"
-    )
+/// Encode in memory, then write binary bytes to the file descriptor inherited
+/// from Pi. No workspace path or clipboard content is interpreted as script.
+const CLIPBOARD_BITMAP_TO_PNG: &str = r"
+if ($null -eq $img) { exit 1 }
+$png = New-Object System.IO.MemoryStream
+try {
+    $img.Save($png, [System.Drawing.Imaging.ImageFormat]::Png)
+    $png.Position = 0
+    $out = [Console]::OpenStandardOutput()
+    $png.CopyTo($out)
+    $out.Flush()
+} finally {
+    $png.Dispose()
+    $img.Dispose()
+}";
+
+fn windows_powershell() -> Option<std::process::Command> {
+    // Native Windows searches the current directory for unqualified programs.
+    // Invoke the system installation even when Pi runs in an untrusted project.
+    let executable = if cfg!(windows) {
+        let root = PathBuf::from(std::env::var_os("SystemRoot")?);
+        if !root.is_absolute() {
+            return None;
+        }
+        root.join("System32/WindowsPowerShell/v1.0/powershell.exe")
+    } else {
+        PathBuf::from("powershell.exe")
+    };
+    let mut command = std::process::Command::new(executable);
+    command.env_remove("OSC7577_TOKEN");
+    command.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-STA",
+        "-Command",
+    ]);
+    Some(command)
 }
 
-/// GH #242: under WSL, have `powershell.exe` save the Windows clipboard's
-/// image into the agent dir (where `@file` may read it), through the path
-/// `wslpath -w` gives for it. `None` when there is no image or either
-/// interop binary is missing. Interop output is discarded so it cannot
-/// reach the TUI.
 fn paste_image_via_powershell() -> Option<PathBuf> {
-    use std::process::{Command, Stdio};
     let dir = crate::config::Config::global_dir().join("pastes");
     std::fs::create_dir_all(&dir).ok()?;
-    let path = dir.join(format!("pi-paste-{}.png", uuid::Uuid::new_v4().simple()));
-    let windows_path = Command::new("wslpath")
-        .arg("-w")
-        .arg(&path)
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| String::from_utf8(out.stdout).ok())?;
-    let saved = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command"])
-        .arg(powershell_save_clipboard_png(windows_path.trim()))
+    let mut command = windows_powershell()?;
+    command.arg(format!(
+        "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Windows.Forms; \
+         Add-Type -AssemblyName System.Drawing; \
+         $img = [System.Windows.Forms.Clipboard]::GetImage(); {CLIPBOARD_BITMAP_TO_PNG}"
+    ));
+    capture_clipboard_png(&mut command, &dir, std::time::Duration::from_secs(10))
+}
+
+fn capture_clipboard_png(
+    command: &mut std::process::Command,
+    dir: &Path,
+    timeout: std::time::Duration,
+) -> Option<PathBuf> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut png = tempfile::Builder::new()
+        .prefix("pi-paste-")
+        .suffix(".png")
+        .tempfile_in(dir)
+        .ok()?;
+    command
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
-    if saved && std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 0) {
-        return Some(path);
+        .stdout(png.reopen().ok()?)
+        .stderr(Stdio::null());
+    crate::tools::isolate_command_process_group(command);
+    let child = crate::tools::spawn_command_with_job_discipline(command).ok()?;
+    let mut child =
+        crate::tools::ProcessGuard::new(child, crate::tools::ProcessCleanupMode::ProcessGroupTree);
+    let started = Instant::now();
+    while child.try_wait_child().ok()?.is_none() {
+        if started.elapsed() >= timeout {
+            let _ = child.terminate_and_wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
-    // A save that failed part-way can leave an empty or partial PNG behind.
-    let _ = std::fs::remove_file(&path);
-    None
+    // Retire any descendants still holding the writable output before
+    // validating or handing its path to the composer.
+    if !child.terminate_and_wait().ok()?.success() {
+        return None;
+    }
+    let file = png.as_file_mut();
+    let mut header = [0_u8; 33];
+    file.read_exact(&mut header).ok()?;
+    if !header.starts_with(b"\x89PNG\r\n\x1a\n")
+        || crate::terminal_images::image_dimensions(&header).is_none()
+    {
+        return None;
+    }
+    let mut end = [0_u8; 12];
+    file.seek(SeekFrom::End(-12)).ok()?;
+    file.read_exact(&mut end).ok()?;
+    if end != *b"\0\0\0\0IEND\xaeB\x60\x82" {
+        return None;
+    }
+    let (_file, path) = png.keep().ok()?;
+    Some(path)
 }
 
 #[cfg(test)]
@@ -1266,17 +1444,329 @@ mod tests {
         app
     }
 
-    /// GH #242: the PowerShell that saves a WSL paste targets the given
-    /// Windows path, single-quoted with embedded quotes doubled, and exits
-    /// non-zero when the clipboard holds no image.
+    fn build_prompt_key_test_app() -> PiApp {
+        let current = model_entry("openai", "gpt-4o-mini", Some("test-key"), HashMap::new());
+        let mut app = build_test_app(current.clone(), vec![current]);
+        let dir = tempfile::tempdir().expect("keybindings directory");
+        let path = dir.path().join("keybindings.json");
+        std::fs::write(&path, r#"{"submit": [], "interrupt": []}"#).expect("write keybindings");
+        app.keybindings = KeyBindings::load(&path).expect("load keybindings");
+        app
+    }
+
+    fn keyboard_ask_request() -> crate::ask::AskRequest {
+        serde_json::from_value(json!({
+            "questions": [
+                {"id": "choice", "question": "Which option?", "options": [
+                    {"label": "Alpha"}, {"label": "Beta"}
+                ]},
+                {"id": "other", "question": "Anything else?", "options": [
+                    {"label": "Yes"}, {"label": "No"}
+                ]}
+            ]
+        }))
+        .expect("valid ask request")
+    }
+
     #[test]
-    fn powershell_paste_script_quotes_the_target_path() {
-        let script = super::powershell_save_clipboard_png(
-            r"\\wsl.localhost\Ubuntu\home\o'neil\.pi\agent\pastes\p.png",
+    fn ask_typed_enter_works_with_submit_unbound_and_restores_the_draft() {
+        let mut app = build_prompt_key_test_app();
+        let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+        let (tx, mut rx) = mpsc::channel(1);
+        tool.install_channel_ui(tx);
+        app.ask_tool = Some(tool.clone());
+        let mut pending = Box::pin(tool.prompt_installed(keyboard_ask_request()));
+        let request = runtime().block_on(async {
+            assert!(futures::poll!(pending.as_mut()).is_pending());
+            rx.recv(&Cx::for_request()).await.expect("ask reaches UI")
+        });
+        app.input.set_value("draft before the question");
+        let _ = app.handle_pi_message(PiMsg::AskUiRequest(request));
+        app.agent_state = AgentState::ToolRunning;
+
+        let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Down)));
+        assert_eq!(app.active_ask_ui.as_ref().unwrap().selected, 1);
+        app.input.set_value("1");
+        let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Enter)));
+        let card = app.active_ask_ui.as_ref().expect("second question remains");
+        assert_eq!(card.question_index, 1);
+        assert_eq!(card.answers[0].selected, vec!["Alpha"]);
+        assert!(app.input.value().is_empty());
+
+        app.input.set_value("custom answer with spaces");
+        let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Space)));
+        assert!(app.active_ask_ui.as_ref().unwrap().checked.is_empty());
+        let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Enter)));
+        assert!(app.active_ask_ui.is_none());
+        assert_eq!(app.input.value(), "draft before the question");
+        assert!(app.message_queue.lock().unwrap().pop_steering().is_empty());
+        let response = runtime().block_on(pending).expect("ask is answered");
+        assert!(!response.dismissed);
+        assert_eq!(response.answers[0].selected, vec!["Alpha"]);
+        assert_eq!(
+            response.answers[1].other.as_deref(),
+            Some("custom answer with spaces")
         );
-        assert!(script.contains(r"$img.Save('\\wsl.localhost\Ubuntu\home\o''neil\"));
-        assert!(script.contains("[System.Drawing.Imaging.ImageFormat]::Png"));
-        assert!(script.contains("if ($null -eq $img) { exit 1 }"));
+    }
+
+    #[test]
+    fn ask_escape_with_interrupt_unbound_dismisses_a_typed_answer() {
+        let mut app = build_prompt_key_test_app();
+        let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+        let (tx, mut rx) = mpsc::channel(1);
+        tool.install_channel_ui(tx);
+        app.ask_tool = Some(tool.clone());
+        let mut pending = Box::pin(tool.prompt_installed(keyboard_ask_request()));
+        let request = runtime().block_on(async {
+            assert!(futures::poll!(pending.as_mut()).is_pending());
+            rx.recv(&Cx::for_request()).await.expect("ask reaches UI")
+        });
+        app.input.set_value("parked prompt");
+        let _ = app.handle_pi_message(PiMsg::AskUiRequest(request));
+        app.agent_state = AgentState::ToolRunning;
+        app.input.set_value("unfinished answer");
+        let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Esc)));
+        assert!(app.active_ask_ui.is_none());
+        assert_eq!(app.input.value(), "parked prompt");
+        assert_eq!(app.agent_state, AgentState::ToolRunning);
+        let response = runtime().block_on(pending).expect("ask is dismissed");
+        assert!(response.dismissed);
+        assert!(response.answers.is_empty());
+    }
+
+    #[test]
+    fn extension_modal_keys_work_with_editor_actions_unbound() {
+        let mut app = build_prompt_key_test_app();
+        let manager = crate::extensions::ExtensionManager::new();
+        let (tx, mut rx) = mpsc::channel(1);
+        manager.set_ui_sender(tx);
+        app.extensions = Some(manager.clone());
+
+        for (id, method, input, key, expected, cancelled) in [
+            (
+                "select",
+                "select",
+                "2",
+                KeyType::Enter,
+                Some(json!("b")),
+                false,
+            ),
+            (
+                "confirm",
+                "confirm",
+                "no",
+                KeyType::Enter,
+                Some(json!(false)),
+                false,
+            ),
+            ("cancel", "confirm", "yes", KeyType::Esc, None, true),
+            (
+                "editor",
+                "editor",
+                "line one\nline two",
+                KeyType::Esc,
+                None,
+                true,
+            ),
+        ] {
+            let mut pending = Box::pin(
+                manager.request_ui(
+                    ExtensionUiRequest::new(
+                        id,
+                        method,
+                        json!({"title": "Choose", "options": [
+                            {"label": "Alpha", "value": "a"},
+                            {"label": "Beta", "value": "b"}
+                        ]}),
+                    )
+                    .with_timeout_ms(5_000),
+                ),
+            );
+            let request = runtime().block_on(async {
+                assert!(futures::poll!(pending.as_mut()).is_pending());
+                rx.recv(&Cx::for_request())
+                    .await
+                    .expect("extension reaches UI")
+            });
+            app.input.set_value("parked prompt");
+            let _ = app.handle_pi_message(PiMsg::ExtensionUiRequest(request));
+            app.input.set_value(input);
+            if method == "editor" {
+                assert!(!app.handle_extension_card_navigation(&KeyMsg::from_type(KeyType::Enter)));
+                assert_eq!(
+                    app.input.value(),
+                    input,
+                    "editor Enter stays with the editor"
+                );
+            }
+            let _ = app.update(Message::new(KeyMsg::from_type(key)));
+            assert!(app.active_extension_ui.is_none(), "{id}");
+            assert!(app.active_extension_ui_navigation.is_none(), "{id}");
+            assert_eq!(app.input.value(), "parked prompt", "{id}");
+            let response = runtime()
+                .block_on(pending)
+                .expect("extension request completes")
+                .expect("extension receives a response");
+            assert_eq!(response.value, expected, "{id}");
+            assert_eq!(response.cancelled, cancelled, "{id}");
+        }
+    }
+
+    #[test]
+    fn prompt_navigation_does_not_consume_paste_or_modified_keys() {
+        let mut app = build_prompt_key_test_app();
+        let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+        tool.register_channel_ui_request_for_tests("modified-keys");
+        app.ask_tool = Some(tool);
+        let _ = app.handle_pi_message(PiMsg::AskUiRequest(crate::ask::AskUiRequest {
+            id: "modified-keys".to_string(),
+            request: keyboard_ask_request(),
+        }));
+        for kind in [InputCardKind::Ask, InputCardKind::Extension] {
+            for key_type in [
+                KeyType::Up,
+                KeyType::Down,
+                KeyType::Space,
+                KeyType::Enter,
+                KeyType::Esc,
+            ] {
+                for paste in [false, true] {
+                    let mut key = KeyMsg::from_type(key_type);
+                    key.paste = paste;
+                    key.alt = !paste;
+                    let consumed = match kind {
+                        InputCardKind::Ask => app.handle_ask_card_navigation(&key),
+                        InputCardKind::Extension => app.handle_extension_card_navigation(&key),
+                    };
+                    assert!(
+                        !consumed,
+                        "modified or pasted {key_type:?} must not act on the card"
+                    );
+                }
+            }
+            for key_type in [
+                KeyType::ShiftEnter,
+                KeyType::CtrlEnter,
+                KeyType::ShiftDown,
+                KeyType::CtrlUp,
+            ] {
+                let key = KeyMsg::from_type(key_type);
+                let consumed = match kind {
+                    InputCardKind::Ask => app.handle_ask_card_navigation(&key),
+                    InputCardKind::Extension => app.handle_extension_card_navigation(&key),
+                };
+                assert!(!consumed, "{key_type:?} belongs to editor bindings");
+            }
+            match kind {
+                InputCardKind::Ask => {
+                    let card = app.active_ask_ui.as_ref().expect("Ask remains active");
+                    assert_eq!(card.selected, 0);
+                    assert!(card.checked.is_empty());
+                    assert!(app.dismiss_active_ask_ui());
+                    let _ =
+                        app.handle_pi_message(PiMsg::ExtensionUiRequest(ExtensionUiRequest::new(
+                            "modified-extension",
+                            "confirm",
+                            json!({"title": "Approve?"}),
+                        )));
+                }
+                InputCardKind::Extension => {
+                    assert!(app.active_extension_ui.is_some());
+                    assert_eq!(
+                        app.active_extension_ui_navigation
+                            .as_ref()
+                            .unwrap()
+                            .selected,
+                        1
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn picker_keys_do_not_navigate_confirm_or_cancel_the_underlying_ask() {
+        let mut app = build_prompt_key_test_app();
+        let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+        tool.register_channel_ui_request_for_tests("behind-picker");
+        app.ask_tool = Some(tool);
+        let _ = app.handle_pi_message(PiMsg::AskUiRequest(crate::ask::AskUiRequest {
+            id: "behind-picker".to_string(),
+            request: keyboard_ask_request(),
+        }));
+        app.settings_ui = Some(SettingsUiState::new());
+        let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Down)));
+        assert_eq!(app.settings_ui.as_ref().unwrap().selected, 1);
+        assert_eq!(app.active_ask_ui.as_ref().unwrap().selected, 0);
+        let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Up)));
+        let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Enter)));
+        assert!(app.settings_ui.is_none());
+        assert_eq!(app.active_ask_ui.as_ref().unwrap().question_index, 0);
+
+        app.settings_ui = Some(SettingsUiState::new());
+        let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Esc)));
+        assert!(app.settings_ui.is_none());
+        assert!(app.active_ask_ui.is_some());
+        let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Down)));
+        assert_eq!(app.active_ask_ui.as_ref().unwrap().selected, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_capture_publishes_only_successful_png_and_reaps_slow_helper() {
+        use base64::Engine as _;
+        use std::process::Command;
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().expect("paste directory");
+        let dir = temp.path().join("sp ace's");
+        std::fs::create_dir(&dir).unwrap();
+        let capture = |script, timeout| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            super::capture_clipboard_png(&mut command, &dir, timeout)
+        };
+        let timeout = Duration::from_secs(5);
+        assert!(capture("printf 'invalid output'", timeout).is_none());
+        assert!(capture(r"printf '\211PNG\r\n\032\n'; exit 1", timeout).is_none());
+        assert!(capture("exec sleep 60", Duration::ZERO).is_none());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+        let expected = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==")
+            .unwrap();
+        let source = temp.path().join("source.png");
+        std::fs::write(&source, &expected[..expected.len() - 12]).unwrap();
+        let mut command = Command::new("cat");
+        command.arg(&source);
+        assert!(super::capture_clipboard_png(&mut command, &dir, timeout).is_none());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+        std::fs::write(&source, &expected).unwrap();
+        let path = super::capture_clipboard_png(&mut command, &dir, timeout).unwrap();
+        assert_eq!(path.parent(), Some(dir.as_path()));
+        assert_eq!(std::fs::read(path).unwrap(), expected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_powershell_transfers_a_real_png_without_touching_the_clipboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = super::windows_powershell().expect("Windows PowerShell");
+        command.arg(format!(
+            "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Drawing; \
+             $img = [System.Drawing.Bitmap]::new(2, 3); {}",
+            super::CLIPBOARD_BITMAP_TO_PNG
+        ));
+        let path = super::capture_clipboard_png(
+            &mut command,
+            dir.path(),
+            std::time::Duration::from_secs(10),
+        )
+        .expect("capture bitmap");
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(&bytes[12..24], b"IHDR\0\0\0\x02\0\0\0\x03");
+        assert!(bytes.ends_with(b"IEND\xaeB\x60\x82"));
     }
 
     #[test]
@@ -1473,10 +1963,23 @@ mod tests {
         let mut current = model_entry("ollama", "llama3.2", None, HashMap::new());
         current.auth_header = false;
         current.model.reasoning = false;
-        let mut app = build_test_app(current.clone(), vec![current]);
+        let provider = crate::providers::create_provider(&current, None).expect("provider");
+        let (mut app, mut events) = build_test_app_with_event_rx(current.clone(), vec![current]);
+        app.agent.try_lock().unwrap().set_provider(provider);
+        app.session.try_lock().unwrap().set_model_header(
+            Some(app.model_entry.model.provider.clone()),
+            Some(app.model_entry.model.id.clone()),
+            None,
+        );
 
-        let _ = app.handle_slash_command(SlashCommand::Thinking, "high");
-        let _ = app.handle_slash_command(SlashCommand::Thinking, "high");
+        for _ in 0..2 {
+            let _ = app.handle_slash_command(SlashCommand::Thinking, "high");
+            assert!(
+                runtime()
+                    .block_on(app.settle_model_selection_for_test(&mut events))
+                    .is_none()
+            );
+        }
 
         let agent_guard = app.agent.try_lock().expect("agent lock");
         assert_eq!(
@@ -1501,11 +2004,23 @@ mod tests {
     #[test]
     fn cycle_thinking_level_action_updates_runtime_and_session_state() {
         let current = model_entry("openai", "gpt-5.2", Some("old-key"), HashMap::new());
-        let mut app = build_test_app(current.clone(), vec![current]);
+        let provider = crate::providers::create_provider(&current, None).expect("provider");
+        let (mut app, mut events) = build_test_app_with_event_rx(current.clone(), vec![current]);
+        app.agent.try_lock().unwrap().set_provider(provider);
+        app.session.try_lock().unwrap().set_model_header(
+            Some(app.model_entry.model.provider.clone()),
+            Some(app.model_entry.model.id.clone()),
+            None,
+        );
 
         app.handle_action(
             AppAction::CycleThinkingLevel,
             &KeyMsg::from_type(KeyType::ShiftTab),
+        );
+        assert!(
+            runtime()
+                .block_on(app.settle_model_selection_for_test(&mut events))
+                .is_none()
         );
 
         let agent_guard = app.agent.try_lock().expect("agent lock");
@@ -1563,6 +2078,93 @@ mod tests {
         assert_eq!(
             app.status_message.as_deref(),
             Some("Current model does not support thinking")
+        );
+    }
+
+    #[test]
+    fn fixed_reasoning_controls_preserve_state_and_display_always_on() {
+        let mut current = model_entry("morse", "amazon/ergo-1.0", Some("test-key"), HashMap::new());
+        current.compat = Some(
+            serde_json::from_value(serde_json::json!({
+                "supportsReasoningEffort": false,
+                "reasoningRequired": true,
+                "thinkingLevelMap": {
+                    "off": null, "minimal": null, "low": null, "medium": null,
+                    "high": null, "xhigh": null, "max": null
+                }
+            }))
+            .expect("fixed reasoning compatibility"),
+        );
+        let provider = crate::providers::create_provider(&current, None).expect("provider");
+        let mut app = build_test_app(current.clone(), vec![current.clone()]);
+        {
+            let mut agent = app.agent.try_lock().expect("agent");
+            agent.set_provider(provider);
+            agent.handle.session_mut().set_model_registry(
+                crate::models::ModelRegistry::from_entries_for_tests(vec![current]),
+            );
+            agent.stream_options_mut().thinking_level = Some(crate::model::ThinkingLevel::Off);
+        }
+        app.session.try_lock().expect("session").set_model_header(
+            Some("morse".to_string()),
+            Some("amazon/ergo-1.0".to_string()),
+            Some("off".to_string()),
+        );
+        let before_entries = app.session.try_lock().expect("session").entries.len();
+
+        app.input.set_value("/thinking");
+        let _ = app.handle_slash_command(SlashCommand::Thinking, "");
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("Thinking level: fixed (always on)")
+        );
+        for level in ["off", "high", "max"] {
+            let command = format!("/thinking {level}");
+            app.input.set_value(&command);
+            let _ = app.handle_slash_command(SlashCommand::Thinking, level);
+            assert!(app.model_selection.is_none(), "fixed effort must not start a save");
+            assert_eq!(app.input.value(), command);
+            assert_eq!(
+                app.status_message.as_deref(),
+                Some("This model uses fixed reasoning (always on); its effort cannot be changed")
+            );
+        }
+        app.handle_action(
+            AppAction::CycleThinkingLevel,
+            &KeyMsg::from_type(KeyType::ShiftTab),
+        );
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("This model uses fixed reasoning (always on); its effort cannot be changed")
+        );
+        assert_eq!(
+            app.agent.try_lock().expect("agent").stream_options().thinking_level,
+            Some(crate::model::ThinkingLevel::Off)
+        );
+        {
+            let session = app.session.try_lock().expect("session");
+            assert_eq!(session.entries.len(), before_entries);
+            assert_eq!(session.header.thinking_level.as_deref(), Some("off"));
+            assert!(app.format_session_info(&session).contains("thinking: fixed (always on)"));
+            // A busy session must not turn the mandatory-reasoning badge into Off.
+            let input = app.render_input();
+            assert!(input.contains("[thinking: fixed]"), "{input}");
+            assert!(!input.contains("[thinking: off]"), "{input}");
+        }
+
+        app.input.set_value("/new");
+        let _ = app.handle_slash_command(SlashCommand::New, "");
+        assert!(
+            app.status_message.as_deref().is_some_and(|status| {
+                status.contains("Thinking level: fixed (always on)")
+            }),
+            "{:?}",
+            app.status_message
+        );
+        assert_eq!(
+            app.session.try_lock().expect("new session").header.thinking_level.as_deref(),
+            Some("off"),
+            "the internal no-effort sentinel must not be presented as disabled reasoning"
         );
     }
 

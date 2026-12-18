@@ -534,6 +534,10 @@ pub struct Cli {
     #[arg(long, conflicts_with_all = ["mode", "print"])]
     pub rpc: bool,
 
+    /// Install the native grouped-worker receipt helper in RPC mode.
+    #[arg(long, hide = true)]
+    pub worker_yield: bool,
+
     /// Start in ACP (Agent Client Protocol) mode for Zed editor integration.
     /// Reads JSON-RPC 2.0 requests from stdin and writes responses to stdout.
     #[arg(long)]
@@ -548,10 +552,10 @@ pub struct Cli {
     #[arg(long)]
     pub no_tools: bool,
 
-    /// Specific tools to enable (comma-separated), overriding optional-tool
-    /// activation in settings. When omitted, use the default tool set plus
-    /// configured opt-ins (`tools.enableEval`, `enableGithub`,
-    /// `enableSecurityScan`, `enableSubagent`).
+    /// Specific tools to enable (comma-separated), overriding `defaultTools`
+    /// and optional-tool activation in settings. When omitted, use the
+    /// configured defaultTools list, or the built-in defaults plus configured
+    /// opt-ins when no list is configured.
     #[arg(long, value_name = "TOOLS")]
     pub tools: Option<String>,
 
@@ -685,6 +689,11 @@ pub struct Cli {
     /// paths outside all roots stay fail-closed.
     #[arg(long = "add-dir", value_name = "DIR")]
     pub add_dir: Vec<std::path::PathBuf>,
+
+    /// Native parent's bounded canonical-root manifest. This carries path
+    /// access only and never grants trust to additional project configuration.
+    #[arg(long, value_name = "FILE", hide = true)]
+    pub workspace_roots_file: Option<std::path::PathBuf>,
     // === Export & Listing ===
     /// Export session file to HTML
 
@@ -714,7 +723,7 @@ pub struct Cli {
     pub list_providers: bool,
 
     /// Fetch the live model catalog from a provider's `/v1/models` endpoint
-    /// (OpenAI-compatible providers only). Falls back to the static registry
+    /// (Anthropic, Google Gemini, and OpenAI-compatible providers). Falls back to the static registry
     /// when the live call fails. Long-lived library callers reuse successful
     /// results in-process for 5 minutes; separate CLI invocations do not share
     /// that cache. Set `PI_DISABLE_MODEL_CACHE=1` to bypass it.
@@ -791,6 +800,37 @@ mod tests {
         assert_eq!(cli.theme.as_deref(), Some("dark"));
         assert_eq!(cli.theme_path, vec!["dark.ini".to_string()]);
         assert!(cli.no_themes);
+    }
+
+    #[test]
+    fn child_workspace_manifest_is_hidden_native_input_without_implied_trust() {
+        let parsed = parse_with_extension_flags(
+            [
+                "pi",
+                "--workspace-roots-file",
+                "native roots.json",
+                "--add-dir",
+                "explicit-root",
+                "--custom-feature",
+                "enabled",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        )
+        .expect("native manifest flag survives extension extraction");
+        assert_eq!(
+            parsed.cli.workspace_roots_file,
+            Some(PathBuf::from("native roots.json"))
+        );
+        assert_eq!(parsed.cli.add_dir, vec![PathBuf::from("explicit-root")]);
+        assert!(!parsed.cli.trust);
+        assert_eq!(parsed.extension_flags.len(), 1);
+        assert_eq!(parsed.extension_flags[0].name, "custom-feature");
+        let help = Cli::command().render_long_help().to_string();
+        assert!(!help.contains("--workspace-roots-file"));
+        assert!(help.contains("--add-dir"));
+        assert!(known_long_option("workspace-roots-file").is_some());
     }
 
     #[test]
@@ -1346,13 +1386,14 @@ mod tests {
             active,
             branch,
             root,
+            allow_torn_tail,
         }) = cli.command
         else {
             return Err(format!("unexpected command: {:?}", cli.command));
         };
         assert_eq!(source, PathBuf::from("saved.jsonl"));
         assert!(output.is_none() && session_output.is_none() && !json && active);
-        assert!(branch.is_none() && !root);
+        assert!(branch.is_none() && !root && !allow_torn_tail);
 
         let cli = Cli::parse_from([
             "pi",
@@ -1362,10 +1403,12 @@ mod tests {
             "copy.jsonl",
             "--branch",
             "answer",
+            "--allow-torn-tail",
         ]);
         let Some(Commands::Recover {
             session_output,
             branch,
+            allow_torn_tail: true,
             ..
         }) = cli.command
         else {
@@ -1748,6 +1791,119 @@ mod tests {
     }
 
     #[test]
+    fn configured_default_tools_replace_defaults_and_optional_flags_in_all_modes() {
+        let config = serde_json::from_value(serde_json::json!({
+            "defaultTools": [" read ", "eval", "read", "", " subagent ", "eval"],
+            "tools": {
+                "enableEval": false,
+                "enableGithub": true,
+                "enableSecurityScan": true,
+                "enableSubagent": false
+            }
+        }))
+        .expect("configured tool list");
+        for args in [
+            vec!["pi"],
+            vec!["pi", "-p"],
+            vec!["pi", "--rpc"],
+            vec!["pi", "--acp"],
+        ] {
+            let cli = Cli::parse_from(args);
+            assert_eq!(cli.enabled_tools(&config), ["read", "eval", "subagent"]);
+            assert!(!cli.builtin_tools_disabled(&config));
+            assert!(!cli.implicit_tools_allowed(&config));
+            assert!(
+                cli.explicit_tools().is_empty(),
+                "settings selection does not promote discoverable tools"
+            );
+        }
+    }
+
+    #[test]
+    fn configured_default_tools_respect_off_modes_until_cli_selects_them() {
+        let config = serde_json::from_value(serde_json::json!({
+            "defaultTools": ["read", "eval", "subagent", "lsp"],
+            "tools": {
+                "loadMode": {
+                    "eval": " OFF ",
+                    "subagent": "off",
+                    "lsp": "discoverable"
+                }
+            }
+        }))
+        .expect("configured tool modes");
+        let cli = Cli::parse_from(["pi"]);
+        assert_eq!(cli.enabled_tools(&config), ["read", "lsp"]);
+        assert!(!cli.implicit_tools_allowed(&config));
+        assert!(cli.explicit_tools().is_empty());
+
+        let explicit = Cli::parse_from(["pi", "--tools", "eval,subagent"]);
+        assert_eq!(explicit.enabled_tools(&config), ["eval", "subagent"]);
+        assert_eq!(explicit.explicit_tools(), ["eval", "subagent"]);
+        assert!(explicit.implicit_tools_allowed(&config));
+    }
+
+    #[test]
+    fn empty_configured_default_tools_disable_builtins_and_implicit_additions() {
+        for names in [vec![], vec![" ", "\t", "\n"]] {
+            let config = crate::config::Config {
+                default_tools: Some(names.into_iter().map(str::to_string).collect()),
+                ..optional_tool_config(true)
+            };
+            let cli = Cli::parse_from(["pi"]);
+            assert!(cli.enabled_tools(&config).is_empty());
+            assert!(cli.builtin_tools_disabled(&config));
+            assert!(!cli.implicit_tools_allowed(&config));
+
+            let explicit = Cli::parse_from(["pi", "--tools", "read,bash"]);
+            assert_eq!(explicit.enabled_tools(&config), ["read", "bash"]);
+            assert!(!explicit.builtin_tools_disabled(&config));
+            assert!(explicit.implicit_tools_allowed(&config));
+        }
+    }
+
+    #[test]
+    fn explicit_cli_lists_and_disable_flags_override_default_tools() {
+        let config = crate::config::Config {
+            default_tools: Some(vec!["eval".to_string(), "subagent".to_string()]),
+            ..optional_tool_config(true)
+        };
+        for (args, expected) in [
+            (
+                vec!["pi", "--tools", "read, read,grep"],
+                vec!["read", "grep"],
+            ),
+            (vec!["pi", "--tools=github"], vec!["github"]),
+            (vec!["pi", "--tools", " ,\t, "], vec![]),
+            (vec!["pi", "--no-tools"], vec![]),
+            (vec!["pi", "--no-tools", "--tools", "read"], vec![]),
+        ] {
+            let cli = Cli::parse_from(args);
+            assert_eq!(cli.enabled_tools(&config), expected);
+            assert_eq!(cli.builtin_tools_disabled(&config), expected.is_empty());
+            assert_eq!(cli.implicit_tools_allowed(&config), !expected.is_empty());
+        }
+    }
+
+    #[test]
+    fn default_tool_selection_does_not_weaken_native_child_ceilings() {
+        let config = crate::config::Config {
+            default_tools: Some(vec!["eval".to_string(), "github".to_string()]),
+            ..optional_tool_config(true)
+        };
+        let cli = Cli::parse_from(["pi", "--tools", "read", "--no-implicit-tools"]);
+        assert_eq!(cli.enabled_tools(&config), ["read"]);
+        assert!(!cli.builtin_tools_disabled(&config));
+        assert!(!cli.implicit_tools_allowed(&config));
+        assert!(cli.explicit_tools().is_empty());
+
+        let ordinary = Cli::parse_from(["pi"]);
+        let config = optional_tool_config(true);
+        assert!(ordinary.implicit_tools_allowed(&config));
+        assert!(!ordinary.builtin_tools_disabled(&config));
+    }
+
+    #[test]
     fn optional_tools_remain_disabled_unless_configured() {
         let cli = Cli::parse_from(["pi"]);
         for config in [
@@ -1920,7 +2076,7 @@ mod tests {
             "read,eval",
             "--no-tools",
         ]);
-        assert!(cli.builtin_tools_disabled());
+        assert!(cli.builtin_tools_disabled(&config));
         assert!(cli.enabled_tools(&config).is_empty());
     }
 
@@ -1961,7 +2117,7 @@ mod tests {
             (vec!["pi", "--no-tools", "--tools", "read"], true),
         ] {
             let cli = Cli::parse_from(args);
-            assert_eq!(cli.builtin_tools_disabled(), disabled);
+            assert_eq!(cli.builtin_tools_disabled(&config), disabled);
             if disabled {
                 assert!(cli.enabled_tools(&config).is_empty());
             }
@@ -2031,9 +2187,13 @@ mod tests {
     fn absent_and_unknown_load_modes_do_not_cancel_opt_in_activation() {
         let cli = Cli::parse_from(["pi"]);
         let mut config = optional_tool_config(true);
-        let expected = cli.enabled_tools(&config);
+        let expected = cli
+            .enabled_tools(&config)
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
         assert!(
-            expected.contains(&"subagent"),
+            expected.iter().any(|name| name == "subagent"),
             "default Off is not a settings veto"
         );
         config.tools.as_mut().expect("tool settings").load_mode = Some(
@@ -2061,7 +2221,7 @@ mod tests {
             ..Default::default()
         };
         assert!(cli.enabled_tools(&config).is_empty());
-        assert!(!cli.builtin_tools_disabled());
+        assert!(!cli.builtin_tools_disabled(&config));
     }
 
     // ── 7. Invalid inputs ────────────────────────────────────────────
@@ -3067,6 +3227,9 @@ pub enum Commands {
     Recover {
         /// Authoritative version-3 JSONL source.
         source: PathBuf,
+        /// Omit one incomplete final JSON object and report its line, byte offset, and size.
+        #[arg(long)]
+        allow_torn_tail: bool,
         /// Create a new report file. Existing destinations are never replaced.
         #[arg(long, conflicts_with = "session_output")]
         output: Option<PathBuf>,
@@ -3342,7 +3505,6 @@ pub enum Commands {
         only: Option<String>,
     },
 
-    /// Migrate session files from JSONL v1 to v2 segment format
     /// Show provider usage/quota state (bd-cv653.7.4)
     Usage {
         /// Output format: text (default) or json
@@ -3617,30 +3779,43 @@ impl Cli {
             .collect()
     }
 
-    /// Whether the invocation explicitly disables all built-in tools.
+    /// Whether the effective selection disables all built-in tools.
     ///
-    /// An explicit list containing only commas and whitespace is empty after
-    /// normalization, just like `--tools ""`. Host construction must use this
-    /// policy as well as selection so implicit built-ins cannot reappear.
+    /// Empty CLI lists and empty or whitespace-only configured lists disable
+    /// implicit built-ins too. An explicit CLI list overrides defaultTools,
+    /// while `--no-tools` always wins.
     #[must_use]
-    pub fn builtin_tools_disabled(&self) -> bool {
+    pub fn builtin_tools_disabled(&self, config: &crate::config::Config) -> bool {
         self.no_tools
-            || self
-                .tools
-                .as_deref()
-                .is_some_and(|tools| tools.split(',').all(|name| name.trim().is_empty()))
+            || match self.tools.as_deref() {
+                Some(tools) => tools.split(',').all(|name| name.trim().is_empty()),
+                None => config
+                    .default_tools
+                    .as_ref()
+                    .is_some_and(|tools| tools.iter().all(|name| name.trim().is_empty())),
+            }
+    }
+
+    /// Whether registry construction may add built-ins beyond the selected list.
+    ///
+    /// A configured defaultTools list is a ceiling. Explicit CLI lists retain
+    /// their existing implicit additions unless this is a native child ceiling.
+    #[must_use]
+    pub fn implicit_tools_allowed(&self, config: &crate::config::Config) -> bool {
+        !self.builtin_tools_disabled(config)
+            && !self.no_implicit_tools
+            && (self.tools.is_some() || config.default_tools.is_none())
     }
 
     /// Resolve the enabled tool names from CLI selection and effective settings.
     ///
     /// Callers must supply configuration loaded with the workspace-trust
-    /// decision. An explicit `--tools` list (including an empty list or the
-    /// default list) is authoritative: configured opt-ins must not expand a
-    /// restricted SDK session or native child agent's tool access. Without an
-    /// explicit list, configured `loadMode: "off"` entries disable both default
-    /// tools and configured opt-ins before the registry is constructed.
-    pub fn enabled_tools(&self, config: &crate::config::Config) -> Vec<&str> {
-        if self.builtin_tools_disabled() {
+    /// decision. Explicit CLI/SDK lists override defaultTools and optional-tool
+    /// flags. A configured list replaces defaults without adding opt-ins.
+    /// Settings-selected tools still honor `loadMode: "off"`; explicitly named
+    /// CLI tools override that setting.
+    pub fn enabled_tools<'a>(&'a self, config: &'a crate::config::Config) -> Vec<&'a str> {
+        if self.builtin_tools_disabled(config) {
             return Vec::new();
         }
         if let Some(tools) = &self.tools {
@@ -3653,19 +3828,31 @@ impl Cli {
                 .collect();
         }
 
-        let mut enabled = crate::xdev::default_enabled_tools();
-        if let Some(settings) = &config.tools {
-            for (name, opt_in) in [
-                ("eval", settings.enable_eval),
-                ("github", settings.enable_github),
-                ("security_scan", settings.enable_security_scan),
-                ("subagent", settings.enable_subagent),
-            ] {
-                if opt_in == Some(true) && !enabled.contains(&name) {
-                    enabled.push(name);
+        let mut enabled = if let Some(tools) = &config.default_tools {
+            let mut seen = HashSet::new();
+            tools
+                .iter()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .filter(|name| seen.insert(*name))
+                .collect::<Vec<_>>()
+        } else {
+            let mut enabled = crate::xdev::default_enabled_tools();
+            if let Some(settings) = &config.tools {
+                for (name, opt_in) in [
+                    ("eval", settings.enable_eval),
+                    ("github", settings.enable_github),
+                    ("security_scan", settings.enable_security_scan),
+                    ("subagent", settings.enable_subagent),
+                ] {
+                    if opt_in == Some(true) && !enabled.contains(&name) {
+                        enabled.push(name);
+                    }
                 }
             }
-        }
+            enabled
+        };
         enabled.retain(|name| {
             crate::xdev::configured_tier(name, Some(config)) != Some(crate::xdev::LoadMode::Off)
         });
@@ -3679,7 +3866,7 @@ impl Cli {
     /// an internal child-agent ceiling.
     #[must_use]
     pub fn explicit_tools(&self) -> Vec<&str> {
-        if self.builtin_tools_disabled() || self.no_implicit_tools {
+        if self.no_tools || self.no_implicit_tools {
             return Vec::new();
         }
         let Some(tools) = &self.tools else {

@@ -32,8 +32,12 @@ use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::pin::Pin;
 
+#[path = "openai_completion.rs"]
+pub(super) mod completion;
 #[path = "openai_deepseek.rs"]
 mod deepseek;
+#[path = "openai_openrouter.rs"]
+mod openrouter;
 
 // ============================================================================
 // Constants
@@ -392,10 +396,13 @@ impl OpenAIProvider {
     }
 
     fn supports_plain_reasoning_effort(&self) -> bool {
+        // Morse speaks the plain OpenAI reasoning_effort field, not DeepSeek's
+        // thinking toggle or OpenRouter's reasoning object. Keep an explicit
+        // compat override authoritative for models and custom deployments.
         self.compat
             .as_ref()
             .and_then(|compat| compat.supports_reasoning_effort)
-            == Some(true)
+            .unwrap_or_else(|| canonical_provider_id(&self.provider) == Some("morse"))
     }
 
     fn is_sap_ai_core(&self) -> bool {
@@ -501,10 +508,11 @@ impl OpenAIProvider {
         }
         if budget.blocks > 0 {
             self.require_audio_pricing()?;
-            if body
-                .pointer("/stream_options/include_usage")
-                .and_then(serde_json::Value::as_bool)
-                != Some(true)
+            if body.get("stream").and_then(serde_json::Value::as_bool) == Some(true)
+                && body
+                    .pointer("/stream_options/include_usage")
+                    .and_then(serde_json::Value::as_bool)
+                    != Some(true)
             {
                 return Err(Error::validation(
                     "Native OpenAI audio requires stream_options.include_usage",
@@ -553,11 +561,12 @@ impl OpenAIProvider {
         } else {
             Some(context.tools.iter().map(convert_tool_to_openai).collect())
         };
-        // DeepSeek requires prior reasoning_content to be replayed on requests
-        // that admit tools. Keep this independent of the current thinking-level
-        // override: disabling thinking now must not erase reasoning from history.
-        let replay_reasoning =
-            tools.is_some() && self.reasoning_style() == Some(ReasoningStyle::DeepSeek);
+        // Morse carries reasoning_content through tool-result continuations,
+        // even when the next request disables thinking or offers no more tools.
+        // DeepSeek requires the field on requests that admit tools. The replay
+        // helper accepts only unsigned history from this provider, API and model.
+        let replay_reasoning = canonical_provider_id(&self.provider) == Some("morse")
+            || (tools.is_some() && self.reasoning_style() == Some(ReasoningStyle::DeepSeek));
         let messages = self.build_messages_with_role(context, system_role, replay_reasoning);
 
         // Determine which max-tokens field to populate based on compat config.
@@ -580,7 +589,8 @@ impl OpenAIProvider {
             .and_then(|c| c.supports_usage_in_streaming)
             .unwrap_or(true);
 
-        let stream_options = Some(OpenAIStreamOptions { include_usage });
+        let stream = self.streams_responses();
+        let stream_options = stream.then_some(OpenAIStreamOptions { include_usage });
         // OpenRouter usage accounting (gh #221): `usage.include` makes the
         // final usage chunk carry the billed `cost`, which is the only cost
         // source for models the local catalog has no pricing for.
@@ -598,7 +608,8 @@ impl OpenAIProvider {
         // when the first-class `max` level was added; gh #139). A catalog
         // `thinkingLevelMap` overrides the emitted `reasoning_effort` value for
         // enabled levels (gh #117/#165), matching the anthropic-messages and
-        // openai-responses transports; `off` never emits an effort.
+        // openai-responses transports. Morse needs an explicit "none" for Off:
+        // omitting the field selects the model's default, which can be thinking.
         let level = options.thinking_level.unwrap_or_default();
         let mapped_effort = self
             .compat
@@ -630,7 +641,9 @@ impl OpenAIProvider {
             Some(ReasoningStyle::OpenRouter) => (None, None, self.openrouter_reasoning(level)),
             Some(ReasoningStyle::OpenAI) => {
                 let effort = mapped_effort.and_then(Option::as_deref).or(match level {
-                    ThinkingLevel::Off => None,
+                    ThinkingLevel::Off => {
+                        (canonical_provider_id(&self.provider) == Some("morse")).then_some("none")
+                    }
                     ThinkingLevel::Minimal => Some("minimal"),
                     ThinkingLevel::Low => Some("low"),
                     ThinkingLevel::Medium => Some("medium"),
@@ -650,7 +663,7 @@ impl OpenAIProvider {
             max_completion_tokens,
             temperature: options.temperature,
             tools,
-            stream: true,
+            stream,
             stream_options,
             usage,
             thinking,
@@ -715,7 +728,8 @@ impl OpenAIProvider {
         self.provider.eq_ignore_ascii_case("openrouter")
             || canonical_provider_id(&self.provider)
                 .is_some_and(|canonical| canonical == "openrouter")
-            || self.base_url.to_ascii_lowercase().contains("openrouter.ai")
+            || url::Url::parse(&self.base_url)
+                .is_ok_and(|url| url.host_str() == Some("openrouter.ai"))
     }
 
     fn build_request_json(
@@ -727,7 +741,30 @@ impl OpenAIProvider {
         let mut value = serde_json::to_value(request)
             .map_err(|e| Error::api(format!("Failed to serialize OpenAI request: {e}")))?;
         self.apply_openrouter_routing_overrides(&mut value)?;
+        self.validate_response_mode(&value)?;
         Ok(value)
+    }
+
+    fn streams_responses(&self) -> bool {
+        self.compat
+            .as_ref()
+            .and_then(|compat| compat.supports_streaming)
+            .unwrap_or(true)
+    }
+
+    fn validate_response_mode(&self, body: &serde_json::Value) -> Result<()> {
+        if body.get("stream").and_then(serde_json::Value::as_bool) != Some(self.streams_responses())
+        {
+            return Err(Error::validation(
+                "OpenAI request must preserve the configured streaming mode",
+            ));
+        }
+        if !self.streams_responses() && body.get("stream_options").is_some() {
+            return Err(Error::validation(
+                "OpenAI non-streaming requests must omit stream_options",
+            ));
+        }
+        Ok(())
     }
 
     fn apply_openrouter_routing_overrides(&self, request: &mut serde_json::Value) -> Result<()> {
@@ -777,6 +814,7 @@ impl OpenAIProvider {
                 tool_calls: None,
                 tool_call_id: None,
                 reasoning_content: None,
+                reasoning_details: None,
             });
         }
 
@@ -784,6 +822,11 @@ impl OpenAIProvider {
         // user message. Collect images across the consecutive tool-result run
         // and attach them only after all of its tool replies (GH #248).
         let mut tool_images = Vec::new();
+        let openrouter_origin = if self.is_openrouter() {
+            openrouter::origin(&self.base_url)
+        } else {
+            None
+        };
         for message in context.messages.iter() {
             if !matches!(message, Message::ToolResult(_)) {
                 append_tool_result_attachments(&mut messages, &mut tool_images);
@@ -791,11 +834,17 @@ impl OpenAIProvider {
             let mut converted =
                 convert_message_to_openai(message, &mut tool_images, self.audio_input);
             if replay_reasoning && let Message::Assistant(assistant) = message {
-                converted.reasoning_content = Some(deepseek_replay_reasoning(
+                converted.reasoning_content = Some(replay_reasoning_content(
                     assistant,
                     &self.provider,
                     &self.model,
                 ));
+            }
+            if let (Some(origin), Message::Assistant(assistant)) =
+                (openrouter_origin.as_deref(), message)
+            {
+                converted.reasoning_details =
+                    openrouter::replay(assistant, &self.provider, &self.model, origin);
             }
             messages.push(converted);
         }
@@ -916,10 +965,15 @@ impl Provider for OpenAIProvider {
 
         // Note: Content-Type is set by .json() below; setting it here too
         // produces a duplicate header that OpenAI's server rejects.
-        let mut request = self
-            .client
-            .post(&self.base_url)
-            .header("Accept", "text/event-stream");
+        let streaming = self.streams_responses();
+        let mut request = self.client.post(&self.base_url).header(
+            "Accept",
+            if streaming {
+                "text/event-stream"
+            } else {
+                "application/json"
+            },
+        );
 
         if let Some(auth_value) = auth_value.as_deref() {
             request = request.header("Authorization", format!("Bearer {auth_value}"));
@@ -975,8 +1029,10 @@ impl Provider for OpenAIProvider {
                     value,
                     &["model"],
                     &["messages"],
-                    &[("stream", serde_json::Value::Bool(true))],
+                    &[("stream", serde_json::Value::Bool(streaming))],
                 )?;
+                self.validate_response_mode(&value)
+                    .map_err(|error| error.to_string())?;
                 self.validate_audio_request(&value)
                     .map_err(|error| error.to_string())?;
                 Ok(value)
@@ -1048,23 +1104,49 @@ impl Provider for OpenAIProvider {
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
             .map(|(_, value)| value.to_ascii_lowercase());
-        if !content_type
-            .as_deref()
-            .is_some_and(|value| value.contains("text/event-stream"))
-        {
+        let expected_type = if streaming {
+            "text/event-stream"
+        } else {
+            "application/json"
+        };
+        let valid_type = content_type.as_deref().is_some_and(|value| {
+            let media_type = value.split(';').next().unwrap_or_default().trim();
+            media_type == expected_type
+                || (!streaming
+                    && media_type.starts_with("application/")
+                    && media_type.ends_with("+json"))
+        });
+        if !valid_type {
             let message = content_type.map_or_else(
                 || {
                     format!(
-                        "OpenAI API protocol error (HTTP {status}): missing Content-Type (expected text/event-stream)"
+                        "OpenAI API protocol error (HTTP {status}): missing Content-Type (expected {expected_type})"
                     )
                 },
                 |value| {
                     format!(
-                        "OpenAI API protocol error (HTTP {status}): unexpected Content-Type {value} (expected text/event-stream)"
+                        "OpenAI API protocol error (HTTP {status}): unexpected Content-Type {value} (expected {expected_type})"
                     )
                 },
             );
             return Err(Error::api(message));
+        }
+
+        if !streaming {
+            return Ok(completion::wire_response(
+                response,
+                self.model.clone(),
+                self.api().to_string(),
+                self.name().to_string(),
+                options.usage_observer.clone(),
+                completion::Dialect::OpenAI {
+                    audio_input: native_audio,
+                    openrouter_origin: self
+                        .is_openrouter()
+                        .then(|| openrouter::origin(&self.base_url))
+                        .flatten(),
+                },
+            ));
         }
 
         Ok(wire_stream(
@@ -1074,6 +1156,9 @@ impl Provider for OpenAIProvider {
             self.name().to_string(),
             native_audio,
             options.usage_observer.clone(),
+            self.is_openrouter()
+                .then(|| openrouter::origin(&self.base_url))
+                .flatten(),
         ))
     }
 }
@@ -1101,6 +1186,7 @@ fn wire_stream<S>(
     provider: String,
     audio_input_in_request: bool,
     usage_observer: Option<crate::provider::UsageObserver>,
+    openrouter_origin: Option<String>,
 ) -> EventStream
 where
     S: Stream<Item = std::io::Result<Vec<u8>>> + Unpin + Send + 'static,
@@ -1108,6 +1194,7 @@ where
     let mut state = StreamState::new(SseStream::new(source), model, api, provider);
     state.audio_input_in_request = audio_input_in_request;
     state.usage_observer = usage_observer;
+    state.openrouter_reasoning = openrouter_origin.map(openrouter::ReasoningDetails::new);
     let output = stream::unfold(Some(state), |active| async move {
         let mut state = active?;
         loop {
@@ -1137,8 +1224,9 @@ where
             match state.event_source.next().await {
                 Some(Ok(msg)) => {
                     state.transient_error_count = 0;
-                    // Final usage may follow finish_reason, so only [DONE]
-                    // seals the response and releases its source.
+                    // Final usage may follow finish_reason. [DONE] seals a
+                    // successful response; Morse's explicit error event can
+                    // terminate a failed response without that sentinel.
                     if msg.data.trim() == "[DONE]" {
                         state.finish_response();
                         continue;
@@ -1201,6 +1289,9 @@ where
     partial: AssistantMessage,
     tool_calls: Vec<ToolCallState>,
     deepseek_recovery: Option<deepseek::Recovery>,
+    openrouter_reasoning: Option<openrouter::ReasoningDetails>,
+    openrouter_reasoning_index: Option<usize>,
+    openrouter_text_started: bool,
     pending_events: VecDeque<StreamEvent>,
     started: bool,
     done: bool,
@@ -1232,7 +1323,7 @@ where
         {
             let usage = Usage {
                 billing: Some(BillingUsage::Unavailable {
-                    reason: "The native audio stream closed without complete billing evidence"
+                    reason: "The native audio response closed without complete billing evidence"
                         .to_string(),
                 }),
                 ..Default::default()
@@ -1276,8 +1367,10 @@ pub(crate) fn complete_partial_json(input: &str) -> Option<serde_json::Value> {
         return None;
     }
     // Fast path: the accumulated prefix is already valid JSON.
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(s) {
-        return Some(value);
+    match parse_unique_json_value(s) {
+        Ok(value) => return Some(value),
+        Err(err) if err.is_data() => return None,
+        Err(_) => {}
     }
 
     // Structural scan to learn what is still open.
@@ -1322,7 +1415,7 @@ pub(crate) fn complete_partial_json(input: &str) -> Option<serde_json::Value> {
         out.push(closer);
     }
 
-    serde_json::from_str::<serde_json::Value>(&out).ok()
+    parse_unique_json_value(&out).ok()
 }
 
 /// Before appending a container's closer, drop a trailing comma, and (for an
@@ -1424,6 +1517,9 @@ where
             },
             tool_calls: Vec::new(),
             deepseek_recovery,
+            openrouter_reasoning: None,
+            openrouter_reasoning_index: None,
+            openrouter_text_started: false,
             pending_events: VecDeque::new(),
             started: false,
             done: false,
@@ -1447,13 +1543,23 @@ where
     }
 
     fn process_event(&mut self, data: &str) -> Result<()> {
-        let chunk: OpenAIStreamChunk = serde_json::from_str(data)
-            .map_err(|e| Error::api(format!("JSON parse error: {e}\nData: {data}")))?;
-        let authoritative_usage = self.finalized
-            || chunk
-                .choices
-                .iter()
-                .any(|choice| choice.finish_reason.is_some());
+        let chunk: OpenAIStreamChunk = serde_json::from_str(data).map_err(|error| {
+            // A malformed frame may contain opaque reasoning or credentials.
+            // Serde's error text can echo field values; expose only its location.
+            Error::api(format!(
+                "Invalid OpenAI stream JSON at line {}, column {}",
+                error.line(),
+                error.column()
+            ))
+        })?;
+        self.process_chunk(chunk, false)
+    }
+
+    fn process_chunk(&mut self, chunk: OpenAIStreamChunk, response_complete: bool) -> Result<()> {
+        let selected = select_primary_choice(chunk.choices, |choice| choice.index);
+        let authoritative_usage = response_complete
+            || self.finalized
+            || matches!(&selected, Ok(Some(choice)) if choice.finish_reason.is_some());
 
         // Handle usage in final chunk
         if let Some(usage) = chunk.usage {
@@ -1506,22 +1612,37 @@ where
         }
 
         if let Some(error) = chunk.error {
-            let message = error
-                .message
-                .as_deref()
-                .map(str::trim)
-                .filter(|message| !message.is_empty())
-                .unwrap_or("OpenAI returned an error while streaming");
-            self.record_error(message.to_string());
+            self.record_error(error.diagnostic());
+            // Morse ends a failed HTTP-200 stream with an error object and
+            // no [DONE]. Finish at that event rather than losing the actual
+            // failure to a later EOF or waiting indefinitely for more data.
+            // Usage above is observed first, and Error withholds staged tools.
+            // Other gateways may still send usage after their error frame.
+            if !response_complete
+                && canonical_provider_id(&self.partial.provider) == Some("morse")
+            {
+                self.finish_response();
+                return Ok(());
+            }
         }
 
-        // Process choices
-        if let Some(mut choice) = chunk.choices.into_iter().next() {
+        // A choice is an independent generated candidate, not another fragment
+        // of this reply. Its terminal marker cannot complete the primary call.
+        let selected = selected.map_err(|message| {
+            let message = format!("OpenAI stream choice error: {message}");
+            self.record_error(message.clone());
+            Error::api(message)
+        })?;
+        if let Some(mut choice) = selected {
             choice.delta.normalize_reasoning();
+            if self.openrouter_reasoning.is_none() {
+                choice.delta.reasoning_details = None;
+            }
             if !self.started
                 && choice.finish_reason.is_none()
                 && choice.delta.content.is_none()
                 && choice.delta.reasoning_content.is_none()
+                && choice.delta.reasoning_details.is_none()
                 && choice.delta.tool_calls.is_none()
             {
                 self.ensure_started();
@@ -1704,6 +1825,17 @@ where
             }
         }
 
+        if self.partial.stop_reason != StopReason::Error
+            && let Some(index) = self.openrouter_reasoning_index
+            && let Some(signature) = self
+                .openrouter_reasoning
+                .as_ref()
+                .and_then(openrouter::ReasoningDetails::signature)
+            && let Some(ContentBlock::Thinking(thinking)) = self.partial.content.get_mut(index)
+        {
+            thinking.thinking_signature = Some(signature);
+        }
+
         for (content_index, block) in self.partial.content.iter().enumerate() {
             match block {
                 ContentBlock::Text(text) => {
@@ -1740,9 +1872,8 @@ where
         if self.done {
             return;
         }
-        // [DONE] closes the transport; only a choice's finish_reason can
-        // complete model generation. Otherwise complete-looking tool prefixes
-        // would become executable simply because the gateway closed its SSE.
+        // A closed transport is not sufficient: both a complete JSON body and
+        // an SSE [DONE] need a choice's finish_reason before tools can execute.
         if !self.finalized
             && matches!(
                 self.partial.stop_reason,
@@ -1750,7 +1881,7 @@ where
             )
         {
             self.record_error(
-                "OpenAI stream ended with [DONE] before a finish reason; local tool calls withheld"
+                "OpenAI response ended before a finish reason; local tool calls withheld"
                     .to_string(),
             );
         }
@@ -1784,9 +1915,25 @@ where
             .push_back(StreamEvent::Done { reason, message });
     }
 
+    fn thinking_block(&mut self) -> usize {
+        if matches!(self.partial.content.last(), Some(ContentBlock::Thinking(_))) {
+            return self.partial.content.len() - 1;
+        }
+        let content_index = self.partial.content.len();
+        self.partial
+            .content
+            .push(ContentBlock::Thinking(ThinkingContent {
+                thinking: String::new(),
+                thinking_signature: None,
+            }));
+        self.pending_events
+            .push_back(StreamEvent::ThinkingStart { content_index });
+        content_index
+    }
+
     #[allow(clippy::too_many_lines)]
     fn process_choice(&mut self, choice: OpenAIChoice) {
-        let delta = choice.delta;
+        let mut delta = choice.delta;
         if self.finalized {
             if matches!(
                 choice.finish_reason.as_deref(),
@@ -1820,7 +1967,10 @@ where
                 || delta
                     .tool_calls
                     .as_ref()
-                    .is_some_and(|calls| !calls.is_empty());
+                    .is_some_and(|calls| !calls.is_empty())
+                || delta.reasoning_details.as_ref().is_some_and(|details| {
+                    details.as_array().is_none_or(|items| !items.is_empty())
+                });
             if has_content {
                 self.record_error("OpenAI sent content after a terminal finish reason".to_string());
             }
@@ -1831,6 +1981,7 @@ where
         if delta.content.is_some()
             || delta.tool_calls.is_some()
             || delta.reasoning_content.is_some()
+            || delta.reasoning_details.is_some()
         {
             self.ensure_started();
         }
@@ -1841,28 +1992,45 @@ where
             self.ensure_started();
         }
 
-        // Handle reasoning content (e.g. DeepSeek R1)
+        if let Some(details) = delta.reasoning_details.take()
+            && let Some(capture) = self.openrouter_reasoning.as_mut()
+        {
+            match capture.extend(details) {
+                Ok(visible) => {
+                    // Metadata-only frames and even [] carry continuation
+                    // state. Store it in one internal thinking signature,
+                    // never as visible text or on every parallel tool call.
+                    if self.openrouter_reasoning_index.is_none() {
+                        // Details may first arrive after plain reasoning and
+                        // answer text. Reuse that reasoning block instead of
+                        // emitting a second, empty visible block.
+                        let existing = self
+                            .partial
+                            .content
+                            .iter()
+                            .position(|block| matches!(block, ContentBlock::Thinking(_)));
+                        let index = existing.unwrap_or_else(|| self.thinking_block());
+                        self.openrouter_reasoning_index = Some(index);
+                    }
+                    // Some gateways send both representations in one frame.
+                    if !visible.is_empty() {
+                        delta.reasoning_content = Some(visible);
+                    }
+                }
+                Err(error) => self.record_error(error.to_string()),
+            }
+        }
+
+        // OpenRouter can send final signatures after answer text, sometimes
+        // accompanied by the flat reasoning alias again. Capture those records
+        // above without reopening or duplicating a visible thinking block.
+        if self.openrouter_reasoning.is_some() && self.openrouter_text_started {
+            delta.reasoning_content = None;
+        }
+
+        // Handle visible reasoning content (including native DeepSeek R1).
         if let Some(reasoning) = delta.reasoning_content {
-            // Update partial content
-            let last_is_thinking =
-                matches!(self.partial.content.last(), Some(ContentBlock::Thinking(_)));
-
-            let content_index = if last_is_thinking {
-                self.partial.content.len() - 1
-            } else {
-                let idx = self.partial.content.len();
-                self.partial
-                    .content
-                    .push(ContentBlock::Thinking(ThinkingContent {
-                        thinking: String::new(),
-                        thinking_signature: None,
-                    }));
-
-                self.pending_events
-                    .push_back(StreamEvent::ThinkingStart { content_index: idx });
-
-                idx
-            };
+            let content_index = self.thinking_block();
 
             if let Some(ContentBlock::Thinking(t)) = self.partial.content.get_mut(content_index) {
                 t.thinking.push_str(&reasoning);
@@ -1877,6 +2045,7 @@ where
         // Handle text content. DeepSeek markup stays out of client snapshots
         // until the entire terminal tool batch has been validated.
         if let Some(content) = delta.content {
+            self.openrouter_text_started |= !content.is_empty();
             self.process_text(content);
         }
 
@@ -2018,6 +2187,36 @@ where
     }
 }
 
+/// Select the single reply consumed by Chat Completions transports. Wire
+/// array order can change between chunks, so only index zero owns its content
+/// and finish reason. A lone unindexed choice supports compatible gateways;
+/// multi-choice frames need explicit, unique indices before any content from
+/// the frame is delivered. The usual single-choice path allocates no ledger.
+pub(super) fn select_primary_choice<T>(
+    mut choices: Vec<T>,
+    index: impl Fn(&T) -> Option<u32>,
+) -> std::result::Result<Option<T>, &'static str> {
+    if choices.len() <= 1 {
+        return Ok(choices
+            .pop()
+            .filter(|choice| index(choice).unwrap_or(0) == 0));
+    }
+    let mut indices = HashSet::with_capacity(choices.len());
+    let mut selected = None;
+    for choice in choices {
+        let Some(choice_index) = index(&choice) else {
+            return Err("multiple choices require explicit indices");
+        };
+        if !indices.insert(choice_index) {
+            return Err("duplicate choice index");
+        }
+        if choice_index == 0 {
+            selected = Some(choice);
+        }
+    }
+    Ok(selected)
+}
+
 /// Each completed call needs an unambiguous result identity and a function
 /// name. Validate the accumulated wire values without repairing them: changing
 /// an ID here would no longer answer the call the provider actually emitted.
@@ -2060,9 +2259,17 @@ pub(super) fn parse_final_tool_arguments(
     Ok(arguments)
 }
 
+/// Decode a value only when every object has unambiguous field names. Use the
+/// same decoded-key check as terminal tool arguments, including escaped keys.
+pub(crate) fn parse_unique_json_value(raw: &str) -> serde_json::Result<serde_json::Value> {
+    let value = serde_json::from_str(raw)?;
+    serde_json::from_str::<UniqueToolArgumentKeys>(raw)?;
+    Ok(value)
+}
+
 /// Validation-only JSON traversal that rejects duplicate decoded object keys
 /// before serde_json::Value can silently keep the last occurrence.
-struct UniqueToolArgumentKeys;
+pub(super) struct UniqueToolArgumentKeys;
 
 impl<'de> Deserialize<'de> for UniqueToolArgumentKeys {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
@@ -2248,9 +2455,12 @@ struct OpenAIMessage<'a> {
     tool_calls: Option<Vec<OpenAIToolCallRef<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_call_id: Option<&'a str>,
-    /// Native DeepSeek reasoning replay; omitted for other dialects and roles.
+    /// Native DeepSeek/Morse reasoning replay; omitted for other providers and roles.
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_content: Option<Cow<'a, str>>,
+    /// Opaque OpenRouter continuation, fenced by transport, provider, and model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_details: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2324,6 +2534,8 @@ struct OpenAIStreamChunk {
 
 #[derive(Debug, Deserialize)]
 struct OpenAIChoice {
+    #[serde(default)]
+    index: Option<u32>,
     delta: OpenAIDelta,
     #[serde(default)]
     finish_reason: Option<String>,
@@ -2343,6 +2555,9 @@ struct OpenAIDelta {
     reasoning: Option<serde_json::Value>,
     #[serde(default)]
     reasoning_text: Option<serde_json::Value>,
+    /// Keep the gateway payload opaque until bounded, dialect-specific validation.
+    #[serde(default)]
+    reasoning_details: Option<serde_json::Value>,
     #[serde(default)]
     tool_calls: Option<Vec<OpenAIToolCallDelta>>,
 }
@@ -2529,16 +2744,36 @@ impl OpenAIUsage {
 struct OpenAIChunkError {
     #[serde(default)]
     message: Option<String>,
+    #[serde(default)]
+    code: Option<serde_json::Value>,
+}
+
+impl OpenAIChunkError {
+    fn diagnostic(&self) -> String {
+        let message = self
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+            .unwrap_or("OpenAI returned an error while streaming");
+        match self.code.as_ref() {
+            Some(serde_json::Value::String(code)) if !code.trim().is_empty() => {
+                format!("{message} (code: {})", code.trim())
+            }
+            Some(serde_json::Value::Number(code)) => format!("{message} (code: {code})"),
+            _ => message.to_string(),
+        }
+    }
 }
 
 // ============================================================================
 // Conversion Functions
 // ============================================================================
 
-/// Reconstruct the exact native DeepSeek reasoning text from already-screened
+/// Reconstruct the exact native reasoning text from already-screened
 /// same-provider history. Signed or foreign reasoning is never downgraded into
-/// DeepSeek's unsigned replay field.
-fn deepseek_replay_reasoning<'a>(
+/// an unsigned replay field.
+fn replay_reasoning_content<'a>(
     assistant: &'a AssistantMessage,
     provider: &str,
     model: &str,
@@ -2582,6 +2817,7 @@ fn convert_message_to_openai<'a>(
             tool_calls: None,
             tool_call_id: None,
             reasoning_content: None,
+            reasoning_details: None,
         },
         Message::Custom(custom) => OpenAIMessage {
             role: Cow::Borrowed("user"),
@@ -2589,6 +2825,7 @@ fn convert_message_to_openai<'a>(
             tool_calls: None,
             tool_call_id: None,
             reasoning_content: None,
+            reasoning_details: None,
         },
         Message::Assistant(assistant) => {
             // Collect text content
@@ -2642,6 +2879,7 @@ fn convert_message_to_openai<'a>(
                 tool_calls,
                 tool_call_id: None,
                 reasoning_content: None,
+                reasoning_details: None,
             }
         }
         Message::ToolResult(result) => {
@@ -2705,6 +2943,7 @@ fn convert_message_to_openai<'a>(
                 tool_calls: None,
                 tool_call_id: Some(&result.tool_call_id),
                 reasoning_content: None,
+                reasoning_details: None,
             }
         }
     }
@@ -2737,6 +2976,7 @@ fn append_tool_result_attachments<'a>(
         tool_calls: None,
         tool_call_id: None,
         reasoning_content: None,
+        reasoning_details: None,
     });
 }
 
@@ -2842,6 +3082,20 @@ mod tests {
         assert_eq!(
             complete_partial_json(r#"{"path": "src/lib.rs", "content": "hello"}"#),
             Some(json!({"path": "src/lib.rs", "content": "hello"}))
+        );
+    }
+
+    #[test]
+    fn ambiguous_arguments_cannot_replace_the_last_good_preview() {
+        for raw in [
+            r#"{"text":1,"text":2}"#,
+            r#"{"items":[{"text":1,"te\u0078t":2"#,
+        ] {
+            assert_eq!(complete_partial_json(raw), None);
+        }
+        assert_eq!(
+            complete_partial_json(r#"{"items":[{"text":1},{"text":2"#),
+            Some(serde_json::json!({"items": [{"text":1}, {"text":2}]}))
         );
     }
 
@@ -4184,32 +4438,171 @@ mod tests {
     }
 
     #[test]
-    fn non_deepseek_transport_never_adds_reasoning_content() {
-        let provider = OpenAIProvider::new("gpt-test").with_reasoning(true);
-        let context = Context {
-            system_prompt: None,
-            messages: vec![Message::assistant(AssistantMessage {
-                api: "openai-completions".to_string(),
-                provider: "openai".to_string(),
-                model: "gpt-test".to_string(),
-                content: vec![ContentBlock::Thinking(ThinkingContent {
-                    thinking: "local display thought".to_string(),
+    fn morse_tool_result_continuations_replay_reasoning_with_or_without_tools() {
+        let model = "moonshotai/kimi-k3.1-pro";
+        let provider = OpenAIProvider::new(model)
+            .with_provider_name("morse")
+            .with_reasoning(true);
+        let mut content = ["", " first\n", "", "日本語🙂 last ", ""]
+            .into_iter()
+            .map(|thinking| {
+                ContentBlock::Thinking(ThinkingContent {
+                    thinking: thinking.to_string(),
                     thinking_signature: None,
-                })],
+                })
+            })
+            .collect::<Vec<_>>();
+        content.extend([
+            ContentBlock::Text(TextContent::new("checking")),
+            ContentBlock::ToolCall(ToolCall {
+                id: "call-read".to_string(),
+                name: "read".to_string(),
+                arguments: json!({"path":"README.md"}),
+                thought_signature: None,
+            }),
+        ]);
+        let messages = vec![
+            Message::User(crate::model::UserMessage {
+                content: UserContent::Text("Read the project instructions".to_string()),
+                timestamp: 0,
+            }),
+            Message::assistant(AssistantMessage {
+                api: "openai-completions".to_string(),
+                provider: "morse".to_string(),
+                model: model.to_string(),
+                content,
+                stop_reason: StopReason::ToolUse,
                 ..AssistantMessage::default()
-            })]
-            .into(),
-            tools: vec![ToolDef {
+            }),
+            tool_result_message(
+                "call-read",
+                vec![ContentBlock::Text(TextContent::new("read result"))],
+            ),
+        ];
+        for tools in [
+            Vec::new(),
+            vec![ToolDef {
                 name: "read".to_string(),
                 description: "Read".to_string(),
                 parameters: json!({"type":"object"}),
-            }]
-            .into(),
-        };
-        let body =
-            serde_json::to_value(provider.build_request(&context, &StreamOptions::default()))
-                .unwrap();
-        assert!(body["messages"][0].get("reasoning_content").is_none());
+            }],
+        ] {
+            let context = Context {
+                system_prompt: None,
+                messages: messages.clone().into(),
+                tools: tools.into(),
+            };
+            for level in [ThinkingLevel::Off, ThinkingLevel::High] {
+                let body = provider
+                    .build_request_json(
+                        &context,
+                        &StreamOptions {
+                            thinking_level: Some(level),
+                            ..Default::default()
+                        },
+                    )
+                    .expect("Morse continuation");
+                assert_eq!(
+                    body["messages"][1]["reasoning_content"],
+                    " first\n日本語🙂 last "
+                );
+                assert_eq!(body["messages"][1]["content"], "checking");
+                assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call-read");
+                assert_eq!(body["messages"][2]["tool_call_id"], "call-read");
+                assert_eq!(body["messages"][2]["content"], "read result");
+                assert!(body["messages"][0].get("reasoning_content").is_none());
+                assert!(body["messages"][2].get("reasoning_content").is_none());
+                assert!(body.get("thinking").is_none());
+                assert_eq!(
+                    body["reasoning_effort"],
+                    if level == ThinkingLevel::Off {
+                        "none"
+                    } else {
+                        "high"
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn morse_replay_never_exports_foreign_or_signed_reasoning() {
+        let model = "moonshotai/kimi-k3.1-pro";
+        // History replay is independent of whether this request can set effort.
+        let provider = OpenAIProvider::new(model)
+            .with_provider_name("morse")
+            .with_reasoning(true)
+            .with_compat(Some(CompatConfig {
+                supports_reasoning_effort: Some(false),
+                ..Default::default()
+            }));
+        for (api, source_provider, source_model, signature, expected) in [
+            ("openai-completions", "morse", model, None, "native-reasoning"),
+            ("openai-responses", "morse", model, None, ""),
+            ("openai-completions", "other-provider", model, None, ""),
+            ("openai-completions", "morse", "other-model", None, ""),
+            ("openai-completions", "morse", model, Some("opaque"), ""),
+        ] {
+            let context = Context {
+                system_prompt: None,
+                messages: vec![Message::assistant(AssistantMessage {
+                    api: api.to_string(),
+                    provider: source_provider.to_string(),
+                    model: source_model.to_string(),
+                    content: vec![ContentBlock::Thinking(ThinkingContent {
+                        thinking: "native-reasoning".to_string(),
+                        thinking_signature: signature.map(str::to_string),
+                    })],
+                    ..AssistantMessage::default()
+                })]
+                .into(),
+                tools: Vec::new().into(),
+            };
+            let body = provider
+                .build_request_json(&context, &StreamOptions::default())
+                .expect("Morse history request");
+            assert_eq!(body["messages"][0]["reasoning_content"], expected);
+            assert!(body.get("reasoning_effort").is_none());
+            if expected.is_empty() {
+                assert!(!body.to_string().contains("native-reasoning"));
+            }
+            assert!(!body.to_string().contains("opaque"));
+        }
+    }
+
+    #[test]
+    fn unrelated_transports_never_add_unsigned_reasoning_content() {
+        // The Morse hostname alone does not opt a custom transport into replay.
+        for name in ["openai", "custom", "openrouter"] {
+            let provider = OpenAIProvider::new("gpt-test")
+                .with_provider_name(name)
+                .with_base_url("https://inference.trymorse.ai/v1")
+                .with_reasoning(true);
+            let context = Context {
+                system_prompt: None,
+                messages: vec![Message::assistant(AssistantMessage {
+                    api: "openai-completions".to_string(),
+                    provider: name.to_string(),
+                    model: "gpt-test".to_string(),
+                    content: vec![ContentBlock::Thinking(ThinkingContent {
+                        thinking: "local display thought".to_string(),
+                        thinking_signature: None,
+                    })],
+                    ..AssistantMessage::default()
+                })]
+                .into(),
+                tools: vec![ToolDef {
+                    name: "read".to_string(),
+                    description: "Read".to_string(),
+                    parameters: json!({"type":"object"}),
+                }]
+                .into(),
+            };
+            let body = provider
+                .build_request_json(&context, &StreamOptions::default())
+                .expect("unrelated provider request");
+            assert!(body["messages"][0].get("reasoning_content").is_none());
+        }
     }
 
     #[test]
@@ -4266,6 +4659,114 @@ mod tests {
         let high_url = body(&ds_by_url, crate::model::ThinkingLevel::High);
         assert_eq!(high_url["thinking"]["type"], "enabled");
         assert_eq!(high_url["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn morse_preset_forwards_reasoning_effort_only_for_reasoning_models() {
+        let context = Context {
+            system_prompt: None,
+            messages: vec![Message::User(crate::model::UserMessage {
+                content: UserContent::Text("Solve it".to_string()),
+                timestamp: 0,
+            })]
+            .into(),
+            tools: Vec::<ToolDef>::new().into(),
+        };
+        let request = |provider: &OpenAIProvider, level| {
+            serde_json::to_value(provider.build_request(
+                &context,
+                &StreamOptions {
+                    thinking_level: Some(level),
+                    ..Default::default()
+                },
+            ))
+            .expect("serialize Morse request")
+        };
+
+        let morse = OpenAIProvider::new("moonshotai/kimi-k3.1-pro")
+            .with_provider_name("morse")
+            .with_base_url("https://inference.trymorse.ai/v1")
+            .with_reasoning(true);
+        for (level, expected_effort) in [
+            (ThinkingLevel::Off, Some("none")),
+            (ThinkingLevel::Minimal, Some("minimal")),
+            (ThinkingLevel::Low, Some("low")),
+            (ThinkingLevel::Medium, Some("medium")),
+            (ThinkingLevel::High, Some("high")),
+            (ThinkingLevel::XHigh, Some("xhigh")),
+            (ThinkingLevel::Max, Some("max")),
+        ] {
+            let body = request(&morse, level);
+            assert_eq!(
+                body.get("reasoning_effort")
+                    .and_then(serde_json::Value::as_str),
+                expected_effort,
+                "Morse must use the plain effort field at {level:?}"
+            );
+            assert!(body.get("thinking").is_none());
+            assert!(body.get("reasoning").is_none());
+        }
+
+        // Neither the hostname alone nor a provider preset can grant reasoning
+        // to an explicitly non-reasoning model.
+        let unrelated = OpenAIProvider::new("some-model")
+            .with_provider_name("custom")
+            .with_base_url("https://inference.trymorse.ai/v1")
+            .with_reasoning(true);
+        assert!(
+            request(&unrelated, ThinkingLevel::High)
+                .get("reasoning_effort")
+                .is_none()
+        );
+        let not_reasoning = OpenAIProvider::new("some-model")
+            .with_provider_name("morse")
+            .with_reasoning(false);
+        assert!(
+            request(&not_reasoning, ThinkingLevel::High)
+                .get("reasoning_effort")
+                .is_none()
+        );
+
+        // A configured provider/model capability opt-out wins over the preset.
+        let disabled = morse.with_compat(Some(CompatConfig {
+            supports_reasoning_effort: Some(false),
+            ..Default::default()
+        }));
+        assert!(
+            request(&disabled, ThinkingLevel::High)
+                .get("reasoning_effort")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn morse_off_effort_respects_explicit_compat_overrides() {
+        for (mapped, enabled, expected) in [
+            (None, None, None),
+            (Some("low"), None, Some("low")),
+            (Some("none"), None, Some("none")),
+            (Some("none"), Some(false), None),
+        ] {
+            let provider = OpenAIProvider::new("moonshotai/kimi-k3.1-pro")
+                .with_provider_name("morse")
+                .with_reasoning(true)
+                .with_compat(Some(CompatConfig {
+                    supports_reasoning_effort: enabled,
+                    thinking_level_map: Some(HashMap::from([(
+                        "off".to_string(),
+                        mapped.map(str::to_string),
+                    )])),
+                    ..Default::default()
+                }));
+            let body = openrouter_body(&provider, ThinkingLevel::Off);
+            assert_eq!(
+                body.get("reasoning_effort")
+                    .and_then(serde_json::Value::as_str),
+                expected
+            );
+            assert!(body.get("thinking").is_none());
+            assert!(body.get("reasoning").is_none());
+        }
     }
 
     #[test]
@@ -5581,6 +6082,220 @@ mod tests {
     }
 
     #[test]
+    fn morse_wire_error_finishes_without_done_and_withholds_staged_tools() {
+        use futures::FutureExt as _;
+
+        for (arguments, usage_on_error) in [(r#"{"path":"kept"}"#, false), ("{", true)] {
+            let usage = json!({
+                "prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15,
+                "prompt_tokens_details": {"cached_tokens": 5}, "cost": 0.125
+            });
+            let mut partial = json!({"choices": [{"delta": {
+                "content": "Partial answer",
+                "tool_calls": [{"index": 0, "id": "staged", "function": {
+                    "name": "write", "arguments": arguments
+                }}]
+            }}]});
+            let mut failure = json!({"error": {
+                "message": "The upstream model server failed.",
+                "type": "upstream_error", "param": null, "code": "upstream_error"
+            }});
+            if usage_on_error {
+                failure["usage"] = usage;
+            } else {
+                partial["usage"] = usage;
+            }
+            let body = format!(
+                "data: {partial}\n\ndata: {failure}\n\ndata: {{unread invalid tail}}\n\n"
+            );
+            // Never provide EOF: the documented error event itself must end
+            // the response, release the source, and ignore any buffered tail.
+            let source = stream::iter([Ok(body.into_bytes())]).chain(stream::pending());
+            let mut output = wire_stream(
+                source,
+                "morse-model".to_string(),
+                "openai-completions".to_string(),
+                "morse".to_string(),
+                false,
+                None,
+                None,
+            );
+            let events = output
+                .by_ref()
+                .collect::<Vec<_>>()
+                .now_or_never()
+                .expect("Morse failure must not wait for EOF or [DONE]")
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+                .expect("the upstream failure belongs in the terminal message");
+            let Some(StreamEvent::Done { reason, message }) = events.last() else {
+                panic!("Morse error lost its terminal message: {events:?}");
+            };
+            assert_eq!(*reason, StopReason::Error);
+            assert_eq!(message.stop_reason, StopReason::Error);
+            assert_eq!(
+                message.error_message.as_deref(),
+                Some("The upstream model server failed. (code: upstream_error)")
+            );
+            let diagnostic = message.error_message.as_deref().unwrap();
+            assert!(crate::error::is_retryable_error(diagnostic, None, None));
+            let summary = crate::error::ProviderErrorSummary::from_error_text(
+                Some(&message.provider),
+                diagnostic,
+            );
+            assert_eq!(summary.http_status, None);
+            assert_eq!(summary.kind, crate::error::ProviderErrorKind::ServerError);
+            assert!(summary.retryable);
+            assert!(message.content.iter().any(|block| {
+                matches!(block, ContentBlock::Text(text) if text.text == "Partial answer")
+            }));
+            assert!(!events.iter().any(|event| matches!(
+                event,
+                StreamEvent::ToolCallEnd { .. }
+            )));
+            assert_eq!(message.usage.input, 7);
+            assert_eq!(message.usage.cache_read, 5);
+            assert_eq!(message.usage.output, 3);
+            assert_eq!(message.usage.total_tokens, 15);
+            assert_eq!(message.usage.cost.total, 0.125);
+            assert!(output.next().now_or_never().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn morse_stream_error_settles_terminal_usage_without_done() {
+        for billed in [0.0, 0.25] {
+            let partial = json!({"choices": [{"delta": {"content": "Partial"}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 0,
+                    "total_tokens": 12, "cost": 0.5}});
+            let failure = json!({"error": {"message": "upstream failed", "code": "upstream_error"},
+                "usage": {"prompt_tokens": 12, "completion_tokens": 3,
+                    "total_tokens": 15, "cost": billed}});
+            let body = format!("data: {partial}\n\ndata: {failure}\n\n");
+            let (url, captured) = spawn_test_server(200, "text/event-stream", &body);
+            let budget = crate::cost::CostBudget::new(None, Some(1.0), 0.0).unwrap();
+            let provider = crate::provider::guard_with_cost_budget(
+                std::sync::Arc::new(
+                    OpenAIProvider::new("morse-model")
+                        .with_provider_name("morse")
+                        .with_base_url(url),
+                ),
+                budget.clone(),
+            );
+            let runtime = RuntimeBuilder::current_thread().build().unwrap();
+            runtime.block_on(async {
+                let context = Context::default();
+                let options = StreamOptions {
+                    api_key: Some("fixture-key".to_string()),
+                    ..Default::default()
+                };
+                let events = provider
+                    .stream(&context, &options)
+                    .await
+                    .unwrap()
+                    .collect::<Vec<_>>()
+                    .await;
+                let Some(Ok(StreamEvent::Done { reason, message })) = events.last() else {
+                    panic!("failed request lost its usage: {events:?}");
+                };
+                assert_eq!(*reason, StopReason::Error);
+                assert_eq!(message.usage.total_tokens, 15);
+                assert_eq!(message.usage.cost.total, billed);
+                assert!(message.usage.has_explicit_billing());
+                assert_eq!(budget.spent(), billed);
+                assert_eq!(budget.snapshot().pending, 0.0);
+                budget.admit().unwrap();
+            });
+            captured.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+    }
+
+    #[test]
+    fn morse_wire_success_still_requires_done_and_keeps_trailing_usage() {
+        use futures::FutureExt as _;
+
+        for has_done in [false, true] {
+            let reply = json!({"choices": [{"delta": {"content": "Whole answer"},
+                "finish_reason": "stop"}]});
+            let usage = json!({"choices": [], "usage": {
+                "prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15,
+                "cost": 0.125
+            }});
+            let mut body = format!("data: {reply}\n\ndata: {usage}\n\n");
+            if has_done {
+                body.push_str("data: [DONE]\n\n");
+            }
+            let events = wire_stream(
+                stream::iter([Ok(body.into_bytes())]),
+                "morse-model".to_string(),
+                "openai-completions".to_string(),
+                "morse".to_string(),
+                false,
+                None,
+                None,
+            )
+            .collect::<Vec<_>>()
+            .now_or_never()
+            .expect("fixture is ready");
+            if has_done {
+                let Some(Ok(StreamEvent::Done { reason, message })) = events.last() else {
+                    panic!("successful Morse reply lost its completion: {events:?}");
+                };
+                assert_eq!(*reason, StopReason::Stop);
+                assert_eq!(message.usage.total_tokens, 15);
+                assert_eq!(message.usage.cost.total, 0.125);
+            } else {
+                assert!(
+                    events
+                        .last()
+                        .unwrap()
+                        .as_ref()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("unexpected EOF")
+                );
+                assert!(!events.iter().any(|event| matches!(
+                    event,
+                    Ok(StreamEvent::Done { .. } | StreamEvent::Error { .. })
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn compatible_wire_error_keeps_trailing_usage_after_numeric_code() {
+        use futures::FutureExt as _;
+
+        let failure = json!({"error": {"message": " ", "code": 429}});
+        let usage = json!({"choices": [], "usage": {
+            "prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15, "cost": 0.125
+        }});
+        let body = format!("data: {failure}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
+        let events = wire_stream(
+            stream::iter([Ok(body.into_bytes())]).chain(stream::pending()),
+            "compatible-model".to_string(),
+            "openai-completions".to_string(),
+            "openrouter".to_string(),
+            false,
+            None,
+            None,
+        )
+        .collect::<Vec<_>>()
+        .now_or_never()
+        .expect("the sentinel must complete the response");
+        let Some(Ok(StreamEvent::Done { reason, message })) = events.last() else {
+            panic!("compatible error lost its terminal message: {events:?}");
+        };
+        assert_eq!(*reason, StopReason::Error);
+        assert_eq!(
+            message.error_message.as_deref(),
+            Some("OpenAI returned an error while streaming (code: 429)")
+        );
+        assert_eq!(message.usage.total_tokens, 15);
+        assert_eq!(message.usage.cost.total, 0.125);
+    }
+
+    #[test]
     fn stream_rejects_transport_eof_before_done_sentinel() {
         let body = [
             r#"data: {"choices":[{"delta":{"content":"partial"}}]}"#,
@@ -6126,6 +6841,320 @@ mod tests {
             value["max_completion_tokens"].is_null(),
             "max_completion_tokens should be absent by default"
         );
+    }
+
+    fn spawn_completion_test_response(
+        body: String,
+        declared_length: usize,
+        peer_may_close: bool,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("fixture listener");
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("fixture connection");
+            socket
+                .set_read_timeout(Some(Duration::from_millis(250)))
+                .expect("fixture read timeout");
+            socket
+                .set_write_timeout(Some(Duration::from_secs(30)))
+                .expect("fixture write timeout");
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            loop {
+                match socket.read(&mut buffer) {
+                    Ok(0) => panic!("client closed before the request completed"),
+                    Ok(count) => {
+                        request.extend_from_slice(&buffer[..count]);
+                        if let Some(boundary) =
+                            request.windows(4).position(|bytes| bytes == b"\r\n\r\n")
+                        {
+                            let headers =
+                                parse_headers(&String::from_utf8_lossy(&request[..boundary]));
+                            let length = headers
+                                .get("content-length")
+                                .and_then(|length| length.parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if request.len() >= boundary + 4 + length {
+                                break;
+                            }
+                        }
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "fixture timed out waiting for completion request"
+                        );
+                    }
+                    Err(err) => panic!("fixture request read failed: {err}"),
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {declared_length}\r\nConnection: close\r\n\r\n{body}"
+            );
+            if let Err(error) = socket.write_all(response.as_bytes()) {
+                assert!(
+                    peer_may_close
+                        && matches!(
+                            error.kind(),
+                            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                        ),
+                    "unexpected fixture write failure: {error}"
+                );
+            }
+        });
+        (format!("http://{address}/v1/chat/completions"), server)
+    }
+
+    #[test]
+    fn compat_non_streaming_uses_json_transport_and_preserves_tool_usage() {
+        for content_type in [
+            "application/json; charset=utf-8",
+            "application/vnd.api+json",
+        ] {
+            let body = json!({
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "Searching now.",
+                        "tool_calls": [{
+                            "id": "search-1", "type": "function",
+                            "function": {"name": "search", "arguments": "{\"query\":\"Rust\"}"}
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+            });
+            let (base_url, rx) = spawn_test_server(200, content_type, &body.to_string());
+            let provider = OpenAIProvider::new("json-only-model")
+                .with_base_url(base_url)
+                .with_compat(Some(CompatConfig {
+                    supports_streaming: Some(false),
+                    supports_usage_in_streaming: Some(false),
+                    ..Default::default()
+                }));
+            let context = context_with_tools();
+            let options = StreamOptions {
+                api_key: Some("fixture-api-key".to_string()),
+                ..default_stream_options()
+            };
+            let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+            let events = runtime.block_on(async {
+                provider
+                    .stream(&context, &options)
+                    .await
+                    .expect("JSON response accepted")
+                    .collect::<Vec<_>>()
+                    .await
+            });
+            let events = events
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+                .expect("complete JSON response");
+            assert!(matches!(events.first(), Some(StreamEvent::Start { .. })));
+            let Some(StreamEvent::Done { reason, message }) = events.last() else {
+                panic!("JSON response never completed");
+            };
+            assert_eq!(*reason, StopReason::ToolUse);
+            assert_eq!(message.usage.input, 10);
+            assert_eq!(message.usage.output, 5);
+            assert!(matches!(message.content.as_slice(),
+                [ContentBlock::Text(text), ContentBlock::ToolCall(call)]
+                    if text.text == "Searching now."
+                        && call.id == "search-1"
+                        && call.arguments == json!({"query": "Rust"})));
+            let request = rx.recv_timeout(Duration::from_secs(5)).expect("request");
+            assert_eq!(
+                request.headers.get("accept").map(String::as_str),
+                Some("application/json")
+            );
+            let request: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+            assert_eq!(request["stream"], false);
+            assert!(request.get("stream_options").is_none());
+            assert!(request["tools"].is_array());
+        }
+    }
+
+    #[test]
+    fn compat_non_streaming_does_not_publish_tools_from_incomplete_or_oversized_json() {
+        let complete = json!({
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "tool_calls": [{
+                    "id": "unsafe-prefix", "type": "function",
+                    "function": {"name": "search", "arguments": "{}"}
+                }]},
+                "finish_reason": "tool_calls"
+            }]
+        });
+        let mut truncated = complete.to_string();
+        truncated.pop();
+        let mut oversized = complete;
+        oversized["padding"] = json!("x".repeat(8 * 1024 * 1024));
+        for body in [truncated, oversized.to_string()] {
+            let length = body.len();
+            let (base_url, server) =
+                spawn_completion_test_response(body, length, length > 8 * 1024 * 1024);
+            let provider = OpenAIProvider::new("json-only-model")
+                .with_base_url(base_url)
+                .with_compat(Some(CompatConfig {
+                    supports_streaming: Some(false),
+                    ..Default::default()
+                }));
+            let context = context_with_tools();
+            let options = StreamOptions {
+                api_key: Some("fixture-api-key".to_string()),
+                ..default_stream_options()
+            };
+            let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+            let events = runtime.block_on(async {
+                provider
+                    .stream(&context, &options)
+                    .await
+                    .expect("HTTP response accepted")
+                    .collect::<Vec<_>>()
+                    .await
+            });
+            server.join().expect("fixture server");
+            assert!(events.iter().any(std::result::Result::is_err));
+            assert!(!events.iter().any(|event| matches!(
+                event,
+                Ok(StreamEvent::ToolCallEnd { .. } | StreamEvent::Done { .. })
+            )));
+        }
+    }
+
+    #[test]
+    fn compat_non_streaming_audio_uses_normal_completion_billing() {
+        let provider = audio_test_provider().with_compat(Some(CompatConfig {
+            supports_streaming: Some(false),
+            ..Default::default()
+        }));
+        let context = audio_test_context(vec![audio_test_media("YQ==", "audio/wav")]);
+        let body = provider
+            .build_request_json(&context, &default_stream_options())
+            .expect("non-streaming audio body");
+        assert_eq!(body["stream"], false);
+        assert!(body.get("stream_options").is_none());
+        assert!(
+            provider
+                .validate_audio_request(&body)
+                .expect("priced audio")
+        );
+
+        let mut rewritten = body;
+        rewritten["stream"] = json!(true);
+        assert!(provider.validate_response_mode(&rewritten).is_err());
+        rewritten["stream"] = json!(false);
+        rewritten["stream_options"] = json!({"include_usage": true});
+        assert!(provider.validate_response_mode(&rewritten).is_err());
+    }
+
+    #[test]
+    fn compat_non_streaming_requires_complete_http_body_before_tool_publication() {
+        let body = json!({"choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "tool_calls": [{
+                "id": "truncated-http", "type": "function",
+                "function": {"name": "search", "arguments": "{}"}
+            }]},
+            "finish_reason": "tool_calls"
+        }]})
+        .to_string();
+        // The JSON itself is valid. The declared HTTP body is incomplete,
+        // so a parser that ignores transport framing would authorize tools.
+        let declared_length = body.len() + 1;
+        let (base_url, server) = spawn_completion_test_response(body, declared_length, false);
+        let provider = OpenAIProvider::new("json-only-model")
+            .with_base_url(base_url)
+            .with_compat(Some(CompatConfig {
+                supports_streaming: Some(false),
+                ..Default::default()
+            }));
+        let context = context_with_tools();
+        let options = StreamOptions {
+            api_key: Some("fixture-api-key".to_string()),
+            ..default_stream_options()
+        };
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        let events = runtime.block_on(async {
+            provider
+                .stream(&context, &options)
+                .await
+                .expect("response headers")
+                .collect::<Vec<_>>()
+                .await
+        });
+        server.join().expect("fixture server");
+        assert!(events.iter().any(std::result::Result::is_err));
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            Ok(StreamEvent::ToolCallEnd { .. } | StreamEvent::Done { .. })
+        )));
+    }
+
+    #[test]
+    fn compat_non_streaming_audio_drop_preserves_the_billing_fence() {
+        for read_first_event in [false, true] {
+            let body = json!({
+                "choices": [{"index": 0, "message": {
+                    "role": "assistant", "content": "Heard the audio."
+                }, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1,
+                    "total_tokens": 2, "cost": 0.125}
+            });
+            let body = body.to_string();
+            let length = body.len();
+            let (base_url, server) = spawn_completion_test_response(body, length, true);
+            let budget = crate::cost::CostBudget::new(None, Some(1.0), 0.0).unwrap();
+            let provider = crate::provider::guard_with_cost_budget(
+                std::sync::Arc::new(audio_test_provider().with_base_url(base_url).with_compat(
+                    Some(CompatConfig {
+                        supports_streaming: Some(false),
+                        ..Default::default()
+                    }),
+                )),
+                budget.clone(),
+            );
+            let context = audio_test_context(vec![audio_test_media("YQ==", "audio/wav")]);
+            let options = StreamOptions {
+                api_key: Some("fixture-api-key".to_string()),
+                ..default_stream_options()
+            };
+            let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+            runtime.block_on(async {
+                let mut events = provider.stream(&context, &options).await.unwrap();
+                if read_first_event {
+                    assert!(matches!(
+                        events.next().await,
+                        Some(Ok(StreamEvent::Start { .. }))
+                    ));
+                }
+                drop(events);
+            });
+            server.join().expect("fixture server");
+            if read_first_event {
+                assert!(
+                    (budget.spent() - 0.125).abs() < f64::EPSILON,
+                    "the complete JSON bill must survive dropping before public Done"
+                );
+                assert!(budget.admit().is_ok());
+            } else {
+                assert!(
+                    budget.admit().is_err(),
+                    "dropping an accepted audio response before its first poll leaves billing unknown"
+                );
+            }
+        }
     }
 
     #[test]

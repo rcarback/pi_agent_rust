@@ -2,6 +2,20 @@
 
 Pi loads available models from a built-in registry and an optional user-defined `models.json`.
 
+## Updating an active model
+
+A catalog refresh updates available choices while the active provider keeps its
+installed configuration. Reselect the same provider/model to apply changed
+endpoints, compatibility settings, model limits, or configured credential
+fallbacks. These settings move together with the provider instance; a failed
+selection save leaves the previous runtime configuration in place. Normal
+account credential refresh still resolves against the installed configuration.
+
+RPC `get_state` describes the installed model, while `get_available_models`
+reports the current catalog. Retaining the last installed model in state does
+not restore a removed extension registration's authority for requests or
+selection.
+
 ## Planning model in the default terminal
 
 The default terminal can use a dedicated planning model while keeping the model
@@ -80,13 +94,16 @@ Inference requests still resolve the current account's credential, while only
 the opt-in saved model list can remain stale. Hand-authored `models.json` remains
 authoritative.
 
-Each generated model row contains its `id` and may contain `reasoningLevels`, a
-non-empty list of at most seven distinct canonical thinking tiers. Discovery
-reads `supported_reasoning_levels` from the model row or its `metadata` object
-(metadata takes precedence), accepting tier strings or objects with an `effort`
-string. `none` becomes `off`; unknown values are ignored. Empty, malformed,
-unknown-only, or oversized advertisements leave existing capabilities unchanged.
-Conflicting advertisements for the same normalized model ID are also ignored.
+Each generated model row contains its `id` and may contain `reasoningLevels`,
+normally a non-empty list of at most seven distinct canonical thinking tiers.
+Discovery reads `supported_reasoning_levels` from the model row or its `metadata`
+object (metadata takes precedence), accepting tier strings or objects with an
+`effort` string. `none` becomes `off`; unknown values are ignored. Empty, malformed,
+unknown-only, or oversized advertisements leave existing capabilities unchanged
+for these providers. Morse's explicit empty effort list has a separate meaning:
+fixed reasoning is saved as an empty `reasoningLevels` with
+`reasoningRequired: true`; a nonreasoning model is saved with only `off`. Conflicting advertisements
+for the same normalized model ID are ignored.
 
 Usable tiers update thinking choices and request encoding while preserving
 bundled context limits, pricing, input types, and other model metadata. Unsupported
@@ -333,6 +350,44 @@ Implementation: `src/providers/openai_deepseek.rs`, integrated by
 and source-reviewed; DSR execution was unavailable in the implementation
 environment, so a passing quality gate is not claimed.
 
+## Morse
+
+Run `pi --fetch-models morse --refresh-models` to list the public catalog.
+With `MORSE_API_KEY` configured, the same command lists models available to
+your account. Select a returned ID with `pi --provider morse --model <id>`.
+Inference uses the API key. [Morse model catalog](https://trymorse.ai/inference/docs/models)
+
+To use the discovered models' capabilities in subsequent sessions, persist the
+catalog:
+
+```bash
+pi --fetch-models morse --refresh-models --persist-models
+```
+
+The generated catalog retains chat models' text/image input support, context
+and output limits, tool availability, and advertised reasoning efforts. Morse
+can serve a model at several privacy tiers with different capabilities. Pi uses
+the smallest advertised token limits and input types supported across those
+tiers, since a model selection does not pin a particular tier. Explicit
+`models.json` settings remain authoritative over discovered capabilities.
+Discovered output limits reduce the default request budget when necessary, but
+do not raise it above the preset's 16,384 tokens: Morse reserves credit for the
+requested output budget. Set a model's `maxTokens` explicitly in `models.json`
+to opt into a larger budget supported by that model and route.
+
+An explicit empty `reasoning_efforts` list with `always_reasons: true` means the
+model always reasons and has no adjustable effort. Pi shows `fixed (always on)`
+in thinking commands and `fixed` in terminal badges, omits `reasoning_effort`,
+and rejects attempts to change or disable that reasoning. An empty list without
+`always_reasons: true` identifies a nonreasoning model. Missing or malformed
+metadata leaves existing capabilities unchanged.
+[Morse reasoning capabilities](https://trymorse.ai/inference/docs/api/models)
+
+For models that advertise `none` as a selectable effort, thinking `off` sends
+`reasoning_effort: "none"`; omitting the field would select the model's default.
+Assistant reasoning is retained across tool continuations only when it belongs
+to the same provider, API, and model, including models with fixed reasoning.
+
 ## Bundled Provider Registry
 
 The canonical list of bundled providers, aliases, auth environment keys, and
@@ -386,6 +441,7 @@ onboarding modes, generated from `PROVIDER_METADATA` in
 | `lucidquery` | LucidQuery | - | `LUCIDQUERY_API_KEY` | openai-compatible preset |
 | `moark` | Moark | - | `MOARK_API_KEY` | openai-compatible preset |
 | `morph` | Morph | - | `MORPH_API_KEY` | openai-compatible preset |
+| `morse` | Morse | - | `MORSE_API_KEY` | openai-compatible preset |
 | `nano-gpt` | NanoGPT | nanogpt | `NANO_GPT_API_KEY` | openai-compatible preset |
 | `nova` | Nova | - | `NOVA_API_KEY` | openai-compatible preset |
 | `novita-ai` | Novita AI | novita | `NOVITA_API_KEY` | openai-compatible preset |

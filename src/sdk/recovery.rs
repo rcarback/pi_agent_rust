@@ -35,7 +35,8 @@ fn fence_session_persistence<T>(
 }
 
 /// One logical SDK call owns its terminal event, not any provider attempt.
-/// In particular, the raw AgentEnd precedes AgentSession's persistence step.
+/// Retries and recovery belong to the outer SDK turn even after each native
+/// attempt has persisted its own result.
 struct LogicalTurn {
     output: EventCallback,
     state: Arc<Mutex<LogicalTurnState>>,
@@ -669,16 +670,21 @@ impl AgentSessionHandle {
 
     async fn await_retry_backoff(delay_ms: u32, abort_signal: &AbortSignal) -> bool {
         const POLL: Duration = Duration::from_millis(25);
+        let owner = crate::agent_cx::AgentCx::for_current_or_request();
+        let time = owner.time();
         let deadline = Instant::now() + Duration::from_millis(u64::from(delay_ms));
         loop {
-            if abort_signal.is_aborted() {
+            // Every public entrypoint supplies a signal, including plain
+            // prompt(). That signal must not replace the request owner's
+            // cancellation or budget while recovery waits to retry.
+            if owner.checkpoint().is_err() || abort_signal.is_aborted() {
                 return false;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return true;
             }
-            asupersync::time::sleep(asupersync::time::wall_now(), POLL.min(remaining)).await;
+            time.sleep(POLL.min(remaining)).await;
         }
     }
 
@@ -1058,6 +1064,7 @@ impl SessionTransport {
                     .await?;
                 Ok(SessionPromptResult::RpcEvents(events))
             }
+            Self::Closed { .. } => Err(Error::session("Session transport is closed")),
         }
     }
 
@@ -1094,16 +1101,17 @@ impl SessionTransport {
                     .await?;
                 Ok(SessionPromptResult::RpcEvents(events))
             }
+            Self::Closed { .. } => Err(Error::session("Session transport is closed")),
         }
     }
 }
 
 impl RpcControlHandle {
-    /// Answer an extension's UI request while an RPC prompt is still streaming.
+    /// Answer an extension's UI request during an RPC prompt or session hook.
     ///
-    /// Clone the control handle before starting the prompt, then use it from
-    /// the live event callback or a separate UI thread. The prompt remains the
-    /// only stdout reader. Echo the exact request ID and `requestGeneration`
+    /// Clone the control handle before starting the operation, then use it from
+    /// its live event callback or a separate UI thread. The active operation
+    /// remains the only stdout reader. Echo the exact request ID and `requestGeneration`
     /// from the response-bearing `extension_ui_request`; this method neither
     /// selects a default answer nor substitutes the current generation.
     ///
@@ -1137,8 +1145,9 @@ impl RpcControlHandle {
         self.send("extension_ui_response", payload)
     }
 
-    /// Answer or dismiss a live `ask_request` without borrowing the prompt's
-    /// stdout reader. This also supports host permission cards that use `ask`.
+    /// Answer or dismiss a live `ask_request` without borrowing the active
+    /// operation's stdout reader. This also supports session hooks and host
+    /// permission cards that use `ask`.
     ///
     /// Answers retain their exact question IDs, selected labels and free text.
     /// Explicit dismissal takes precedence and sends no stale answers. No

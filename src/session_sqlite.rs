@@ -172,7 +172,6 @@ fn open_sqlite_connection_read_only(path: &Path) -> Result<SqliteConnection> {
     ensure_regular_sqlite_artifact_if_present(path)?;
     crate::session::ensure_session_file_readable(path).map_err(|err| Error::Io(Box::new(err)))?;
     if opened_sidecar_is_read_only(path)? {
-        let _uses_wal = sqlite_database_uses_wal(path)?;
         return open_read_only_snapshot(path);
     }
     let all_sidecars_exist = ensure_preexisting_sqlite_sidecar_access(path, false)?;
@@ -215,8 +214,10 @@ fn opened_sidecar_is_read_only(path: &Path) -> Result<bool> {
 /// ("recovery in progress"), so the copy is opened read-write; callers only
 /// read through it and it is discarded with the connection. Retain the
 /// rollback journal too: omitting it could expose pages whose transaction
-/// still requires recovery. Copying these files does not establish a coherent
-/// snapshot of a concurrently modified source.
+/// still requires recovery. Hold an existing Pi writer lock shared during
+/// copying. External writers and archives without a lock also get a check
+/// for observed file changes; this is not an engine transaction against an
+/// uncooperative writer.
 fn open_read_only_snapshot(path: &Path) -> Result<SqliteConnection> {
     // Check even the companions that the private connection reconstructs.
     // An early read-only WAL/SHM match must not bypass the source family's
@@ -241,23 +242,159 @@ fn open_read_only_snapshot(path: &Path) -> Result<SqliteConnection> {
         ))
     })?;
     let copy = snapshot.path().join(name);
-    for suffix in ["-wal-cert-head", "-wal-cert", "-wal", "-journal", ""] {
-        let source = append_sidecar_suffix(path, suffix);
-        if !suffix.is_empty() && !ensure_regular_sqlite_artifact_if_present(&source)? {
-            continue;
-        }
-        let mut reader = crate::session::open_existing_session_file_for_read(&source)?;
-        let mut writer = std::fs::File::create_new(append_sidecar_suffix(&copy, suffix))
-            .map_err(|err| Error::Io(Box::new(err)))?;
-        std::io::copy(&mut reader, &mut writer).map_err(|err| {
-            Error::session(format!("Failed to snapshot {}: {err}", source.display()))
-        })?;
-    }
+    copy_sqlite_snapshot(path, &copy)?;
+    // Validate exactly the bytes the engine will use, including after a
+    // name replacement between the initial access checks and capture.
+    sqlite_database_uses_wal(&copy)?;
     let conn = map_sqlite_result(SqliteConnection::open_read_write(&copy))?;
     Ok(SqliteConnection {
         _snapshot: Some(snapshot),
         ..conn
     })
+}
+
+const SNAPSHOT_FILES: [&str; 5] = ["-wal-cert-head", "-wal-cert", "-wal", "-journal", ""];
+
+#[derive(PartialEq, Eq)]
+struct SnapshotFileStamp {
+    identity: crate::file_identity::FileIdentity,
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+impl SnapshotFileStamp {
+    fn at(path: &Path) -> Result<Option<Self>> {
+        if !ensure_regular_sqlite_artifact_if_present(path)? {
+            return Ok(None);
+        }
+        let metadata = std::fs::symlink_metadata(path)?;
+        Ok(Some(Self {
+            identity: crate::file_identity::FileIdentity::of_path_nofollow(path)?,
+            len: metadata.len(),
+            modified: metadata.modified()?,
+            #[cfg(unix)]
+            changed: {
+                use std::os::unix::fs::MetadataExt as _;
+                (metadata.ctime(), metadata.ctime_nsec())
+            },
+        }))
+    }
+}
+
+fn snapshot_changed(path: &Path) -> Error {
+    Error::session(format!(
+        "SQLite snapshot source changed during capture: {}. Retry the read.",
+        path.display()
+    ))
+}
+
+struct SnapshotSource {
+    path: PathBuf,
+    target: PathBuf,
+    stamp: Option<SnapshotFileStamp>,
+}
+
+fn snapshot_sources(path: &Path, copy: &Path) -> Result<Vec<SnapshotSource>> {
+    SNAPSHOT_FILES
+        .iter()
+        .map(|suffix| {
+            let source = append_sidecar_suffix(path, suffix);
+            let stamp = SnapshotFileStamp::at(&source)?;
+            if suffix.is_empty() && stamp.is_none() {
+                return Err(snapshot_changed(&source));
+            }
+            Ok(SnapshotSource {
+                path: source,
+                target: append_sidecar_suffix(copy, suffix),
+                stamp,
+            })
+        })
+        .collect()
+}
+
+fn copy_sqlite_snapshot(path: &Path, copy: &Path) -> Result<()> {
+    let lock_path = crate::session::session_persistence_lock_path(path);
+    let lock_stamp = SnapshotFileStamp::at(&lock_path)?;
+    let _reader_lease = if let Some(stamp) = &lock_stamp {
+        match crate::session::open_existing_session_file_for_read(&lock_path) {
+            Ok(file) => {
+                if crate::file_identity::FileIdentity::of_open_file(&file)? != stamp.identity {
+                    return Err(snapshot_changed(&lock_path));
+                }
+                fs4::FileExt::try_lock_shared(&file).map_err(|err| {
+                    Error::session(format!(
+                        "Cannot acquire read lock for SQLite snapshot {}: {err}. Retry the read.",
+                        path.display()
+                    ))
+                })?;
+                Some(file)
+            }
+            // A copied archive may include another user's private lock. The
+            // database and its readable sidecars remain eligible for verified copy.
+            Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::PermissionDenied => None,
+            Err(err) => return Err(err),
+        }
+    } else {
+        None
+    };
+
+    // Take the complete inventory before copying any one member. In
+    // particular, a checkpoint can replace the WAL and database as a pair.
+    let sources = snapshot_sources(path, copy)?;
+    for source in &sources {
+        if let Some(stamp) = &source.stamp {
+            let reader = crate::session::open_existing_session_file_for_read(&source.path)?;
+            if crate::file_identity::FileIdentity::of_open_file(&reader)? != stamp.identity {
+                return Err(snapshot_changed(&source.path));
+            }
+            let mut writer = std::fs::File::create_new(&source.target)?;
+            if std::io::copy(&mut reader.take(stamp.len), &mut writer)? != stamp.len {
+                return Err(snapshot_changed(&source.path));
+            }
+        }
+    }
+    verify_sqlite_snapshot(&sources)?;
+    if SnapshotFileStamp::at(&lock_path)? != lock_stamp {
+        return Err(snapshot_changed(&lock_path));
+    }
+    Ok(())
+}
+
+fn verify_sqlite_snapshot(sources: &[SnapshotSource]) -> Result<()> {
+    // Compare bytes as well as metadata. Filesystems may report equal
+    // modification times for different, same-length writes. Fixed lengths
+    // also bound this pass if a WAL continues to grow.
+    let mut source_bytes = vec![0; 64 * 1024];
+    let mut copied_bytes = vec![0; source_bytes.len()];
+    for source in sources {
+        if let Some(stamp) = &source.stamp {
+            let mut reader = crate::session::open_existing_session_file_for_read(&source.path)?;
+            if crate::file_identity::FileIdentity::of_open_file(&reader)? != stamp.identity {
+                return Err(snapshot_changed(&source.path));
+            }
+            let mut copy = std::fs::File::open(&source.target)?;
+            let mut remaining = stamp.len;
+            while remaining > 0 {
+                let n = usize::try_from(remaining)
+                    .unwrap_or(usize::MAX)
+                    .min(source_bytes.len());
+                reader.read_exact(&mut source_bytes[..n])?;
+                copy.read_exact(&mut copied_bytes[..n])?;
+                if source_bytes[..n] != copied_bytes[..n] {
+                    return Err(snapshot_changed(&source.path));
+                }
+                remaining -= n as u64;
+            }
+        }
+    }
+    for source in sources {
+        if SnapshotFileStamp::at(&source.path)? != source.stamp {
+            return Err(snapshot_changed(&source.path));
+        }
+    }
+    Ok(())
 }
 
 fn sqlite_database_uses_wal(path: &Path) -> Result<bool> {
@@ -454,7 +591,12 @@ fn ensure_private_sqlite_permissions(path: &Path) -> Result<()> {
 }
 
 fn read_stored_entries(conn: &SqliteConnection) -> Result<Vec<SessionEntry>> {
-    entry_io::read_entries(conn)
+    let mut entries = entry_io::read_entries(conn)?;
+    if entries.iter().any(|entry| entry.base_id().is_none()) {
+        // Reconcile the persisted prefix using the same IDs that resume exposes.
+        crate::session::normalize_loaded_entry_ids(&mut entries);
+    }
+    Ok(entries)
 }
 
 fn read_all_entries(conn: &SqliteConnection) -> Result<Vec<SessionEntry>> {
@@ -496,7 +638,20 @@ fn compute_message_count_and_name(entries: &[SessionEntry]) -> (u64, Option<Stri
     (message_count, name)
 }
 
-fn read_latest_workdir_binding(conn: &SqliteConnection) -> Result<Option<SessionEntry>> {
+#[derive(Default)]
+struct HistoryMetadata {
+    message_count: u64,
+    name: Option<String>,
+    binding: Option<SessionEntry>,
+}
+
+/// Reconstruct missing discovery fields in sequence order, inside the caller's
+/// read transaction. Attachment bytes are only needed when opening the session.
+fn read_history_metadata(
+    conn: &SqliteConnection,
+    need_name: bool,
+    need_binding: bool,
+) -> Result<HistoryMetadata> {
     #[derive(serde::Deserialize)]
     struct EntryKind {
         #[serde(rename = "type")]
@@ -505,9 +660,22 @@ fn read_latest_workdir_binding(conn: &SqliteConnection) -> Result<Option<Session
         custom_type: Option<String>,
     }
 
-    let mut binding = None;
+    #[derive(serde::Deserialize)]
+    struct EntryName {
+        name: Option<String>,
+    }
+
+    let mut metadata = HistoryMetadata::default();
     entry_io::visit_entry_json(conn, |json| {
         let kind: EntryKind = parse_sqlite_json("session entry metadata", json)?;
+        if kind.kind == "message" {
+            metadata.message_count += 1;
+        } else if need_name && kind.kind == "session_info" {
+            let entry: EntryName = parse_sqlite_json("session name entry", json)?;
+            if entry.name.is_some() {
+                metadata.name = entry.name;
+            }
+        }
         if kind.kind == "custom" && kind.custom_type.is_none() {
             return Err(Error::session(
                 "PI_SESSION_WORKDIR_SOURCE_INVALID: custom entry is missing its type",
@@ -523,11 +691,13 @@ fn read_latest_workdir_binding(conn: &SqliteConnection) -> Result<Option<Session
                     "PI_SESSION_WORKDIR_BINDING_INVALID: workdir metadata is not a custom entry",
                 ));
             }
-            binding = Some(parse_sqlite_json("session workdir metadata", json)?);
+            if need_binding {
+                metadata.binding = Some(parse_sqlite_json("session workdir metadata", json)?);
+            }
         }
         Ok(())
     })?;
-    Ok(binding)
+    Ok(metadata)
 }
 
 struct ReconciledEntries {
@@ -634,6 +804,45 @@ fn insert_entry_jsons(
     batch.finish()
 }
 
+/// The write transaction has already validated the persisted prefix, including
+/// referenced attachments. Only legacy rows that need migration are updated.
+fn checkpoint_existing_entries(conn: &SqliteConnection, prefix: &[SessionEntry]) -> Result<()> {
+    if prefix.is_empty() {
+        return Ok(());
+    }
+    let mut entries = prefix.iter().enumerate();
+    let mut encoder = attachments::EntryEncoder::new(conn);
+    entry_io::visit_entry_json(conn, |json| {
+        // The paged reader enforces contiguous, one-based sequence numbers.
+        let (index, entry) = entries
+            .next()
+            .ok_or_else(|| Error::session("SQLite checkpoint found an unexpected entry"))?;
+        let id = entry
+            .base_id()
+            .ok_or_else(|| Error::session("SQLite checkpoint entry is missing its ID"))?;
+        if let Some(updated) = encoder.migrate_existing(json, id)? {
+            let seq = i64::try_from(index + 1)
+                .map_err(|_| Error::session("SQLite session sequence overflow"))?;
+            let changed = map_sqlite_result(conn.execute_sync(
+                "UPDATE pi_session_entries SET json = ?1 WHERE seq = ?2",
+                &[SqliteValue::from(updated), SqliteValue::from(seq)],
+            ))?;
+            if changed != 1 {
+                return Err(Error::session(
+                    "SQLite checkpoint failed to update an entry",
+                ));
+            }
+        }
+        Ok(())
+    })?;
+    if entries.len() != 0 {
+        return Err(Error::session(
+            "SQLite checkpoint is missing persisted entries",
+        ));
+    }
+    Ok(())
+}
+
 fn write_session_meta(conn: &SqliteConnection, entries: &[SessionEntry]) -> Result<()> {
     let (message_count, name) = compute_message_count_and_name(entries);
     // Keep an explicit cached absence distinct from a missing cache row, and
@@ -716,6 +925,7 @@ pub async fn load_session(path: &Path) -> Result<(SessionHeader, Vec<SessionEntr
             .ok_or_else(|| Error::session("SQLite session missing header row"))?;
 
         let entries = read_all_entries(&conn)?;
+        crate::session::validate_loaded_session_entry_graph(&entries)?;
         snapshot.finish()?;
 
         Ok((header, entries))
@@ -776,21 +986,13 @@ pub async fn load_session_meta(path: &Path) -> Result<SqliteSessionMeta> {
             name = legacy_name;
             name_cached = true;
         }
-        if message_count.is_none() || !name_cached {
-            let entries = read_all_entries(&conn)?;
-            let (fallback_message_count, fallback_name) = compute_message_count_and_name(&entries);
-            if message_count.is_none() {
-                message_count = Some(fallback_message_count);
-            }
+        if message_count.is_none() || !name_cached || binding.is_none() {
+            let history = read_history_metadata(&conn, !name_cached, binding.is_none())?;
+            message_count.get_or_insert(history.message_count);
             if !name_cached {
-                name = fallback_name;
+                name = history.name;
             }
-            if binding.is_none() {
-                binding = Some(crate::session_workdir::latest_workdir_binding(&entries).cloned());
-            }
-        }
-        if binding.is_none() {
-            binding = Some(read_latest_workdir_binding(&conn)?);
+            binding.get_or_insert(history.binding);
         }
 
         let binding = binding.flatten().into_iter().collect::<Vec<_>>();
@@ -927,6 +1129,155 @@ mod tests {
             name,
             source: None,
         })
+    }
+
+    // Write raw rows so the writer's graph checks cannot repair or reject
+    // the historical/corrupt states the reader needs to handle.
+    fn seed_sqlite_history(path: &Path, entries: &[SessionEntry]) -> Result<SessionHeader> {
+        let header = SessionHeader::default();
+        with_write_connection(path, |conn| {
+            map_sqlite_result(conn.execute_raw(INIT_SQL))?;
+            map_sqlite_result(conn.execute_sync(
+                "INSERT INTO pi_session_header (id,json) VALUES (?1,?2)",
+                &[
+                    SqliteValue::from(header.id.clone()),
+                    SqliteValue::from(serde_json::to_string(&header)?),
+                ],
+            ))?;
+            insert_entry_jsons(conn, entries.iter().map(entry_io::encode_entry), 0)
+        })?;
+        Ok(header)
+    }
+
+    #[test]
+    fn full_save_preserves_untouched_rows_and_migrates_idless_rows_without_field_loss() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("forward-compatible.sqlite");
+        let original = message_entry_with_id("first", "original message");
+        let legacy = message_entry_with_id("temporary", "legacy message");
+        seed_sqlite_history(&path, &[original.clone(), legacy.clone()]).expect("seed session");
+        let mut original_json = serde_json::to_value(&original).expect("serialize fixture");
+        original_json["producer"] = serde_json::json!({"version": 8});
+        original_json["message"]["annotations"] = serde_json::json!(["original note"]);
+        let raw = serde_json::to_string_pretty(&original_json).expect("format stored row");
+        let mut legacy_json = serde_json::to_value(&legacy).expect("serialize fixture");
+        legacy_json
+            .as_object_mut()
+            .expect("entry object")
+            .remove("id");
+        legacy_json["message"]["annotations"] = serde_json::json!(["legacy note"]);
+        with_write_connection(&path, |conn| {
+            for (seq, json) in [
+                (1_i64, raw.clone()),
+                (2, serde_json::to_string(&legacy_json)?),
+            ] {
+                map_sqlite_result(conn.execute_sync(
+                    "UPDATE pi_session_entries SET json = ?1 WHERE seq = ?2",
+                    &[SqliteValue::from(json), SqliteValue::from(seq)],
+                ))?;
+            }
+            Ok(())
+        })
+        .expect("seed historical rows");
+        let legacy_id = futures::executor::block_on(async {
+            let (header, mut entries) = load_session(&path).await?;
+            let legacy_id = entries[1].base_id().expect("normalized ID").clone();
+            let mut next = message_entry_with_id("next", "reply");
+            next.base_mut().parent_id = Some(legacy_id.clone());
+            entries.push(next);
+            save_session(&path, &header, &entries, false).await?;
+            let (_, saved) = load_session(&path).await?;
+            assert_eq!(saved.len(), 3);
+            assert_eq!(saved[1].base_id(), Some(&legacy_id));
+            assert_eq!(saved[2].base_id().map(String::as_str), Some("next"));
+            Ok::<_, Error>(legacy_id)
+        })
+        .expect("checkpoint with a new message");
+        with_write_connection(&path, |conn| {
+            let rows = map_sqlite_result(
+                conn.query_sync("SELECT json FROM pi_session_entries ORDER BY seq", &[]),
+            )?;
+            assert_eq!(row_get_string(&rows[0], 0, "json")?, raw);
+            let migrated: serde_json::Value =
+                serde_json::from_str(&row_get_string(&rows[1], 0, "json")?)?;
+            legacy_json["id"] = serde_json::Value::String(legacy_id);
+            assert_eq!(migrated, legacy_json);
+            Ok(())
+        })
+        .expect("preserve original bytes and legacy extension fields");
+    }
+
+    #[test]
+    fn sqlite_resume_rejects_ambiguous_ids_and_cycles_before_replay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = message_entry_with_id("root", "first");
+        let duplicate = message_entry_with_id("root", "second");
+        let mut cyclic = message_entry_with_id("child", "cyclic");
+        cyclic.base_mut().parent_id = Some("child".to_string());
+        for (name, entry, expected) in [
+            ("duplicate", duplicate, "duplicate entry ID"),
+            ("cycle", cyclic, "parent graph contains a cycle"),
+        ] {
+            let path = dir.path().join(format!("{name}.sqlite"));
+            seed_sqlite_history(&path, &[root.clone(), entry]).expect("seed raw rows");
+            let err = futures::executor::block_on(load_session(&path))
+                .expect_err("invalid graph reached replay");
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn sqlite_resume_reports_orphan_and_fences_persistence() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("orphan.sqlite");
+        let mut child = message_entry_with_id("child", "recoverable");
+        child.base_mut().parent_id = Some("absent".to_string());
+        seed_sqlite_history(&path, &[child]).expect("seed orphan");
+        futures::executor::block_on(async {
+            let (mut session, diagnostics) = crate::session::Session::open_with_diagnostics(
+                path.to_str().expect("fixture path"),
+            )
+            .await?;
+            assert_eq!(diagnostics.orphaned_parent_links.len(), 1);
+            let orphan = &diagnostics.orphaned_parent_links[0];
+            assert_eq!(orphan.entry_id, "child");
+            assert_eq!(orphan.missing_parent_id, "absent");
+            let err = session.save().await.expect_err("recovery is read-only");
+            assert!(
+                err.to_string()
+                    .contains("PI_SESSION_SOURCE_INTEGRITY_FAILED")
+            );
+            Ok::<_, Error>(())
+        })
+        .expect("inspect recoverable SQLite session");
+    }
+
+    #[test]
+    fn idless_sqlite_history_survives_incremental_append_and_full_rewrite() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("legacy.sqlite");
+        let mut legacy = message_entry();
+        legacy.base_mut().id = None;
+        let header = seed_sqlite_history(&path, &[legacy]).expect("seed legacy row");
+        futures::executor::block_on(async {
+            let (_, original) = load_session(&path).await?;
+            let parent = original[0].base_id().expect("stable legacy ID").clone();
+            let mut child = message_entry_with_id("child", "new turn");
+            child.base_mut().parent_id = Some(parent.clone());
+            append_entries(&path, &header.id, &[child], 1).await?;
+            let (_, appended) = load_session(&path).await?;
+            assert_eq!(appended.len(), 2);
+            assert_eq!(appended[0].base_id(), Some(&parent));
+            assert_eq!(appended[1].base().parent_id.as_ref(), Some(&parent));
+            save_session(&path, &header, &appended, false).await?;
+            let (_, rewritten) = load_session(&path).await?;
+            assert_eq!(
+                serde_json::to_value(rewritten)?,
+                serde_json::to_value(appended)?
+            );
+            Ok::<_, Error>(())
+        })
+        .expect("append and checkpoint a legacy SQLite session");
     }
 
     #[test]
@@ -1449,6 +1800,15 @@ mod tests {
         );
         assert_eq!(legacy_meta.header.cwd, header.cwd);
         assert_eq!(legacy_meta.message_count, 1);
+        with_write_connection(&path, |conn| {
+            map_sqlite_result(conn.execute_raw("DROP TABLE pi_session_meta"))
+        })
+        .expect("emulate a session without any metadata cache");
+        let uncached_meta = futures::executor::block_on(load_session_meta(&path))
+            .expect("count, name and workspace discovery must not open media blobs");
+        assert_eq!(uncached_meta.cwd, legacy_meta.cwd);
+        assert_eq!(uncached_meta.message_count, 1);
+        assert_eq!(uncached_meta.name, None);
         let error = futures::executor::block_on(load_session(&path))
             .expect_err("opening the session verifies the attachment");
         assert!(error.to_string().contains("PI_SESSION_ATTACHMENT_INVALID"));
@@ -1901,6 +2261,78 @@ mod tests {
             result.expect("readable existing WAL and SHM must support a read-only open");
         assert_eq!(loaded_header.id, header.id);
         assert_eq!(loaded_entries.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_snapshot_refuses_active_writer_then_loads_after_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.sqlite");
+        let header = SessionHeader::default();
+        let entries = [message_entry()];
+        futures::executor::block_on(save_session(&path, &header, &entries, true)).unwrap();
+        let _wal_mode = UnixModeGuard::apply(&append_sidecar_suffix(&path, "-wal"), 0o400);
+
+        let writer = crate::session::lock_session_persistence(&path).unwrap();
+        for error in [
+            load_session_header(&path).unwrap_err(),
+            futures::executor::block_on(load_session_meta(&path)).unwrap_err(),
+            futures::executor::block_on(load_session(&path)).unwrap_err(),
+        ] {
+            assert!(
+                error
+                    .to_string()
+                    .contains("Cannot acquire read lock for SQLite snapshot")
+            );
+        }
+        drop(writer);
+        let (loaded, history) = futures::executor::block_on(load_session(&path)).unwrap();
+        assert_eq!(loaded.id, header.id);
+        assert_eq!(
+            serde_json::to_value(history).unwrap(),
+            serde_json::to_value(entries).unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_snapshot_rejects_wal_family_changes_after_copy() {
+        for change in ["rewrite", "replace", "remove", "create", "checkpoint"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db");
+            let target = dir.path().join("copy");
+            let wal = append_sidecar_suffix(&path, "-wal");
+            let journal = append_sidecar_suffix(&path, "-journal");
+            std::fs::write(&path, b"main").unwrap();
+            std::fs::write(&wal, b"frames").unwrap();
+            let sources = snapshot_sources(&path, &target).unwrap();
+            copy_sqlite_snapshot(&path, &target).unwrap();
+            verify_sqlite_snapshot(&sources).unwrap();
+            assert!(!crate::session::session_persistence_lock_path(&path).exists());
+
+            match change {
+                "rewrite" => {
+                    std::fs::write(&wal, b"FRAMES").unwrap();
+                    // Even with stamps freshly observed after the same-size
+                    // rewrite, the earlier private bytes cannot pass validation.
+                    let same_stamps = snapshot_sources(&path, &target).unwrap();
+                    assert!(verify_sqlite_snapshot(&same_stamps).is_err());
+                }
+                "replace" => {
+                    let replacement = dir.path().join("replacement");
+                    std::fs::write(&replacement, b"frames").unwrap();
+                    std::fs::rename(replacement, &wal).unwrap();
+                }
+                "remove" => std::fs::remove_file(&wal).unwrap(),
+                "create" => std::fs::write(&journal, b"undo").unwrap(),
+                "checkpoint" => {
+                    std::fs::write(&path, b"next").unwrap();
+                    std::fs::write(&wal, b"").unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert!(verify_sqlite_snapshot(&sources).is_err(), "{change}");
+        }
     }
 
     #[cfg(unix)]
@@ -2849,7 +3281,8 @@ pub(crate) async fn save_session_snapshot(
             serialize_timer.finish();
             metrics.record_bytes(&metrics.sqlite_bytes, total_json_bytes);
 
-            map_sqlite_result(conn.execute_sync("DELETE FROM pi_session_entries", &[]))?;
+            let (existing, appended) = reconciled.entries.split_at(reconciled.appended_start);
+            checkpoint_existing_entries(&conn, existing)?;
             map_sqlite_result(conn.execute_sync("DELETE FROM pi_session_header", &[]))?;
             map_sqlite_result(conn.execute_sync("DELETE FROM pi_session_meta", &[]))?;
 
@@ -2862,8 +3295,8 @@ pub(crate) async fn save_session_snapshot(
             ))?;
             insert_entry_jsons(
                 &conn,
-                reconciled.entries.iter().map(entry_io::encode_entry),
-                0,
+                appended.iter().map(entry_io::encode_entry),
+                existing.len(),
             )?;
             write_session_meta(&conn, &reconciled.entries)?;
             #[cfg(feature = "internal-persistence-fault-injection")]
@@ -2901,8 +3334,7 @@ pub(crate) async fn save_session_snapshot(
 /// are inserted. The header row is left unchanged, while the `message_count`
 /// and `name` meta rows are upserted to reflect the current totals.
 ///
-/// This avoids the DELETE+reinsert cost of [`save_session`] for the common
-/// case where a few entries are appended between saves.
+/// A full save also reconciles the header and upgrades legacy entry rows.
 #[allow(
     clippy::unused_async,
     reason = "session storage keeps an async backend contract"

@@ -693,6 +693,101 @@ mod legacy {
     }
 
     #[test]
+    fn dropping_final_ack_removes_native_admission_without_provider_work_or_notice() {
+        let _guard = crate::jobs::process_test_guard();
+        let fixture = fixture(vec![ready("must not be requested")]);
+        let scope = fixture.tool.session_scope.clone();
+        let session = fixture.host.session.clone();
+        let (entered, ready) = oneshot::channel();
+        let entered = Arc::new(Mutex::new(Some(entered)));
+        let snapshot = || {
+            let checks = AtomicUsize::new(0);
+            let session = session.clone();
+            let entered = Arc::clone(&entered);
+            scope.bind(Arc::new(move || {
+                // Preparation captures privacy before the last pre-launch
+                // session check; the following lookup is the final ACK fence.
+                let pending_ack = checks.fetch_add(1, Ordering::SeqCst) > 0;
+                let session = session.clone();
+                let entered = Arc::clone(&entered);
+                Box::pin(async move {
+                    if pending_ack {
+                        let ack = entered.lock().expect("ack gate").take();
+                        if let Some(entered) = ack {
+                            let _ = entered.send(());
+                        }
+                        futures::future::pending::<Option<String>>().await
+                    } else {
+                        Some(session)
+                    }
+                })
+            }));
+            privacy()
+        };
+        runtime().block_on(async {
+            let mut call = invocation(&fixture, &snapshot);
+            let owner = AgentCx::for_request();
+            let launch = Box::pin(owner.with_current(call.dispatch(
+                &fixture.tool,
+                "__pi_complete_start",
+                json!({"prompt":"abandoned before acknowledgment"}),
+            )));
+            let time = owner.time();
+            let gate = Box::pin(futures::future::select(
+                Box::pin(ready),
+                Box::pin(time.sleep(Duration::from_secs(5))),
+            ));
+            let pending = match futures::future::select(launch, gate).await {
+                futures::future::Either::Right((
+                    futures::future::Either::Left((Ok(()), _)),
+                    pending,
+                )) => pending,
+                _ => panic!("model admission did not reach its final session check"),
+            };
+            drop(pending);
+            let id = call
+                .receipts
+                .first()
+                .and_then(|receipt| receipt.get("jobId"))
+                .and_then(Value::as_str)
+                .expect("native admission reached its final acknowledgment");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let retired = loop {
+                if let Err(error) =
+                    crate::jobs::wait_async(&fixture.host.session, id, Duration::ZERO).await
+                {
+                    assert!(error.to_string().contains("PI_JOBS_UNKNOWN_ID"));
+                    break true;
+                }
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                time.sleep(Duration::from_millis(10)).await;
+            };
+            crate::jobs::kill_session(&fixture.host.session)
+                .await
+                .expect("retire test session");
+            assert!(retired, "abandoned model admission left a ghost job");
+            assert!(
+                fixture
+                    .provider
+                    .prompts
+                    .lock()
+                    .expect("provider calls")
+                    .is_empty()
+            );
+            assert_eq!(fixture.provider.active.load(Ordering::SeqCst), 0);
+            assert_eq!(fixture.provider.dropped.load(Ordering::SeqCst), 0);
+            assert!(
+                crate::jobs::list(&fixture.host.session)
+                    .expect("owned jobs")
+                    .is_empty()
+            );
+            assert!(crate::jobs::take_completion_notices(&fixture.host.session).is_empty());
+        });
+    }
+
+    #[test]
     fn original_admission_deadline_cannot_be_restarted_when_owned_work_is_polled() {
         let fixture = fixture(vec![]);
         let request = CompletionRequest::parse(json!({"prompt":"x"})).unwrap();
@@ -874,6 +969,7 @@ struct Harness {
     _root: tempfile::TempDir,
     tool: EvalTool,
     host: Host,
+    scope: crate::jobs::JobSessionScope,
     provider: Arc<Fixture>,
 }
 
@@ -896,7 +992,7 @@ impl Harness {
         tool.completion_artifacts = root.path().join("artifacts");
         tool.bind_job_session_scope(scope.clone());
         let mut jobs = JobsTool::new();
-        jobs.bind_job_session_scope(scope);
+        jobs.bind_job_session_scope(scope.clone());
         Ok(Self {
             _root: root,
             tool,
@@ -907,8 +1003,13 @@ impl Harness {
                 reads: AtomicUsize::new(0),
                 fail_read: None,
             },
+            scope,
             provider,
         })
+    }
+
+    fn hub(&self) -> Result<crate::agent_hub::SharedHub> {
+        self.scope.agent_hub_for_session(&self.host.owner)
     }
 
     fn invocation<'a>(
@@ -1051,9 +1152,18 @@ fn retained_fallback_keeps_images_schema_attempt_order_and_live_kernel_receipts(
     runtime().block_on(async {
         let factory = privacy;
         let mut invocation = configured_invocation(&harness, &factory, vec![auxiliary_binding(&backup)], crate::failover::FallbackOn::Any)?;
-        let ack = acknowledgment(invocation.start_background(&harness.tool, Operation::Completion,
-            json!({"prompt":"extract","images":["image.png"],"schema":{"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]}}))
-            .await.map_err(bridge_error)?)?;
+        let ack = acknowledgment(
+            crate::agent_hub::with_registry(
+                harness.hub()?,
+                invocation.start_background(
+                    &harness.tool,
+                    Operation::Completion,
+                    json!({"prompt":"extract","images":["image.png"],"schema":{"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]}}),
+                ),
+            )
+            .await
+            .map_err(bridge_error)?,
+        )?;
         assert_eq!(invocation.receipts.len(), 2, "reserve all candidate requests before launch");
         drop(invocation);
         provider_started(&backup).await?;
@@ -1436,6 +1546,95 @@ fn helper_role_cannot_replace_a_host_binding_or_read_images_before_rejection() -
 }
 
 #[test]
+fn direct_bound_eval_jobs_belong_to_the_same_live_scope_in_both_kernel_modes() -> Result<()> {
+    let _serial = crate::jobs::process_test_guard();
+    for mode in ["session", "per_call"] {
+        let harness = Harness::new(&["owned completion"], false)?;
+        let mut foreign_jobs = JobsTool::new();
+        foreign_jobs
+            .bind_job_session_scope(crate::jobs::JobSessionScope::fixed(&harness.host.owner));
+        runtime().block_on(async {
+            let privacy = privacy();
+            let protect = |parts: &[&str]| privacy.project_inputs(parts);
+            let snapshot = || privacy.clone();
+            let launched = harness
+                .tool
+                .execute_with_invocation(
+                    "direct-sdk-launch",
+                    json!({
+                        "kernel":"js", "kernel_mode":mode,
+                        "code":"await tool.call('__pi_model_complete_start', {prompt:'answer'})"
+                    }),
+                    None,
+                    ToolInvocationContext {
+                        protect: &protect,
+                        host: Some(&harness.host),
+                        snapshot_privacy: &snapshot,
+                    },
+                )
+                .await?;
+            assert!(!launched.is_error);
+            let id = launched
+                .details
+                .as_ref()
+                .and_then(|details| details.pointer("/judgments/attempts/0/jobId"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::tool("fixture", "missing direct SDK job receipt"))?
+                .to_owned();
+            started(&harness, 1).await?;
+            let running = harness
+                .host
+                .jobs
+                .execute(
+                    "owned-wait",
+                    json!({"action":"wait", "jobId":id, "timeoutMs":0}),
+                    None,
+                )
+                .await?;
+            assert_eq!(running.details.as_ref().unwrap()["status"], "running");
+            let foreign = foreign_jobs
+                .execute("foreign-list", json!({"action":"list"}), None)
+                .await?;
+            assert_eq!(foreign.details.as_ref().unwrap()["jobs"], json!([]));
+            for action in ["wait", "cancel"] {
+                assert!(
+                    foreign_jobs
+                        .execute(
+                            "foreign-control",
+                            json!({"action":action, "jobId":id, "timeoutMs":0}),
+                            None,
+                        )
+                        .await
+                        .is_err()
+                );
+            }
+            assert_eq!(harness.provider.gate.dropped.load(Ordering::Acquire), 0);
+            harness.provider.gate.release();
+            let done = harness
+                .host
+                .jobs
+                .execute(
+                    "owned-result",
+                    json!({"action":"wait", "jobId":id, "timeoutMs":5000}),
+                    None,
+                )
+                .await?;
+            assert_eq!(done.details.as_ref().unwrap()["status"], "exited");
+            assert_eq!(
+                done.details
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/result/details/result/text"),
+                Some(&json!("owned completion"))
+            );
+            assert_eq!(harness.provider.calls.load(Ordering::Acquire), 1);
+            Ok::<(), Error>(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn javascript_and_python_launches_survive_cell_return_and_kernel_reset() -> Result<()> {
     let _serial = crate::jobs::process_test_guard();
     for kernel in ["js", "python"] {
@@ -1670,9 +1869,18 @@ fn minimum_success_is_separate_from_all_items_succeeding() -> Result<()> {
         runtime().block_on(async {
             let factory = privacy;
             let mut invocation = harness.invocation(&factory)?;
-            let ack = acknowledgment(invocation.start_background(&harness.tool, Operation::Batch,
-                json!({"states":["first","second"],"questions":questions(),"concurrency":1,"min_ok":minimum}))
-                .await.map_err(bridge_error)?)?;
+            let ack = acknowledgment(
+                crate::agent_hub::with_registry(
+                    harness.hub()?,
+                    invocation.start_background(
+                        &harness.tool,
+                        Operation::Batch,
+                        json!({"states":["first","second"],"questions":questions(),"concurrency":1,"min_ok":minimum}),
+                    ),
+                )
+                .await
+                .map_err(bridge_error)?,
+            )?;
             let done = harness.settle(&ack).await?;
             assert_eq!(done.status, expected); // ubs:ignore -- Only the explicitly requested threshold changes aggregate success.
             let details = done.result.and_then(|result| result.details).ok_or_else(stopped)?;

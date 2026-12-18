@@ -162,9 +162,9 @@ Two additional machine-recognized citation forms exist:
   existence and validity are still checked, but staleness is not enforced
   because such claims never satisfy current release-facing requirements.
 
-`scripts/check_readme_evidence_freshness.py` (a pre-release check listed in
-[docs/releasing.md](docs/releasing.md), not part of the code quality recipe)
-checks file freshness and artifact content so stale, no-data, or
+`scripts/check_readme_evidence_freshness.py` (Check 10 in the registered DSR
+quality recipe [`.dsr/repos.yaml`](.dsr/repos.yaml) and listed in
+[docs/releasing.md](docs/releasing.md)) checks file freshness and artifact content so stale, no-data, or
 correlation-mismatched evidence cannot back user-facing performance claims;
 for release-facing citations of `budget_summary.json` it validates the full
 `pi.perf.budget_summary.v2` contract, including that the header counts equal
@@ -227,7 +227,7 @@ If you want full details, see:
 | Feature | Pi (Rust) | Typical TS/Python CLI |
 |---------|-----------|----------------------|
 | **Startup** | Native single-binary path (Fresh comparative measurement pending; historical pre-v0.3.0 criterion: ~5-7ms p95 version, ~12-15ms help; see `tests/perf/reports/budget_summary.json` `startup_version_p95` and `startup_full_agent_p95`) | Runtime-dependent |
-| **Binary size** | Size-budgeted release profile (LTO, strip, `opt-level = "z"`); the `binary_size_release` budget and its latest stripped-artifact measurement are reported in [Current Evidence State](#current-evidence-state), never promoted here until claim readiness is `ready` | Runtime-dependent |
+| **Binary size** | Speed-optimized release profile (LTO, strip, `opt-level = 3`); the `binary_size_release` budget and its latest stripped-artifact measurement are reported in [Current Evidence State](#current-evidence-state), never promoted here until claim readiness is `ready` | Runtime-dependent |
 | **Memory (idle)** | Bounded-resource design; the `idle_memory_rss` budget and its latest release-binary measurement are reported in [Current Evidence State](#current-evidence-state) (`docs/perf-budgets-recipe.md` defines the canonical 5-measurement taxonomy) | Runtime-dependent |
 | **Streaming** | Native SSE parser | Library-dependent |
 | **Tool execution** | Process tree management | Basic subprocess |
@@ -355,8 +355,10 @@ aliases, and secret resolution (env vars and `!command` shell lookups).
 
 ### Refreshing provider model catalogs
 
-For OpenAI-compatible providers, model discovery is a standalone command: it
-prints one model ID per stdout line and exits without starting the TUI.
+Model discovery prints one model ID per line for Anthropic, Google Gemini, and
+OpenAI-compatible providers. Anthropic and Gemini discovery follow all pages
+of their native model catalogs. Gemini lists models that advertise
+`generateContent`, using IDs you can pass directly to `--model`.
 
 ```bash
 # Use a successful live response or (with a warning on stderr) the static
@@ -365,6 +367,8 @@ pi --fetch-models openrouter
 
 # Bypass the cache and require a genuinely live response; never fall back
 pi --fetch-models openrouter --refresh-models
+pi --fetch-models anthropic --refresh-models
+pi --fetch-models google --refresh-models
 
 # Make a successful live/cache catalog available to future --list-models and
 # interactive /model pickers
@@ -535,7 +539,10 @@ unlocked logs, only as many as needed, and always keeps active logs and at
 least eight recent ones. Set `PI_JOBS_ARTIFACT_RETENTION=preserve` to keep
 every log instead; Pi then refuses new background jobs once the budget is
 full. Job snapshots report the applied policy, removed-file count, and
-reclaimed bytes in `artifactCleanup`.
+reclaimed bytes in `artifactCleanup`. A cancelled shell job reports `status: "killed"`.
+Its `exitCode` contains the shell's numeric exit code when the operating system
+provides one, including an exit code returned by a signal handler. A Unix
+shell terminated directly by a signal has a null `exitCode`.
 
 Print mode can keep working after a background job finishes. Add `--wait-async`
 or set `"async": {"printWake": true}` to wait for the current session's jobs,
@@ -761,6 +768,8 @@ files. Queued children and corrective retries use that same baseline. Accepted
 patches apply after execution in task order; conflicts and cancelled work remain
 in their worktrees for inspection. `isoApply: "keep"` retains a result without
 applying it, and `isoApply: "drop"` discards its worktree after reporting the patch.
+Fresh `git init` repositories are supported before their first commit: a private
+root snapshot preserves the parent's branch and staging state during delegation.
 
 In interactive mode, `/tan <work>` starts the same task-role child machinery
 without interrupting the main conversation. The child runs in the current
@@ -771,7 +780,7 @@ the opt-in `subagent` tool is enabled. It captures the same model precedence whe
 the command is submitted, so a later parent model switch does not retarget it.
 
 Native children include `hub` in their default tool set and can exchange messages
-with other children of the same parent Pi process. Agent definitions with an
+with other children of the same live parent session. Agent definitions with an
 explicit tool allowlist must include `hub` to enable this capability. A child's
 `hub` call with `{"op":"agent","action":"roster"}` returns its authenticated
 `selfId` and the parent's child roster. Use those run IDs as recipients:
@@ -781,6 +790,27 @@ explicit tool allowlist must include `hub` to enable this capability. A child's
 {"op":"agent","action":"inbox"}
 {"op":"agent","action":"send","name":"parent","text":"I found a blocking dependency."}
 ```
+
+Child controls, parent inboxes, accepted `agent://` results, and background
+job delivery retain their originating live session. Separately loaded handles
+of the same saved session have independent child authority; cloned SDK scopes
+share it. `/hub`, `/tan`, retained workers, and pooled delegation use that same
+ownership, including during cancellation and cleanup. The low-level SDK's
+explicit durable-owner job observation and teardown APIs remain owner-wide.
+
+SDK handle shutdown and replacement retire only that handle's live job scope,
+including shell jobs, foreground shell calls, editor terminals, subagents,
+`/tan`, and persistent workers from sessions previously selected within it.
+The admission fence and cancellation requests are installed before waiting for
+session saves or locks. Dropping shutdown leaves the fence closed. Awaiting it
+waits within bounded budgets for process reaping, output draining, editor
+terminal release, isolated writeback disposition, and accepted-result retention.
+Dropped foreground calls retain cleanup ownership through the native reaper or
+editor release acknowledgment. Unfinished cleanup and lost acknowledgments are
+reported instead of treating a cancelled roster entry as proof of process exit.
+Discarding a replacement candidate cannot stop an active handle's work merely
+because both loaded the same saved session. Bound SDK `read` and `grep` calls
+also resolve `agent://` results through the same live owner as native delegation.
 
 Sibling messages enter the recipient's steering queue between turns and remain
 available in its inbox. The parent reads child reports with
@@ -814,6 +844,21 @@ Sessions support:
 - Tree structure for conversation branching
 - Model/thinking level change tracking
 - Automatic compaction for long conversations
+
+**Terminal restoration.** In terminals supporting [OSC 7577](https://www.superlogical.com/rex/docs/build/program-resume),
+both interactive interfaces advertise an authenticated command for the current
+session after Pi accepts a successful save. The command reopens that exact
+session in its working directory and preserves reviewed launch restrictions,
+including tool selection and disabled extensions/MCP. It carries the current
+approval policy, including changes made through `/approval` during the session.
+Explicit quit clears the record; unexpected terminal loss retains it for the
+terminal's restore decision. Ephemeral sessions are never advertised.
+
+Initial prompts and credentials are not copied into the command. Launches with
+unsupported resource/configuration overrides, extension flags, or unrecorded
+application environment overrides decline restoration, so a terminal restart
+cannot silently discard those restrictions. The terminal decides whether to
+accept and restore a report; support does not guarantee restoration.
 
 ### Extended Thinking
 
@@ -904,6 +949,53 @@ An explicit `--api-key` admits additional models only for its bound provider;
 other providers still need their own credentials unless they require no key.
 If an editor shows an empty picker, compare its `session/new` response with
 `pi --list-models` using the same configuration and launch environment.
+
+**ACP planning.** The editor's Session Mode selector offers `code` and `plan`
+through the `mode` entry in `configOptions`. Older ACP v1 clients can use
+`modes` and `session/set_mode`. Plan mode allows exploration while blocking
+mutating tools and process execution. When the agent submits a plan, Pi asks
+the editor to review its full text. Approving that exact proposal switches to
+Code and continues the conversation; implementation tools still require their
+ordinary editor permissions. Rejecting keeps the session in Plan mode.
+Cancelled, unknown, or stale permission responses cannot approve a plan.
+
+Changing mode during a prompt cancels that prompt and waits for its session
+cleanup before acknowledging the selection. Saved or forked submitted plans
+restore for fresh review, never with inherited execution approval. Planning
+controls are unavailable when built-in tools are disabled.
+
+**ACP clarification questions.** Editors can enable native `ask` by advertising
+`clientCapabilities.elicitation.form: {}` during initialization. When the host
+enables that tool, Pi presents questions through `elicitation/create` in both
+Code and Plan modes. Forms support single or multiple selections and an Other
+answer; accepted answers return through the ordinary native tool result.
+The editor's tool permission prompt still precedes the question, and answering
+does not approve a submitted plan or grant permission to write files.
+
+Declined, dismissed, malformed, or expired forms never choose a recommendation
+automatically. Session cancellation, live steering, and disconnects retire the
+owning request, so a late response cannot answer another question. Forms time
+out after five minutes and are for implementation decisions, not credentials
+or authentication. Clients without explicit form support do not receive the
+`ask` tool, and `--no-tools` remains authoritative.
+
+**ACP context maintenance.** The editor's command menu includes `/compact
+[focus]`, `/compact aggressive [focus]`, `/shake [focus]`, and `/handoff
+[focus]`. These invoke the native context transactions without creating a user
+message or an ordinary assistant turn. Compaction summarizes older context;
+aggressive compaction retains a smaller recent window. Shake drops bulky older
+tool output without requesting a model summary. Handoff saves a continuation
+brief in the same session using its current model. Recent complete turns and
+tool-call/result pairs retain the native preservation rules.
+
+Send a context command as one standalone text block. Additional text blocks,
+attachments, and embedded resources cannot become command arguments. Native
+command names take precedence over extension registrations. `session/cancel`
+can stop preparation; a save already in progress settles before the command
+returns, and success is reported only after durable installation. An editor
+can send another prompt after completion using the updated context. Handoff
+preview, report, export, and import options remain available through their
+existing terminal and SDK surfaces, rather than these editor commands.
 
 **ACP session forks.** Pi advertises the optional ACP v1 draft
 `sessionCapabilities.fork` capability. A client can create an active branch
@@ -1183,18 +1275,18 @@ The current extension must-pass corpus is the exact set selected by
 coverage of that authoritative list.
 
 From:
-- `tests/ext_conformance/reports/gate/must_pass_gate_verdict.json` (generated `2026-05-15T17:03:02.000Z`, run `local-20260515T170218075Z`)
-- `tests/ext_conformance/reports/health_delta/health_delta_report.json` (generated `2026-05-13T03:37:59.568Z`)
-- `tests/ext_conformance/reports/journeys/journey_report.json` (generated `2026-05-13T02:59:58.302Z`)
-- `tests/evidence_bundle/index.json` (generated `2026-05-12T19:26:21.441Z`, run `local-20260512T192621Z`)
-- `tests/full_suite_gate/certification_verdict.json` (generated `2026-05-14T19:59:37.227Z`)
+- `tests/ext_conformance/reports/gate/must_pass_gate_verdict.json` (generated `2026-11-25T09:25:51.681Z`, run `local-20261125T092551681Z`)
+- `tests/ext_conformance/reports/health_delta/health_delta_report.json` (generated `2026-11-25T07:27:38.391Z`)
+- `tests/ext_conformance/reports/journeys/journey_report.json` (generated `2026-09-23T03:58:34.679Z`)
+- `tests/evidence_bundle/index.json` (generated `2026-11-21T05:50:57.069503Z`, run `local-bundle-fix-20261121T055057Z`)
+- `tests/full_suite_gate/certification_verdict.json` (generated `2026-11-25T07:24:53.579Z`)
 - Historical verdict blob at `2fc4b8c0b77ded267cf5e0f517f4b6fa87f45e91:docs/evidence/dropin-certification-verdict.json` (generated `2026-05-18T19:37:26Z` for source `52e9fbfb24352045985b59df9d7ea63f1f8f2ef8`; the live file may contain a later verdict)
 
 - Historical strict drop-in result: **22/22 certification gates PASS, 16/16 blocking gates PASS** - `CERTIFIED` for source `52e9fbfb24352045985b59df9d7ea63f1f8f2ef8` only *(from the Git-pinned historical verdict blob above; it neither describes the live verdict file nor certifies `v0.3.0`)*
 - Unified evidence bundle, as regenerated `2026-11-21`: `30` total sections, `18` present, `12` missing, `0` invalid (bundle verdict: `partial`) *(from tests/evidence_bundle/index.json; historical snapshot)*
-- Extension must-pass gate, as regenerated `2026-08-17`: `206/208` must-pass extensions passed (`2` failures); informational stretch set `10/19` passed — the May 2026 `123/123` snapshot predates the expanded corpus *(from tests/ext_conformance/reports/gate/must_pass_gate_verdict.json; historical snapshot)*
-- Extension health delta, as regenerated `2026-08-17`: `226` extensions tested at `95.6%` pass rate with `0` regressions vs the 2026-02-07 baseline *(from tests/ext_conformance/reports/health_delta/health_delta_report.json; historical snapshot)*
-- Extension journey coverage, as regenerated `2026-08-17`: `125/125` journey scenarios passed (`100.0%`); command, event-subscriber, multi-capability, passive, and tool-provider categories are green *(from tests/ext_conformance/reports/journeys/journey_report.json; historical snapshot)*
+- Extension must-pass gate, as regenerated `2026-11-25`: `208/208` must-pass extensions passed (`0` failures); informational stretch set `17/19` passed — the May 2026 `123/123` snapshot predates the expanded corpus *(from tests/ext_conformance/reports/gate/must_pass_gate_verdict.json; historical snapshot)*
+- Extension health delta, as regenerated `2026-11-25`: `226` extensions tested at `99.6%` pass rate (`225/226`) with `0` regressions vs the 2026-02-07 baseline *(from tests/ext_conformance/reports/health_delta/health_delta_report.json; historical snapshot)*
+- Extension journey coverage, as regenerated `2026-09-23`: `125/125` journey scenarios passed (`100.0%`); command, event-subscriber, multi-capability, passive, and tool-provider categories are green *(from tests/ext_conformance/reports/journeys/journey_report.json; historical snapshot)*
 - Historical stress-triage evidence is retained under `tests/perf/reports/`; it is not current enough to support a release-facing performance claim.
 
 ---
@@ -1203,17 +1295,17 @@ From:
 
 ### Curl Installer (Recommended)
 
-As of November 20, 2026, the latest published stable release is **v0.8.0**. It does
-not include `/goal`; the [goal guide](docs/goal-mode.md#availability) describes
-the newer implementation on `main`. Fetching the installer from `main` still selects a published release
-binary, so it does not install every feature documented on `main`. Check the full
-`pi --version` output, including its commit hash, when comparing an installation
-with the current documentation.
+As of November 21, 2026, the latest published stable release is **v0.9.0**. It is
+the first release that includes `/goal`; see the
+[goal guide](docs/goal-mode.md#availability). Fetching the installer from `main`
+still selects a published release binary, so it does not install features added to
+`main` after that release. Check the full `pi --version` output, including its
+commit hash, when comparing an installation with the current documentation.
 
 Use the current installer with `--version` to pin the **binary**. Installer fixes
-ship separately from binary releases: the installer on `main` includes fixes for
-stock macOS tar/xz support and older awk versions that are absent from the
-installer at the v0.8.0 tag.
+ship separately from binary releases: pinning an older binary such as v0.8.0 with
+the current installer keeps the fixes for stock macOS tar/xz support and older awk
+versions that are absent from the installer at the v0.8.0 tag.
 
 The current installer requires the **Minisign CLI** for official release binaries.
 Install it with `brew install minisign` on macOS or `sudo apt install minisign` on
@@ -1245,14 +1337,14 @@ curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/pi_agent_rust/ma
 curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/pi_agent_rust/main/install.sh?$(date +%s)" | bash -s -- --yes --easy-mode
 
 # Pin the binary release while using the current installer
-curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/pi_agent_rust/main/install.sh?$(date +%s)" | bash -s -- --version v0.8.0
+curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/pi_agent_rust/main/install.sh?$(date +%s)" | bash -s -- --version v0.9.0
 
 # Install the Linux x86-64 artifact with its published checksum
 curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/pi_agent_rust/main/install.sh?$(date +%s)" | \
   bash -s -- \
-    --version v0.8.0 \
-    --artifact-url "https://github.com/Dicklesworthstone/pi_agent_rust/releases/download/v0.8.0/pi-linux-amd64.tar.xz" \
-    --checksum-url "https://github.com/Dicklesworthstone/pi_agent_rust/releases/download/v0.8.0/pi-linux-amd64.tar.xz.sha256"
+    --version v0.9.0 \
+    --artifact-url "https://github.com/Dicklesworthstone/pi_agent_rust/releases/download/v0.9.0/pi-linux-amd64.tar.xz" \
+    --checksum-url "https://github.com/Dicklesworthstone/pi_agent_rust/releases/download/v0.9.0/pi-linux-amd64.tar.xz.sha256"
 
 # Skip completion setup (CI/non-interactive minimal install)
 curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/pi_agent_rust/main/install.sh?$(date +%s)" | \
@@ -1326,9 +1418,26 @@ command -v legacy-pi && legacy-pi --version
 
 ### Source builds
 
-Repository builds are tested with the exact toolchain pinned in
-`rust-toolchain.toml` (`nightly-2026-08-31`). The locked dependency graph
-requires Rust 1.95 or newer. Project builds are DSR-only:
+**Default source builds require nightly Rust**, including NetBSD/pkgsrc builds.
+Use the exact toolchain pinned in `rust-toolchain.toml`
+(`nightly-2026-08-31`). The `rust-version = "1.97"` entry in `Cargo.toml`
+expresses a numeric lower bound; Cargo cannot encode a required compiler
+channel there. The default FrankenTUI runtime uses unstable Unix process APIs,
+including `unix_send_signal`, so a newer stable or beta compiler alone does not
+satisfy the build requirements.
+
+The source package includes `rust-toolchain.toml`. Packaging systems that invoke
+a system Cargo/compiler directly must select the nightly toolchain explicitly;
+including the pin does not make an already-selected compiler switch channels.
+
+FreeBSD and NetBSD builds enable `rquickjs/bindgen` because `rquickjs-sys` does
+not provide pregenerated bindings for those targets. Supply a C toolchain and
+Clang/libclang with the target system headers at build time. If libclang is
+installed under a pkgsrc prefix that automatic discovery does not find, set
+`LIBCLANG_PATH` to the directory containing that installation's libclang shared
+library.
+
+Project builds are DSR-only:
 
 ```bash
 dsr quality --tool pi_agent_rust
@@ -1449,20 +1558,47 @@ pi doctor --only sessions --format json
 pi doctor --only swarm --format json
 pi doctor ./path/to/extension --policy safe --fix
 
-# Read-only swarm progress SLO evaluation from normalized evidence
-pi swarm-progress --input progress-slo-input.json --format json
-pi swarm-progress --input progress-slo-input.json --since HEAD~1 --out-json progress-slo.json
-
-# Session storage migration (JSONL -> v2 sidecar store)
+# Session recovery, import, handoff, garbage collection, and migration
+pi import --from-claude ~/.claude/projects/...
+pi recover saved.jsonl --active
+# After an interrupted append, create a new session from the intact records.
+# Reports the line, offset and size of one incomplete final JSON object.
+pi recover saved.jsonl --allow-torn-tail --session-output recovered.jsonl
+pi --session recovered.jsonl
+pi handoff --to "next agent" --print
+pi gc --older-than 30d --dry-run
 pi migrate ~/.pi/agent/sessions --dry-run
 pi migrate ~/.pi/agent/sessions
+
+# Git workflow, code review, worktrees, and policy rules
+pi review staged --offline
+pi commit --dry-run
+pi worktree list
+pi rules list
+pi grievances list
+
+# Usage, spend stats, profiling, token counting, UI gallery, and self-update
+pi stats --format json
+pi usage --format json
+pi token ./src/main.rs
+pi profile --top 20
+pi gallery --format text
+pi completions bash
+pi self-update --check
+
+# Read-only swarm, context-pack, replay, and validation-broker inspection
+pi context-preview --format json
+pi swarm-progress --input progress-slo-input.json --format json
+pi swarm-replay-preview --trace trace.jsonl --format json
+pi validation-broker status --store slots.jsonl --format json
 ```
 
-- `update-index` refreshes extension index metadata used by `search` and `info`.
-- `search` and `info` let you discover and inspect extension metadata without leaving the CLI.
+- `update-index`, `search`, and `info` refresh and query extension catalog metadata without leaving the CLI.
 - `pi doctor` checks ordinary installation health: config, directories, auth, shell setup, and sessions. Swarm coordination diagnostics are opt-in with `--only swarm` (or a comma-separated selection including `swarm`); they require development infrastructure such as Beads, Agent Mail, RCH, and build scratch space. `pi doctor --only swarm --format json` reports cgroup CPU quota, cpuset size, NUMA topology, cgroup memory limits, target/tmp headroom, and recommended concurrency budgets before large multi-agent runs. These explicit checks remain strict and fail closed on operational hazards. Text, JSON, and markdown reports use the same selected findings and exit with status 1 when any selected check fails; warnings and informational findings exit 0. Supplying an extension path checks extension compatibility by default.
-- `swarm-progress` evaluates a normalized progress SLO snapshot and emits advisory JSON/text only; it does not mutate Beads, git, Agent Mail, RCH, validation broker slots, runpacks, or source files. Operator workflow, privacy boundaries, degraded Agent Mail/RCH interpretation, stale-Beads handling, and no-open-work convergence guidance lives in [docs/swarm-operations-runbook.md#progress-slo-operator-workflow](docs/swarm-operations-runbook.md#progress-slo-operator-workflow).
-- `migrate` validates or creates the v2 session sidecar format for faster resume on larger histories.
+- `import`, `recover`, `handoff`, `gc`, and `migrate` manage session lifecycle: importing Claude/Codex transcripts, recovering crashed or corrupted sessions, generating structured session handoffs, pruning old sessions/caches, and migrating JSONL sessions to the v2 segment sidecar format.
+- `review`, `commit`, `worktree`, `rules`, and `grievances` support repository review, commit staging, isolated git worktrees, project stream-abort rules, and logged agent grievances.
+- `stats`, `usage`, `token`, `profile`, `gallery`, `completions`, and `self-update` provide local cost/token analytics, provider quota checks, BPE token counting, turn/tool profiling, UI component previews, shell completion scripts (backed by the hidden `__complete` helper), and verified release updates.
+- `context-preview`, `swarm-progress`, `swarm-replay-preview`, and `validation-broker` provide read-only swarm/context diagnostics and SLO evaluation without mutating Beads, git, Agent Mail, RCH, or source files. Operator workflow, privacy boundaries, degraded Agent Mail/RCH interpretation, stale-Beads handling, and no-open-work convergence guidance lives in [docs/swarm-operations-runbook.md#progress-slo-operator-workflow](docs/swarm-operations-runbook.md#progress-slo-operator-workflow).
 
 ---
 
@@ -1686,7 +1822,7 @@ Project context files are a separate switch. By default pi appends `AGENTS.md` /
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-Provider-count rule: Pi has 11 native provider implementation modules. Those modules are `anthropic`, `openai`, `openai_responses`, `gemini`, `cohere`, `azure`, `bedrock`, `vertex`, `copilot`, `gitlab`, and `cursor`. User-visible provider IDs, aliases, OpenAI-compatible presets, and extension-provided `streamSimple` providers are counted separately because several native modules expose multiple routes. The factory module `mod.rs` and shared live-catalog helper `model_fetch.rs` are support modules, not provider implementations, and are excluded.
+Provider-count rule: Pi has 11 native provider implementation modules. Those modules are `anthropic`, `openai`, `openai_responses`, `gemini`, `cohere`, `azure`, `bedrock`, `vertex`, `copilot`, `gitlab`, and `cursor`. User-visible provider IDs, aliases, OpenAI-compatible presets, and extension-provided `streamSimple` providers are counted separately because several native modules expose multiple routes. Shared support modules under `src/providers/` (`mod.rs`, `model_fetch.rs`, `extension_stream.rs`, `openai_completion.rs`, `openai_deepseek.rs`, `openai_openrouter.rs`, `openai_responses_complete.rs`, and `tool_schema.rs`) are excluded.
 
 ### Key Design Decisions
 
@@ -1694,7 +1830,7 @@ Provider-count rule: Pi has 11 native provider implementation modules. Those mod
 2. **Streaming-first**: Custom SSE parser, no blocking on responses
 3. **Process tree management**: `sysinfo` crate ensures no orphaned processes
 4. **Structured errors**: `thiserror` with specific error types per component
-5. **Size-budgeted release profile**: LTO + strip + `opt-level = "z"` for the size budget; published binaries use the speed-optimized `dist` profile (`opt-level = 3`)
+5. **Speed-optimized release profile**: LTO + strip + `opt-level = 3` across both `release` and `dist` profiles
 
 ### asupersync Context vs TypeScript Pi (pi-mono)
 
@@ -2387,7 +2523,7 @@ The previous stack, built on the `charmed_rust` library family (a Rust port of G
 | `/resume` (`/r`), `/session` (`/info`), `/name`, `/history` | Session picker, info, naming, input history |
 | `/settings`, `/theme`, `/hotkeys` (`/keys`), `/changelog` | Settings UI, themes (incl. `auto`), keybindings, changelog |
 | `/plan`, `/approval`, `/advisor` | Plan mode, approval modes, second-model turn review |
-| `/goal status` | Inspect a saved objective; see [goal commands](docs/goal-mode.md). Added after the published `v0.8.0` release |
+| `/goal status` | Inspect a saved objective; see [goal commands](docs/goal-mode.md). First released in `v0.9.0` |
 | `/btw <question>`, `/tan <work>` | Ephemeral smol-role side question; background task-role tangential work |
 | `/mcp`, `/usage`, `/rules`, `/omfg` | MCP server status, provider credit/quota, stream rules, grievances |
 | `/export`, `/share`, `/copy` (`/cp`) | HTML export, secret/unlisted GitHub Gist share (not private; anyone with the URL can view it), copy last reply |
@@ -2747,7 +2883,7 @@ Concrete engineering work in this codebase includes:
 | Provider/message memory path | Zero-copy request context migration (`Cow`), `Arc`-based message/result sharing, clone elimination in stream end paths | Removes hot-path cloning and allocation churn in core agent/provider loops |
 | TUI rendering path | Message render cache, conversation-prefix cache, reusable render buffers, viewport/render-path refactors, Criterion perf gates | Reduces redraw cost and jitter while streaming long outputs |
 | Startup/resource loading | Parallelized skill/prompt/theme loading plus precomputed tool definitions/command names | Moves heavy initialization off the critical path to improve time-to-interaction |
-| Allocator/build profile | Size-budgeted default release profile, opt-in jemalloc benchmark variants, strict artifact validation for perf claims | Keeps shipping artifacts within budget and prevents benchmark/reporting drift |
+| Allocator/build profile | Speed-optimized `release` and `dist` profiles (`opt-level = 3`, fat LTO, strip), opt-in jemalloc benchmark variants, strict artifact validation for perf claims | Maximizes runtime speed for shipped binaries while keeping benchmark provenance and reporting drift-free |
 | Perf governance | Scenario matrix, claim-integrity gates, strict no-data fail behavior, variance/confidence artifacts, reproducible orchestration bundles | Makes performance claims auditable and regression detection automatic |
 | Hostcall marshalling planner | `HostcallRewriteEngine` uses a small cost model to pick fast opcode fusion only when it is clearly cheaper and unambiguous; otherwise it stays on the canonical path and records fallback reason | Gains speed on hot marshalling shapes without risking silent semantic drift from ambiguous rewrites |
 | Tool text-processing hot path | `truncate_head`/`truncate_tail` use lazy line traversal and `memchr` line counting; normalization switched to a single-pass transform instead of chained string rewrites | Large file/tool outputs avoid unnecessary intermediate allocations and stay responsive |
@@ -2760,11 +2896,11 @@ Optimization spans algorithms, execution lanes, memory movement, queue disciplin
 
 ### Release and Distribution Profiles
 
-`Cargo.toml` defines `[profile.release]` (`opt-level = "z"`) for size-oriented local builds and perf-budget schema harnesses, while DSR builds published shipping binaries with `[profile.dist]` (`opt-level = 3`):
+`Cargo.toml` defines `[profile.release]` (`opt-level = 3`) so both `cargo build --release` / `cargo install` and DSR's `[profile.dist]` shipping builds optimize for runtime speed:
 
 ```toml
 [profile.release]
-opt-level = "z"      # Optimize generated code for size
+opt-level = 3        # Optimize generated code for runtime speed
 lto = true           # Link-time optimization across all crates
 codegen-units = 1    # Single codegen unit (slower compile, better optimization)
 panic = "abort"      # No unwinding machinery
@@ -2832,10 +2968,10 @@ Current checked-in performance evidence state:
 - Regenerate the perf evidence bundle before adding release-facing speed,
   throughput, memory, or startup numbers to this README.
 
-- Full-suite gate at its latest regeneration (`2026-08-04`): `17/20` gates passed with `12/14` blocking gates. The `ext_must_pass` blocker is now substantive rather than staleness-only: the `2026-08-17` regeneration recorded `206/208` with two marckrenn-pi-sub family failures (tracked for remediation), alongside the practical-finish checkpoint *(from tests/full_suite_gate/full_suite_verdict.json; historical snapshot)*
+- Full-suite gate at its latest regeneration (`2026-11-25`): `19/20` gates passed with `13/14` blocking gates (`ext_must_pass` now passes at `208/208`; the sole remaining blocking failure is `practical_finish_checkpoint`, waiting on 1 open technical PERF-3X issue `bd-3ar8v.2.8`) *(from tests/full_suite_gate/full_suite_verdict.json; historical snapshot)*
 - Unified evidence bundle, as regenerated `2026-11-21`: `30` total sections, `18` present, `12` missing, `0` invalid (bundle verdict: `partial`) *(from tests/evidence_bundle/index.json; historical snapshot)*
 - Historical drop-in result: `22/22` certification gates passed, overall verdict `CERTIFIED` for source `52e9fbfb24352045985b59df9d7ea63f1f8f2ef8` only *(from the verdict blob stored at Git revision `2fc4b8c0b77ded267cf5e0f517f4b6fa87f45e91`, not from the live verdict file)*
-- Extension must-pass gate, as regenerated `2026-08-17`: `206/208` must-pass extensions passed (`2` failures); informational stretch set `10/19` passed *(from tests/ext_conformance/reports/gate/must_pass_gate_verdict.json; historical snapshot)*
+- Extension must-pass gate, as regenerated `2026-11-25`: `208/208` must-pass extensions passed (`0` failures); informational stretch set `17/19` passed *(from tests/ext_conformance/reports/gate/must_pass_gate_verdict.json; historical snapshot)*
 - Context-intelligence closeout gate: `pass`, with child Beads mapped to code, tests, docs/evidence, validation commands, pushed commits, redaction posture, perf-budget evidence, README freshness, staged UBS, and Beads ledger reconciliation *(from docs/evidence/context-intelligence-closeout-gate.json; historical snapshot)*
 - Progress SLO closeout gate: `pass`, with child Beads mapped to code, tests, docs/evidence, validation commands, pushed commits, source-boundary checks, stress-budget evidence, README freshness, staged UBS, and Beads ledger reconciliation *(from docs/evidence/swarm-progress-slo-closeout-gate.json; historical snapshot)*
 - Runtime-intelligence closeout gate: `pass`, with child Beads mapped to compaction admission, tool-output artifacts, provider routing, scheduler fairness, frame-budget telemetry, cancellation cleanup, extension safety provenance, docs/evidence, source-boundary checks, pushed commits, staged UBS, and Beads ledger reconciliation *(from docs/evidence/runtime-intelligence-closeout-gate.json; historical snapshot)*
@@ -3185,8 +3321,7 @@ If the evidence set is incomplete or contradictory, the claim-integrity gate sta
 
 ### Allocator Strategy for Benchmarks
 
-Default release builds use the platform allocator to stay inside the shipping
-binary-size budget. FreeBSD and MSVC builds also always use the platform
+Default release builds use the platform allocator to avoid cross-allocator heap/thread issues across native dependencies and keep heavyweight extras opt-in. FreeBSD and MSVC builds also always use the platform
 allocator; FreeBSD libc already uses jemalloc internally, and mixing allocator
 domains across libc/pthread and C dependencies can turn heap corruption into
 thread-spawn crashes. For allocator experiments, Pi supports explicit `system`
@@ -3276,10 +3411,11 @@ ln -s $(which fdfind) ~/.local/bin/fd
 ```bash
 export ANTHROPIC_API_KEY="sk-ant-..."
 
-# Or in settings.json
-{ "apiKey": "sk-ant-..." }
+# Or store credentials in ~/.pi/agent/auth.json via interactive login
+pi
+# then run /login anthropic
 
-# Or per-command
+# Or pass a key for a single invocation
 pi --api-key "sk-ant-..." "Hello"
 ```
 
@@ -3326,7 +3462,7 @@ Pi is honest about what it doesn't do:
 | **No GUI** | Terminal-only by design |
 | **Some extensions need npm stubs** | Common stubs are provided; unlisted npm packages still require a stub. See docs/planning/EXTENSIONS.md §8.1 |
 | **English-centric** | Works but not optimized for other languages |
-| **Pinned Rust toolchain** | Releases are validated with `nightly-2026-08-31`; locked dependencies require Rust 1.95+ |
+| **Nightly Rust required for source builds** | Default builds require the pinned `nightly-2026-08-31`; satisfying the numeric Rust 1.97+ lower bound with stable or beta is insufficient |
 
 ---
 
@@ -3635,15 +3771,12 @@ and published exclusively through Doodlestein Self-Releaser (DSR).
 
 ### Coverage
 
-Coverage is a component of the registered DSR quality recipe:
-
-```bash
-dsr quality --tool pi_agent_rust
-```
-
-DSR provisions the coverage toolchain and records summary, LCOV, and HTML
-artifacts with source provenance; direct coverage-tool invocations are not an
-accepted project gate.
+Code coverage is **not** currently one of the 12 checks in the registered DSR
+quality recipe ([`.dsr/repos.yaml`](.dsr/repos.yaml)), and `dsr quality --tool pi_agent_rust`
+does not currently emit LCOV or HTML coverage artifacts. When coverage gating is
+enabled, it will be added to the DSR quality recipe with source provenance rather
+than run via ad hoc local coverage invocations or disabled GitHub Actions
+workflows.
 
 ### Project Structure
 
@@ -3674,6 +3807,7 @@ src/
 │   ├── vertex.rs           # Google Vertex AI
 │   ├── copilot.rs          # GitHub Copilot backend
 │   ├── gitlab.rs           # GitLab Duo backend
+│   ├── cursor.rs           # Cursor backend
 │   └── mod.rs              # Provider factory + extension bridge
 ├── tools.rs                # Built-in tool implementations
 ├── sse.rs                  # Streaming SSE parser
@@ -3800,7 +3934,7 @@ summary:
 
 | Gate | Status | Notes |
 |---|---|---|
-| `ext_must_pass` | fail | 2/208 marckrenn-pi-sub extensions fail conformance (event-handler mismatch); tracked for audited inclusion-list adjudication and refresh in `bd-reality-check-2026-11-19-bridge-yxf43.9` (superseding closed deferral `bd-marckrenn-pi-sub-triage-xd3gh`) |
+| `ext_must_pass` | pass | 208/208 must-pass extensions pass (100.0%, 0 failures; both `marckrenn-pi-sub` entries and `community/nicobailon-subagents` pass) |
 | `evidence_bundle` | partial | 0 invalid sections; 18 present, 12 missing (all optional) |
 
 Thresholds, categories, methodology and failing data contracts for every

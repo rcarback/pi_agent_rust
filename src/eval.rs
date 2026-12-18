@@ -18,6 +18,7 @@ use std::process::{ChildStdin, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod background;
 mod bridge_io;
 mod bridge_result;
 mod display;
@@ -214,13 +215,17 @@ pub struct EvalTool {
     cwd: PathBuf,
     python_path: std::ffi::OsString,
     python_environment: python_runtime::Environment,
-    kernel: Mutex<Option<PyKernel>>,
-    js: Mutex<Option<js_kernel::JsKernel>>,
+    kernel: Arc<Mutex<Option<PyKernel>>>,
+    js: Arc<Mutex<Option<js_kernel::JsKernel>>>,
     // Registry snapshots share this resolver. The active slots above belong
     // only to the selected session; other retained namespaces are bounded.
     session_scope: crate::jobs::JobSessionScope,
+    hub_session_bound: bool,
     cost_scope: crate::cost::CostScope,
-    retained_sessions: Mutex<session::RetainedSessions>,
+    retained_sessions: Arc<Mutex<session::RetainedSessions>>,
+    // Rebinding an owned tool retires this storage incarnation. A background
+    // executor shares its slots and lease, but cannot follow it to a new owner.
+    retired: Arc<std::sync::atomic::AtomicBool>,
     // Slot mutexes protect storage, not execution: each runner takes its
     // kernel out across awaits. Keep this lease until it returns or drops.
     execution: Arc<futures::lock::Mutex<()>>,
@@ -228,6 +233,9 @@ pub struct EvalTool {
     judge: Option<crate::judgment::Judge>,
     // Capture host storage policy with the tool, not from a later eval cell.
     completion_artifacts: PathBuf,
+    // Present only on an admitted native job's executor, never in a kernel.
+    background_host: Option<Arc<dyn crate::tools::ToolInvocationHost>>,
+    background_session: Option<String>,
 }
 
 impl EvalTool {
@@ -237,14 +245,18 @@ impl EvalTool {
             cwd: cwd.to_path_buf(),
             python_path,
             python_environment,
-            kernel: Mutex::new(None),
-            js: Mutex::new(None),
+            kernel: Arc::new(Mutex::new(None)),
+            js: Arc::new(Mutex::new(None)),
             session_scope: crate::jobs::JobSessionScope::default(),
+            hub_session_bound: false,
             cost_scope: crate::cost::CostScope::default(),
-            retained_sessions: Mutex::new(session::RetainedSessions::default()),
+            retained_sessions: Arc::new(Mutex::new(session::RetainedSessions::default())),
+            retired: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             execution: Arc::new(futures::lock::Mutex::new(())),
             judge: None,
             completion_artifacts: crate::config::Config::global_dir().join("tool-output-artifacts"),
+            background_host: None,
+            background_session: None,
         }
     }
 
@@ -406,6 +418,7 @@ impl EvalTool {
     }
 
     /// Bridge dispatch shared by both kernels.
+    #[cfg(test)]
     async fn run_bridge_call_parts(
         &self,
         tool_name: &str,
@@ -414,7 +427,16 @@ impl EvalTool {
         // Result projection is an operation on the existing bridge, not a
         // second dispatch path or authority to call additional tools.
         let request = bridge_result::Request::parse(tool_name, input)?;
-        let tool: Box<dyn Tool> = match request.name.as_str() {
+        let tool = self.standalone_bridge_tool(&request.name)?;
+        match tool.execute("eval-bridge", request.args, None).await {
+            Ok(output) if request.structured => bridge_result::structured(&output),
+            Ok(output) => bridge_result::text(&output),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    fn standalone_bridge_tool(&self, name: &str) -> std::result::Result<Box<dyn Tool>, String> {
+        Ok(match name {
             "read" => Box::new(crate::tools::ReadTool::new(&self.cwd)),
             "grep" => Box::new(crate::tools::GrepTool::new(&self.cwd)),
             "find" => Box::new(crate::tools::FindTool::new(&self.cwd)),
@@ -424,12 +446,7 @@ impl EvalTool {
                     "EVAL_BRIDGE_DENIED: tool `{other}` is not on the bridge whitelist (read|grep|find|ls)"
                 ));
             }
-        };
-        match tool.execute("eval-bridge", request.args, None).await {
-            Ok(output) if request.structured => bridge_result::structured(&output),
-            Ok(output) => bridge_result::text(&output),
-            Err(err) => Err(err.to_string()),
-        }
+        })
     }
 
     /// Run one cell: writes the request line, then reads the response on a
@@ -740,6 +757,13 @@ impl Tool for EvalTool {
     fn description(&self) -> &str {
         "Run a Python or JavaScript cell in a persistent kernel. Cells execute \
          one at a time within this session and return the final expression. \
+         Set background=true to run the whole cell as a native session job and \
+         return its jobId immediately. Use the top-level jobs tool to list, \
+         wait or cancel; later eval cells still queue behind this cell. \
+         Completed session-mode cells retain their variables. Background jobs \
+         keep one fixed timeout_secs lifetime including admission and queueing, \
+         and retain screened progress plus the final result in jobs output. \
+         They require an explicitly retaining host and enabled jobs controls. \
          Set kernel_mode=per_call for a fresh private kernel, retired after \
          this call without reading or resetting either session kernel. \
          Set reset=true to discard the selected language's state before this \
@@ -766,8 +790,11 @@ impl Tool for EvalTool {
          Module state is cached until reset. No package, network or Node imports. \
          In either language await tool.call(name, args) calls an enabled Agent \
          tool and returns text; await tool.result(name, args) preserves native \
-         content blocks, details and isError. Every nested call uses the current \
-         approval, plan, extension-hook and secrets policies. At most 64 host \
+         content blocks, details and isError. await tool.batch([{name, args}, ...]) \
+         runs 1–16 calls with bounded compatible concurrency and ordered mutation \
+         barriers. Its ordered items contain result or error; also inspect each \
+         result.isError. Every nested call uses the current approval, plan, \
+         extension-hook and secrets policies. At most 64 scalar and batch tool \
          calls per cell, all within this cell's deadline; eval and xdev cannot \
          be called recursively. Call discoverable tools by their actual names. \
          Standalone embeddings retain only the local read/grep/find/ls bridge. \
@@ -794,6 +821,17 @@ impl Tool for EvalTool {
          or await workpool(agent=...,concurrency=...) in Python creates a lazy \
          native pool; await pool.push([prompts]) atomically admits a batch and \
          returns fixed item handles. One session job owns 1-8 reusable workers. \
+         Set maxBatchSize in JS or max_batch_size in Python to 1-8 (default 1) \
+         to group queued assignments into fewer model turns. This limit is \
+         frozen at launch. Grouped items retain separate keyed JSON results, \
+         available after the full turn settles by default; outputSchema / output_schema \
+         validates each item's data independently. \
+         Grouped shared-workspace pools may set yieldResults:true in JS or \
+         yield_results=True in Python to let children publish terminal item \
+         results early through a native yield tool. This frozen option requires \
+         a group limit above 1 and rejects worktree isolation. Accepted items \
+         survive later child failure; physical reuse and aggregate completion \
+         still wait for the final RPC idle barrier. \
          pool.items retains handles; await pool.peek() or pool.status() returns \
          one bounded summary manifest. Use item.output() or item.wait() for full \
          results. pool.drain({cursor,timeout,maxItems}) in JS or \
@@ -803,6 +841,8 @@ impl Tool for EvalTool {
          JS workpool.mapReduce(source,map,reduce,initial,options) and Python \
          workpool.map_reduce(source,map,reduce,initial,**options) consume \
          iterables with bounded admission and reduce full results as they settle. \
+         Their admission window is min(32,maxItems,concurrency*maxBatchSize), \
+         using max_items and max_batch_size in Python. \
          Put launch options in pool; errors retain pool, cursor and progress. \
          Idle workers prefer lower observed active context pressure. \
          await pool.finish() seals admission and returns the aggregate \
@@ -918,9 +958,14 @@ impl Tool for EvalTool {
                     "default": "session",
                     "description": "session retains interpreter state; per_call starts fresh and retires it after the call. Neither mode isolates filesystem/process effects."
                 },
+                "background": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Run this entire cell as a native session-owned job and return jobId. Existing kernel_mode and serialization apply; use the top-level jobs tool for list/wait/cancel. Encoded requests are limited to 256 KiB and retained complete results to the native jobs 1 MiB limit."
+                },
                 "timeout_secs": {
                     "type": "integer",
-                    "description": "Active cell budget in seconds (default 30, clamped to 1–600); excludes waiting for another cell"
+                    "description": "Cell budget in seconds (default 30, clamped to 1–600). Foreground excludes queueing; background uses one fixed lifetime including admission, queueing and execution."
                 },
                 "soft_timeout_secs": {
                     "type": "integer",
@@ -1131,7 +1176,7 @@ mod tests {
             let pid = sysinfo::Pid::from_u32(pid);
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
-                let mut system = sysinfo::System::new();
+                let mut system = sysinfo::System::new().expect("initialize sysinfo");
                 system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
                 if system.process(pid).is_none_or(|process| {
                     index != 0 && cfg!(unix) && process.status() == sysinfo::ProcessStatus::Zombie

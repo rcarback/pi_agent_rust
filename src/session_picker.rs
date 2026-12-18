@@ -2,7 +2,6 @@
 //!
 //! Provides an interactive list for choosing which session to resume.
 
-use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,7 +12,9 @@ use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::session::{Session, encode_cwd};
 use crate::session_index::session_file_stats;
-use crate::session_index::{SessionIndex, SessionMeta, build_meta_from_file, is_session_file_path};
+use crate::session_index::{
+    DiscoveryWorkspace, SessionIndex, SessionMeta, build_meta_from_file, is_session_file_path,
+};
 use crate::theme::{Theme, TuiStyles};
 
 mod browse;
@@ -205,17 +206,16 @@ pub fn list_sessions_for_cwd() -> Vec<SessionMeta> {
 pub async fn pick_session(override_dir: Option<&Path>) -> Option<Session> {
     let cwd = std::env::current_dir().ok()?;
     let base_dir = override_dir.map_or_else(Config::sessions_dir, PathBuf::from);
-    let sessions = list_sessions_for_project(&cwd, override_dir);
+    let (sessions, alternates) = session_choices_for_project(&cwd, override_dir);
 
     if sessions.is_empty() {
         return None;
     }
 
+    let workspace = DiscoveryWorkspace::new(&cwd);
     if sessions.len() == 1 {
         // Only one session, just open it
-        let mut session = Session::open(&sessions[0].path).await.ok()?;
-        session.session_dir = Some(base_dir);
-        return Some(session);
+        return Session::open_picker_choice(&sessions[0], &alternates, &base_dir, &workspace).await;
     }
 
     let config = Config::load().unwrap_or_default();
@@ -236,24 +236,26 @@ pub async fn pick_session(override_dir: Option<&Path>) -> Option<Session> {
                 return None;
             }
 
-            if let Some(path) = picker.selected_path() {
-                let mut session = Session::open(path).await.ok()?;
-                session.session_dir = Some(base_dir);
-                Some(session)
-            } else {
-                None
-            }
+            let selected = picker.sessions.get(picker.chosen?)?;
+            Session::open_picker_choice(selected, &alternates, &base_dir, &workspace).await
         }
         Err(_) => None,
     }
 }
 
 pub fn list_sessions_for_project(cwd: &Path, override_dir: Option<&Path>) -> Vec<SessionMeta> {
+    session_choices_for_project(cwd, override_dir).0
+}
+
+fn session_choices_for_project(
+    cwd: &Path,
+    override_dir: Option<&Path>,
+) -> (Vec<SessionMeta>, HashMap<String, Vec<String>>) {
     let base_dir = override_dir.map_or_else(Config::sessions_dir, PathBuf::from);
     let project_session_dir = base_dir.join(encode_cwd(cwd));
-    let cwd_key = cwd.display().to_string();
+    let workspace = DiscoveryWorkspace::new(cwd);
     let index = SessionIndex::for_sessions_root(&base_dir);
-    let mut sessions = index.discover_sessions(&cwd_key);
+    let sessions = index.discover_sessions_for_workspace(&workspace);
 
     let mut missing_paths = Vec::new();
     let mut by_path = HashMap::new();
@@ -281,54 +283,11 @@ pub fn list_sessions_for_project(cwd: &Path, override_dir: Option<&Path>) -> Vec
         by_path.insert(meta.path.clone(), meta);
     }
 
-    // Issue #199: the map above dedups by raw path STRING only, so one
-    // session can surface twice — the index row and the directory scan can
-    // spell the same file differently (symlinked sessions root, macOS
-    // /tmp vs /private/tmp), and a session persisted under both store
-    // backends (`.jsonl` + `.sqlite`) yields two files with the same header
-    // id and identical content. Collapse rows sharing a session id, keeping
-    // the most recently modified (then largest) representative.
-    let mut by_id: HashMap<String, SessionMeta> = HashMap::new();
-    let mut anonymous = Vec::new();
-    for meta in by_path.into_values() {
-        // The storage folder is historical provenance. Reattachment moves
-        // discovery to the latest binding even when this file was found by
-        // scanning its original project's folder.
-        if Path::new(&meta.cwd) != cwd {
-            continue;
-        }
-        if meta.id.is_empty() {
-            anonymous.push(meta);
-            continue;
-        }
-        match by_id.entry(meta.id.clone()) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                let current = entry.get();
-                if (meta.last_modified_ms, meta.message_count, meta.size_bytes)
-                    > (
-                        current.last_modified_ms,
-                        current.message_count,
-                        current.size_bytes,
-                    )
-                {
-                    entry.insert(meta);
-                }
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(meta);
-            }
-        }
-    }
-
-    sessions = by_id.into_values().chain(anonymous).collect();
-    // Pagination belongs in the UI, not the data source. Older sessions must
-    // remain resumable/searchable, with deterministic ordering for mtime ties.
-    sessions.sort_by(|a, b| {
-        Reverse(a.last_modified_ms)
-            .cmp(&Reverse(b.last_modified_ms))
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    sessions
+    crate::session_index::picker_rows(
+        by_path
+            .into_values()
+            .filter(|meta| workspace.matches(&meta.cwd)),
+    )
 }
 
 fn indexed_session_path_is_missing(path: &Path) -> bool {
@@ -591,10 +550,12 @@ fn remove_sidecar_dir_best_effort(sidecar_path: &Path, trash_cmd: &str) -> Resul
 }
 
 fn try_trash_with_cmd(path: &Path, trash_cmd: &str) -> bool {
-    let child = std::process::Command::new(trash_cmd)
+    let mut command = std::process::Command::new(trash_cmd);
+    command
+        .env_remove("OSC7577_TOKEN")
         .arg(path)
-        .stdin(std::process::Stdio::null())
-        .spawn();
+        .stdin(std::process::Stdio::null());
+    let child = crate::tools::guard_process_spawn(|| command.spawn());
     let mut child = match child {
         Ok(child) => child,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
@@ -1209,6 +1170,39 @@ mod tests {
         assert!(found.metas.is_empty());
         assert!(found.failed_paths.is_empty());
         assert_eq!(take_session_scan_parse_count(), 0);
+    }
+
+    #[test]
+    fn project_picker_matches_the_attached_workspace_after_index_and_disk_merge() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let storage = tmp.path().join("sessions");
+        let project = tmp.path().join("project");
+        let child = project.join("child");
+        fs::create_dir_all(&child).expect("project");
+        let requested = child.join("..");
+        let historical = storage.join("old-storage-folder");
+        let scanned = storage.join(encode_cwd(&requested));
+        fs::create_dir_all(&historical).expect("historical sessions");
+        fs::create_dir_all(&scanned).expect("current sessions");
+        let canonical = project.canonicalize().expect("canonical project");
+        for (id, cwd, folder) in [
+            ("attached", &canonical, &historical),
+            ("another-workspace", &child, &scanned),
+        ] {
+            let mut header = SessionHeader::new();
+            header.id = id.to_owned();
+            header.cwd = cwd.display().to_string();
+            fs::write(
+                folder.join(format!("{id}.jsonl")),
+                serde_json::to_vec(&header).expect("encode header"),
+            )
+            .expect("write session");
+        }
+
+        let rows = list_sessions_for_project(&requested, Some(&storage));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "attached");
+        assert_eq!(rows[0].cwd, canonical.display().to_string());
     }
 
     #[test]

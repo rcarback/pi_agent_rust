@@ -598,6 +598,13 @@ impl ExtensionSession for InteractiveExtensionSession {
 }
 
 pub fn format_extension_ui_prompt(request: &ExtensionUiRequest) -> String {
+    render_extension_ui_prompt(request, None).0
+}
+
+pub fn render_extension_ui_prompt(
+    request: &ExtensionUiRequest,
+    selected: Option<usize>,
+) -> (String, Option<usize>) {
     let title = request
         .payload
         .get("title")
@@ -627,16 +634,30 @@ pub fn format_extension_ui_prompt(request: &ExtensionUiRequest) -> String {
     let capability = capability_identity
         .map(|(_, capability)| super::tool_render::sanitize_terminal_line(capability));
 
-    match request.method.as_str() {
+    let mut focused_line = None;
+    let mut text = match request.method.as_str() {
         "confirm" => {
-            capability.as_deref().map_or_else(
+            let mut out = capability.as_deref().map_or_else(
                 || format!("[{provenance}] confirm: {title}\n{message}\n\nEnter yes/no, or 'cancel'."),
                 |capability| {
                     format!(
                         "[{provenance}] capability request: {capability}\n{message}\n\nEnter yes/no, or 'cancel'."
                     )
                 },
-            )
+            );
+            if let Some(selected) = selected {
+                for (index, label) in ["Yes", "No"].iter().enumerate() {
+                    out.push('\n');
+                    let cursor = if index == selected {
+                        focused_line = Some(out.lines().count());
+                        '>'
+                    } else {
+                        ' '
+                    };
+                    let _ = write!(out, "{cursor} {}) {label}", index + 1);
+                }
+            }
+            out
         }
         "select" => {
             let options = request
@@ -659,7 +680,13 @@ pub fn format_extension_ui_prompt(request: &ExtensionUiRequest) -> String {
                     .or_else(|| opt.as_str())
                     .unwrap_or("");
                 let label = super::tool_render::sanitize_terminal_line(label);
-                let _ = writeln!(&mut out, "  {}) {label}", idx + 1);
+                let cursor = if selected == Some(idx) {
+                    focused_line = Some(out.lines().count());
+                    '>'
+                } else {
+                    ' '
+                };
+                let _ = writeln!(&mut out, "{cursor} {}) {label}", idx + 1);
             }
             out.push_str("\nEnter a number, label, or 'cancel'.");
             out
@@ -667,7 +694,11 @@ pub fn format_extension_ui_prompt(request: &ExtensionUiRequest) -> String {
         "input" => format!("[{provenance}] input: {title}\n{message}"),
         "editor" => format!("[{provenance}] editor: {title}\n{message}"),
         _ => format!("[{provenance}] {title} {message}"),
+    };
+    if selected.is_some() && matches!(request.method.as_str(), "select" | "confirm") {
+        text.push_str("\nUp/Down: move  Enter: confirm  Esc: cancel (or type an answer)");
     }
+    (text, focused_line)
 }
 
 pub fn parse_extension_ui_response(
@@ -688,7 +719,9 @@ pub fn parse_extension_ui_response(
         "confirm" => {
             let value = match trimmed.to_lowercase().as_str() {
                 "y" | "yes" | "true" | "1" => true,
-                "n" | "no" | "false" | "0" => false,
+                // The keyboard picker labels No as option 2. Keep 0 as the
+                // legacy numeric alias while accepting the displayed number.
+                "n" | "no" | "false" | "0" | "2" => false,
                 _ => {
                     return Err("Invalid confirmation. Enter yes/no, or 'cancel'.".to_string());
                 }
@@ -850,6 +883,7 @@ mod tests {
             AgentConfig::default(),
         );
         let agent = Arc::new(Mutex::new(InteractiveAgent {
+            plans: super::plan_commands::PlanController::default(),
             handle: crate::sdk::AgentSessionHandle::from_session_with_listeners(
                 AgentSession::new(
                     agent,
@@ -1255,6 +1289,43 @@ mod tests {
             format_extension_ui_prompt(&request),
             "[trusted-extension] select: Choose\n  1) First forged visible\n\nEnter a number, label, or 'cancel'."
         );
+    }
+
+    #[test]
+    fn confirmation_numbers_match_picker_choices_and_preserve_legacy_aliases() {
+        for request in [
+            ExtensionUiRequest::new("numeric-confirm", "confirm", json!({})),
+            ExtensionUiRequest::new_capability_prompt(
+                "numeric-capability",
+                "test-extension",
+                "exec",
+                json!({}),
+            ),
+        ] {
+            for (input, allow) in [("1", true), ("2", false), ("0", false), ("no", false)] {
+                let response = parse_extension_ui_response(&request, input)
+                    .expect("displayed and legacy numeric choices must parse");
+                assert_eq!(response.id, request.id);
+                assert!(!response.cancelled);
+                let expected = if request.is_capability_prompt() {
+                    json!({"allow": allow, "persist": false, "remember": false})
+                } else {
+                    json!(allow)
+                };
+                assert_eq!(response.value, Some(expected), "input: {input}");
+            }
+
+            for invalid in ["3", "-1", "", "2nd"] {
+                assert!(
+                    parse_extension_ui_response(&request, invalid).is_err(),
+                    "out-of-range or incomplete input must not resolve: {invalid:?}"
+                );
+            }
+            let cancelled = parse_extension_ui_response(&request, "cancel")
+                .expect("cancel remains a dismissal");
+            assert!(cancelled.cancelled);
+            assert!(cancelled.value.is_none());
+        }
     }
 
     #[test]

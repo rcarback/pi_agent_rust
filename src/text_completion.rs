@@ -20,7 +20,7 @@ const MAX_STREAM_EVENTS: usize = 65_536;
 /// A ready stream must return control to its deadline/owner, not consume the
 /// entire event budget in one poll. This is a scheduling bound, independent
 /// of the request-wide event and output bounds.
-const READY_EVENT_BATCH: usize = 64;
+pub const READY_EVENT_BATCH: usize = 64;
 /// Bound the raw input before cloning or applying the detector. A projection
 /// that cannot inspect a field must omit it, never send an unscreened prefix.
 pub const MAX_INPUT_BYTES: usize = 256 * 1024;
@@ -46,6 +46,8 @@ pub struct AuxiliaryPrivacy {
 pub struct AuxiliaryPrivacySnapshot {
     privacy: AuxiliaryPrivacy,
     known_secrets: crate::secrets::SecretVault,
+    available: bool,
+    additional: Vec<Self>,
 }
 
 impl AuxiliaryPrivacySnapshot {
@@ -54,6 +56,8 @@ impl AuxiliaryPrivacySnapshot {
         Self {
             privacy,
             known_secrets: crate::secrets::SecretVault::default(),
+            available: true,
+            additional: Vec::new(),
         }
     }
 
@@ -65,6 +69,42 @@ impl AuxiliaryPrivacySnapshot {
         Self {
             privacy,
             known_secrets: known_secrets.clone(),
+            available: true,
+            additional: Vec::new(),
+        }
+    }
+
+    /// A nonfallible snapshot factory may observe its owning Agent being
+    /// revoked. Preserve that refusal in the owned value instead of replacing
+    /// unavailable privacy with an empty vault or permissive default policy.
+    #[must_use]
+    pub(crate) fn unavailable() -> Self {
+        Self {
+            privacy: AuxiliaryPrivacy::default(),
+            known_secrets: crate::secrets::SecretVault::default(),
+            available: false,
+            additional: Vec::new(),
+        }
+    }
+
+    /// Preserve admission-time protection while also applying a fresh live
+    /// projection. Each policy inspects the original material before earlier
+    /// redaction can hide a required refusal. Separate vaults may assign
+    /// different values the same local placeholder ID, so compose projections
+    /// instead of merging their maps.
+    #[must_use]
+    pub(crate) fn and(mut self, additional: Self) -> Self {
+        self.additional.push(additional);
+        self
+    }
+
+    fn require_available(&self) -> Result<()> {
+        if self.available {
+            Ok(())
+        } else {
+            Err(Error::validation(
+                "PI_AUXILIARY_PRIVACY_UNAVAILABLE: owning tool host was revoked",
+            ))
         }
     }
 
@@ -73,20 +113,40 @@ impl AuxiliaryPrivacySnapshot {
     /// live Agent vault. The caller owns the input shape and byte limits and
     /// excludes binary image evidence from this text-only projection.
     pub(crate) fn capture_json(&mut self, value: &serde_json::Value) -> Result<()> {
+        self.require_available()?;
         redact_json_with_vault(value, &self.privacy, &mut self.known_secrets)?;
+        for additional in &mut self.additional {
+            additional.capture_json(value)?;
+        }
         Ok(())
     }
 
     /// Screen provider-bound fields using the frozen policy and discoveries.
     /// The returned text cannot export restorable secret placeholders.
     pub(crate) fn project_inputs(&self, parts: &[&str]) -> Result<Vec<String>> {
-        redact_inputs_with_vault(parts, &self.privacy, &self.known_secrets)
+        self.require_available()?;
+        let mut protected = redact_inputs_with_vault(parts, &self.privacy, &self.known_secrets)?;
+        for additional in &self.additional {
+            // A stricter live policy must inspect the source, including values
+            // that the admission policy has already replaced with a marker.
+            additional.project_inputs(parts)?;
+            let parts = protected.iter().map(String::as_str).collect::<Vec<_>>();
+            protected = additional.project_inputs(&parts)?;
+        }
+        Ok(protected)
     }
 
     /// Project a bounded complete native result before any durable output or
     /// completion notice. The caller owns the serialization-size budget.
     pub(crate) fn project_json(&self, value: &serde_json::Value) -> Result<serde_json::Value> {
-        redact_json_with_vault(value, &self.privacy, &mut self.known_secrets.clone())
+        self.require_available()?;
+        let mut protected =
+            redact_json_with_vault(value, &self.privacy, &mut self.known_secrets.clone())?;
+        for additional in &self.additional {
+            additional.project_json(value)?;
+            protected = additional.project_json(&protected)?;
+        }
+        Ok(protected)
     }
 }
 
@@ -253,6 +313,25 @@ where
             return Err(Error::api("text completion exceeded stream event budget"));
         }
         match event? {
+            StreamEvent::Snapshot { partial, update } => {
+                if matches!(
+                    update,
+                    crate::model::StreamUpdate::ToolCallStart { .. }
+                        | crate::model::StreamUpdate::ToolCallDelta { .. }
+                        | crate::model::StreamUpdate::ToolCallEnd { .. }
+                ) {
+                    return Err(Error::api(
+                        "tool-free text completion requested a tool call",
+                    ));
+                }
+                // Cumulative snapshots replace earlier previews. Counting the
+                // entire text again per token would exhaust a small budget on
+                // a perfectly bounded reply.
+                delta_bytes = delta_bytes.max(text_preview_bytes(&partial, max_bytes)?);
+            }
+            StreamEvent::Start { partial } => {
+                text_preview_bytes(&partial, max_bytes)?;
+            }
             StreamEvent::TextDelta { delta, .. } => {
                 delta_bytes = delta_bytes
                     .checked_add(delta.len())
@@ -325,6 +404,27 @@ where
     ))
 }
 
+fn text_preview_bytes(message: &crate::model::AssistantMessage, max_bytes: usize) -> Result<usize> {
+    let mut bytes = 0usize;
+    for block in &message.content {
+        match block {
+            ContentBlock::Text(text) => {
+                bytes = bytes
+                    .checked_add(text.text.len())
+                    .filter(|total| *total <= max_bytes)
+                    .ok_or_else(|| Error::api("text completion exceeded output byte budget"))?;
+            }
+            ContentBlock::ToolCall(_) => {
+                return Err(Error::api(
+                    "tool-free text completion requested a tool call",
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(bytes)
+}
+
 /// Yield exactly once after real progress. An idle provider is never
 /// self-woken: its next() future continues to own readiness notification.
 pub async fn yield_ready_batch() {
@@ -368,6 +468,56 @@ mod tests {
 
     async fn read(events: Vec<StreamEvent>, max_bytes: usize) -> Result<String> {
         collect_text(futures::stream::iter(events.into_iter().map(Ok)), max_bytes).await
+    }
+
+    fn snapshot(content: Vec<ContentBlock>) -> StreamEvent {
+        StreamEvent::Snapshot {
+            partial: std::sync::Arc::new(AssistantMessage {
+                content,
+                ..Default::default()
+            }),
+            update: crate::model::StreamUpdate::TextDelta {
+                content_index: 0,
+                delta: String::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn cumulative_previews_count_content_once_and_cannot_hide_tools_or_oversize_text() {
+        futures::executor::block_on(async {
+            let mut events = ["a", "ab", "abc", "abc"]
+                .into_iter()
+                .map(|text| snapshot(vec![ContentBlock::Text(TextContent::new(text))]))
+                .collect::<Vec<_>>();
+            events.push(done("abc"));
+            assert_eq!(read(events, 3).await.unwrap(), "abc");
+
+            for content in [
+                vec![ContentBlock::Text(TextContent::new("four"))],
+                vec![
+                    ContentBlock::Text(TextContent::new("ok")),
+                    ContentBlock::ToolCall(ToolCall {
+                        id: "hidden".into(),
+                        name: "write".into(),
+                        arguments: serde_json::json!({}),
+                        thought_signature: None,
+                    }),
+                ],
+            ] {
+                // The benign terminal must not erase a forbidden preview.
+                assert!(read(vec![snapshot(content), done("ok")], 3).await.is_err());
+            }
+            assert!(
+                read(
+                    vec![snapshot(vec![ContentBlock::Text(TextContent::new("ok"))])],
+                    3,
+                )
+                .await
+                .is_err(),
+                "a snapshot alone is never a successful completion"
+            );
+        });
     }
 
     #[test]
@@ -436,6 +586,103 @@ mod tests {
         let retained = snapshot.project_json(&serde_json::json!({"text":secret}))?;
         assert_eq!(retained, serde_json::json!({"text":"<pi-secret:redacted>"})); // ubs:ignore -- Provider echoes must remain protected at retained-result publication.
         Ok(())
+    }
+
+    #[test]
+    fn composed_snapshots_keep_original_and_late_discoveries_private() -> Result<()> {
+        let original_secret = "admissionCredentialValue123456";
+        let late_secret = "laterCredentialValue789012";
+        let mut admission = AuxiliaryPrivacySnapshot::from_privacy(AuxiliaryPrivacy::default());
+        admission.capture_json(&serde_json::json!({"api_key": original_secret}))?;
+        let mut live = AuxiliaryPrivacySnapshot::from_privacy(AuxiliaryPrivacy::default());
+        live.capture_json(&serde_json::json!({"api_key": late_secret}))?;
+        let combined = admission.and(live);
+
+        assert_eq!(
+            combined.project_inputs(&[original_secret, late_secret, "ordinary context"])?,
+            [
+                "<pi-secret:redacted>",
+                "<pi-secret:redacted>",
+                "ordinary context"
+            ]
+        ); // ubs:ignore -- Both independent vaults must protect opaque values after composition.
+        let protected = combined.project_json(&serde_json::json!({
+            "first": original_secret,
+            "second": late_secret,
+            "count": 2,
+        }))?;
+        assert_eq!(
+            protected,
+            serde_json::json!({
+                "first": "<pi-secret:redacted>",
+                "second": "<pi-secret:redacted>",
+                "count": 2,
+            })
+        ); // ubs:ignore -- Descriptive projection preserves clean native field types.
+        Ok(())
+    }
+
+    #[test]
+    fn composed_snapshots_preserve_each_block_policy_before_redaction() {
+        let secret = "sk-abcdefghijklmnopqrstuvwxyz012345";
+        let blocked = AuxiliaryPrivacy::from_settings(Some(&crate::secrets::SecretsSettings {
+            mode: Some("block".to_string()),
+            ..Default::default()
+        }));
+        for block_first in [false, true] {
+            let first = if block_first {
+                blocked.clone()
+            } else {
+                AuxiliaryPrivacy::default()
+            };
+            let second = if block_first {
+                AuxiliaryPrivacy::default()
+            } else {
+                blocked.clone()
+            };
+            let combined = AuxiliaryPrivacySnapshot::from_privacy(first)
+                .and(AuxiliaryPrivacySnapshot::from_privacy(second));
+            for error in [
+                combined
+                    .project_inputs(&[secret])
+                    .expect_err("block original text"),
+                combined
+                    .project_json(&serde_json::json!({"text": secret}))
+                    .expect_err("block original JSON"),
+            ] {
+                assert!(error.to_string().contains("PI_SECRET_BLOCK")); // ubs:ignore -- Neither admission nor live block policy may be weakened by another projection.
+                assert!(!error.to_string().contains(secret)); // ubs:ignore -- Refusal must not echo the blocked material.
+            }
+        }
+    }
+
+    #[test]
+    fn unavailable_privacy_fails_closed_at_every_projection_boundary() {
+        for combined in [false, true] {
+            let mut snapshot = if combined {
+                AuxiliaryPrivacySnapshot::from_privacy(AuxiliaryPrivacy::default())
+                    .and(AuxiliaryPrivacySnapshot::unavailable())
+            } else {
+                AuxiliaryPrivacySnapshot::unavailable()
+            };
+            for error in [
+                snapshot
+                    .capture_json(&serde_json::json!({"text": "clean"}))
+                    .expect_err("unavailable input discovery"),
+                snapshot
+                    .project_inputs(&["clean"])
+                    .expect_err("unavailable text"),
+                snapshot
+                    .project_json(&serde_json::json!({"text": "clean"}))
+                    .expect_err("unavailable JSON"),
+            ] {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("PI_AUXILIARY_PRIVACY_UNAVAILABLE")
+                ); // ubs:ignore -- An unavailable live owner must never become a permissive empty snapshot.
+            }
+        }
     }
 
     #[test]

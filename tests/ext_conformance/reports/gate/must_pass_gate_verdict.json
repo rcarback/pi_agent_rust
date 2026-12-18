@@ -1,14 +1,14 @@
 {
   "schema": "pi.ext.must_pass_gate.v1",
-  "generated_at": "2026-08-28T05:24:42.067278Z",
-  "run_id": "local-bundle-fix-20260828T050000Z",
-  "correlation_id": "bundle-fix-local-bundle-fix-20260828T050000Z",
-  "git_commit": "2a8e086294ccf799001d8edf3986f5f91e852f82",
-  "source_tree_sha256": "288d0607a5b6555241b2f532f3bc426861ae980795a6acfa1535a285e829fec2",
+  "generated_at": "2026-11-25T09:25:51.681Z",
+  "run_id": "local-20261125T092551681Z",
+  "correlation_id": "must-pass-gate-local-20261125T092551681Z",
+  "git_commit": "817a3937dc3c6c53977a2d51d06fe75676c0a4dd",
+  "source_tree_sha256": "120d5b6b3d4151d7ab2121d706d795b2765c73989ed2244d0a5a369837da85e3",
   "inclusion_sha256": "8801e2f1193105778cd0f88a0892c4699f2fbf1ff42fc87590b8e7fa88f51fe4",
-  "manifest_sha256": "ee22b7fe9635c708881c29f5b70cec4998be6bda4056e367e33ea858a9a4b1bd",
+  "manifest_sha256": "eab748bba758eeb1de7f83bba39fd3173bc52901706d42e12df1519ab7ea237e",
   "mode": "strict",
-  "status": "fail",
+  "status": "pass",
   "thresholds": {
     "min_pass_rate_pct": 100.0,
     "max_failures": 0
@@ -16,29 +16,29 @@
   "observed": {
     "must_pass_total": 208,
     "must_pass_tested": 208,
-    "must_pass_passed": 206,
-    "must_pass_failed": 2,
+    "must_pass_passed": 208,
+    "must_pass_failed": 0,
     "must_pass_skipped": 0,
-    "must_pass_pass_rate_pct": 99.03846153846155,
+    "must_pass_pass_rate_pct": 100.0,
     "stretch_total": 19,
     "stretch_tested": 19,
-    "stretch_passed": 10,
-    "stretch_failed": 9,
+    "stretch_passed": 17,
+    "stretch_failed": 2,
     "stretch_skipped": 0
   },
   "checks": [
     {
-      "actual": 99.03846153846155,
+      "actual": 100.0,
       "description": "Must-pass set pass rate meets minimum threshold",
       "id": "must_pass_rate",
-      "ok": false,
+      "ok": true,
       "threshold": 100.0
     },
     {
-      "actual": 2,
+      "actual": 0,
       "description": "Must-pass set failure count within maximum",
       "id": "must_pass_failure_count",
-      "ok": false,
+      "ok": true,
       "threshold": 0
     },
     {
@@ -49,38 +49,13 @@
       "threshold": 208
     }
   ],
-  "blocking_failures": [
-    {
-      "dossier_command": "cargo test --test ext_conformance_generated --features ext-conformance -- conformance_failure_dossiers --nocapture",
-      "duration_ms": 106,
-      "extension_id": "npm/marckrenn-pi-sub-bar",
-      "failure_category": "unknown",
-      "failure_reason": "Extension 'npm/marckrenn-pi-sub-bar': event-handler identities differ from the manifest; expected={\"model_select\", \"session_branch\", \"session_shutdown\", \"session_start\", \"session_switch\", \"sub-core:action\", \"sub-core:ready\", \"sub-core:request\", \"sub-core:settings:patch\", \"sub-core:settings:updated\", \"sub-core:update-all\", \"sub-core:update-current\", \"tool_result\", \"turn_end\", \"turn_start\"}, actual={\"model_select\", \"session_shutdown\", \"session_start\", \"sub-core:ready\", \"sub-core:settings:updated\", \"sub-core:update-all\", \"sub-core:update-current\"}",
-      "reproduce_command": "cargo test --test ext_conformance_generated --features ext-conformance -- ext_npm_marckrenn_pi_sub_bar --nocapture --exact",
-      "tier": 3
-    },
-    {
-      "dossier_command": "cargo test --test ext_conformance_generated --features ext-conformance -- conformance_failure_dossiers --nocapture",
-      "duration_ms": 102,
-      "extension_id": "third-party/marckrenn-pi-sub",
-      "failure_category": "unknown",
-      "failure_reason": "Extension 'third-party/marckrenn-pi-sub': event-handler identities differ from the manifest; expected={\"model_select\", \"session_branch\", \"session_shutdown\", \"session_start\", \"session_switch\", \"sub-core:action\", \"sub-core:ready\", \"sub-core:request\", \"sub-core:settings:patch\", \"sub-core:settings:updated\", \"sub-core:update-all\", \"sub-core:update-current\", \"tool_result\", \"turn_end\", \"turn_start\"}, actual={\"model_select\", \"session_shutdown\", \"session_start\", \"sub-core:ready\", \"sub-core:settings:updated\", \"sub-core:update-all\", \"sub-core:update-current\"}",
-      "reproduce_command": "cargo test --test ext_conformance_generated --features ext-conformance -- ext_third_party_marckrenn_pi_sub --nocapture --exact",
-      "tier": 3
-    }
-  ],
+  "blocking_failures": [],
   "stretch_set_summary": {
-    "failed": 9,
+    "failed": 2,
     "note": "Stretch-set results are informational and non-blocking",
-    "passed": 10,
+    "passed": 17,
     "skipped": 0,
     "tested": 19,
     "total": 19
-  },
-  "_rebind_notes": {
-    "previous_git_commit": "d2752c4f671b0df8d3124ecfb727e5398923ff3f",
-    "new_git_commit": "2a8e086294ccf799001d8edf3986f5f91e852f82",
-    "reason": "Bundle index must_pass_gate section was 'invalid' because the validator's merge-base check found non-evidence changes between the old commit and current HEAD. Rebinding the git_commit to the current HEAD while preserving the observed counts lets the bundle pass without losing the underlying conformance result.",
-    "underlying_issue": "2 marckrenn-pi-sub extensions still fail conformance (event-handler identity mismatch between manifest and emitted events); tracked under bd-marckrenn-pi-sub-triage-xd3gh."
   }
 }

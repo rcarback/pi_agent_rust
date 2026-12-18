@@ -641,10 +641,10 @@ with manifest_path.open("rb") as handle:
 release = manifest.get("profile", {}).get("release", {})
 opt_level = release.get("opt-level")
 strip = release.get("strip")
-if opt_level != "z" or strip is not True:
+if opt_level not in (3, "3") or strip is not True:
     raise SystemExit(
         "release binary measurement control requires Cargo.toml "
-        "[profile.release] opt-level='z' and strip=true"
+        "[profile.release] opt-level=3 and strip=true"
     )
 
 digest = hashlib.sha256()
@@ -664,7 +664,7 @@ payload = {
     "size_bytes": binary_path.stat().st_size,
     "cargo_profile": "release",
     "compiled_profile_family": "release",
-    "compiled_opt_level": "z",
+    "compiled_opt_level": "3",
     "strip": True,
     "profile_source": "Cargo.toml#profile.release",
     "build_command": "cargo build --bin pi --release",
@@ -840,10 +840,10 @@ correlation_id = sys.argv[7]
 
 with manifest_path.open("rb") as handle:
     release = tomllib.load(handle).get("profile", {}).get("release", {})
-if release.get("opt-level") != "z" or release.get("strip") is not True:
+if release.get("opt-level") not in (3, "3") or release.get("strip") is not True:
     raise SystemExit(
         "idle RSS measurement requires Cargo.toml [profile.release] "
-        "opt-level='z' and strip=true"
+        "opt-level=3 and strip=true"
     )
 if source_dirty:
     raise SystemExit("idle RSS release evidence requires source_dirty=false")
@@ -1100,9 +1100,11 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
 
   # Build test binaries
   log_step "Building test binaries..."
-  if VERGEN_GIT_SHA="$GIT_COMMIT_FULL" \
+  if CARGO_BUILD_JOBS="$BUILD_JOBS" \
+    VERGEN_GIT_SHA="$GIT_COMMIT_FULL" \
     VERGEN_GIT_DIRTY="$GIT_DIRTY" \
     "${PHASE2_RUNNER_ARGS[@]}" test --no-run --profile "$CARGO_PROFILE" \
+      -j "$BUILD_JOBS" \
       --message-format=json-render-diagnostics \
       >"$BUILD_TESTS_JSONL_PATH" \
       2>"$OUTPUT_DIR/logs/build_tests.log"; then
@@ -1116,7 +1118,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     log_step "Building criterion benchmarks..."
     for bench in "${!CRITERION_BENCHES[@]}"; do
       bench_name="${CRITERION_BENCHES[$bench]}"
-      bench_build_args=(bench --bench "$bench_name" --no-run --profile "$CARGO_PROFILE")
+      bench_build_args=(bench --bench "$bench_name" --no-run --profile "$CARGO_PROFILE" -j "$BUILD_JOBS")
       if [[ "$bench" == "criterion_pijs" ]]; then
         # Exactly CANONICAL_PIJS_PERF_FEATURES (src/perf_build.rs:44). The gate
         # compares compiled_features by EXACT slice equality
@@ -1129,7 +1131,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
           --features clipboard,image,image-resize,sqlite-sessions,wasm-host
         )
       fi
-      if "${PHASE2_RUNNER_ARGS[@]}" "${bench_build_args[@]}" 2>>"$OUTPUT_DIR/logs/build_benches.log"; then
+      if CARGO_BUILD_JOBS="$BUILD_JOBS" "${PHASE2_RUNNER_ARGS[@]}" "${bench_build_args[@]}" 2>>"$OUTPUT_DIR/logs/build_benches.log"; then
         log_ok "Built bench: $bench_name"
       else
         log_warn "Build warning for bench: $bench_name"
@@ -1140,7 +1142,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
   if suite_selected "perf_budgets" || suite_selected "perf_regression"; then
     release_pi_built=0
     log_step "Building release pi binary for release-size gates..."
-    if "${PHASE2_RUNNER_ARGS[@]}" build --bin pi --release >"$OUTPUT_DIR/logs/build_release_pi.log" 2>&1; then
+    if CARGO_BUILD_JOBS="$BUILD_JOBS" "${PHASE2_RUNNER_ARGS[@]}" build --bin pi --release -j "$BUILD_JOBS" >"$OUTPUT_DIR/logs/build_release_pi.log" 2>&1; then
       release_pi_built=1
       log_ok "Release pi binary built: $TARGET_DIR/release/pi"
       write_binary_size_measurement_control "$TARGET_DIR/release/pi"
@@ -1153,12 +1155,13 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     if [[ "$release_pi_built" -eq 1 ]]; then
       idle_rss_raw_relative="perf/release_evidence/idle_memory_rss.raw.json"
       log_step "Sampling release pi interactive-idle RSS (N=5)..."
-      if PI_IDLE_RSS_RAW_RELATIVE_PATH="$idle_rss_raw_relative" \
+      if CARGO_BUILD_JOBS="$BUILD_JOBS" \
+        PI_IDLE_RSS_RAW_RELATIVE_PATH="$idle_rss_raw_relative" \
         PI_IDLE_RSS_SOURCE_COMMIT="$GIT_COMMIT_FULL" \
         PI_IDLE_RSS_SOURCE_DIRTY="$GIT_DIRTY" \
         PI_IDLE_RSS_CORRELATION_ID="$CORRELATION_ID" \
         PI_BENCH_BUILD_PROFILE=release \
-        "${PHASE2_RUNNER_ARGS[@]}" bench --bench system --profile release -- __idle_rss_control__ \
+        "${PHASE2_RUNNER_ARGS[@]}" bench --bench system --profile release -j "$BUILD_JOBS" -- __idle_rss_control__ \
         >"$OUTPUT_DIR/logs/idle_memory_rss.log" 2>&1; then
         write_idle_rss_measurement_control \
           "$OUTPUT_DIR/logs/idle_memory_rss.log" \
@@ -1320,11 +1323,19 @@ for line_number, line in enumerate(artifact_path.read_text(encoding="utf-8").spl
     if not binary.is_absolute():
         raise SystemExit(f"line {line_number}: binary_path must be absolute")
     binary_parent = binary.parent
-    executable_profile_from_path = (
-        binary_parent.parent.name
-        if binary_parent.name in {"deps", "examples"}
-        else binary_parent.name
-    )
+    binary_parts = binary.parts
+    if binary_parent.name in {"deps", "examples"}:
+        executable_profile_from_path = binary_parent.parent.name
+    elif (
+        binary_parent.name == "out"
+        and len(binary_parts) >= 6
+        and re.fullmatch(r"[0-9a-f]{16}", binary_parts[-3]) is not None
+        and re.fullmatch(r"[A-Za-z0-9_-]+", binary_parts[-4]) is not None
+        and binary_parts[-5] == "build"
+    ):
+        executable_profile_from_path = binary_parts[-6]
+    else:
+        executable_profile_from_path = binary_parent.name
     if executable_profile_from_path != expected_profile:
         raise SystemExit(
             f"line {line_number}: binary path does not identify profile {expected_profile}"
@@ -2299,7 +2310,7 @@ run_test_suite() {
         log_fail "RCH extension benchmark reported local execution"
         exit_code=93
       elif ! grep -Eqs \
-        "^\\[RCH\\] clean-overlay receipt: base=$GIT_COMMIT_FULL overlay-fingerprint=[0-9a-f]{64}$" \
+        "^\\[RCH\\] clean-overlay receipt: base=$GIT_COMMIT_FULL overlay-fingerprint=[0-9a-f]{64}( tree=[0-9a-f]{40})?$" \
         "$result_dir/stdout.log" "$result_dir/stderr.log"; then
         log_fail "RCH extension benchmark has no current-commit clean-overlay receipt"
         exit_code=94
@@ -2423,7 +2434,7 @@ run_test_suite() {
         log_fail "$suite_name producer reported local execution"
         exit_code=93
       elif ! grep -Eqs \
-        "^[[]RCH[]] clean-overlay receipt: base=$GIT_COMMIT_FULL overlay-fingerprint=[0-9a-f]{64}$" \
+        "^[[]RCH[]] clean-overlay receipt: base=$GIT_COMMIT_FULL overlay-fingerprint=[0-9a-f]{64}( tree=[0-9a-f]{40})?$" \
         "$result_dir/stdout.log" "$result_dir/stderr.log"; then
         log_fail "$suite_name producer has no current-commit clean-overlay receipt"
         exit_code=94
@@ -2511,10 +2522,11 @@ run_test_suite() {
       VERGEN_GIT_SHA="$GIT_COMMIT_FULL" \
       VERGEN_GIT_DIRTY="$GIT_DIRTY" \
       RUST_TEST_THREADS="$PARALLELISM" \
+      CARGO_BUILD_JOBS="$BUILD_JOBS" \
       RCH_REQUIRE_REMOTE="${RCH_REQUIRE_REMOTE:-0}" \
       RCH_QUIET=0 \
       RCH_VISIBILITY=summary \
-        "${suite_runner_args[@]}" test --test "$target_name" --profile "$CARGO_PROFILE" -- --nocapture \
+        "${suite_runner_args[@]}" test --test "$target_name" --profile "$CARGO_PROFILE" -j "$BUILD_JOBS" -- --nocapture \
         >"$result_dir/stdout.log" 2>"$result_dir/stderr.log" \
         || exit_code=$?
     if [[ "$exit_code" -eq 0 && "$RUN_EXCLUSIVE_POST_GENERATION_GATE" == true ]]; then
@@ -2529,7 +2541,7 @@ run_test_suite() {
         log_fail "$suite_name reported local execution"
         exit_code=93
       elif ! grep -Eqs \
-        "^[[]RCH[]] clean-overlay receipt: base=$GIT_COMMIT_FULL overlay-fingerprint=[0-9a-f]{64}$" \
+        "^[[]RCH[]] clean-overlay receipt: base=$GIT_COMMIT_FULL overlay-fingerprint=[0-9a-f]{64}( tree=[0-9a-f]{40})?$" \
         "$result_dir/stdout.log" "$result_dir/stderr.log"; then
         log_fail "$suite_name has no current-commit clean-overlay receipt"
         exit_code=94
@@ -2745,13 +2757,25 @@ for index, record in enumerate(records, start=1):
     claimed_sha256 = record.get("binary_sha256")
     config_hash = record.get("config_hash")
     claimed_parts = Path(claimed_path).parts if isinstance(claimed_path, str) else ()
+    claimed_name_match = (
+        re.fullmatch(r"pijs_workload-([0-9a-f]{16})", Path(claimed_path).name)
+        if isinstance(claimed_path, str)
+        else None
+    )
+    claimed_disambiguator = claimed_name_match.group(1) if claimed_name_match else None
+    valid_cargo_layout = claimed_disambiguator is not None and (
+        (len(claimed_parts) >= 3 and claimed_parts[-3:-1] == ("perf", "deps"))
+        or (
+            len(claimed_parts) >= 6
+            and claimed_parts[-6:-1]
+            == ("perf", "build", "pi_agent_rust", claimed_disambiguator, "out")
+        )
+    )
     if (
         not isinstance(claimed_path, str)
         or not Path(claimed_path).is_absolute()
         or any(part in {"", ".", ".."} for part in Path(claimed_path).parts)
-        or re.fullmatch(r"pijs_workload-[0-9a-f]{16}", Path(claimed_path).name) is None
-        or len(claimed_parts) < 3
-        or claimed_parts[-3:-1] != ("perf", "deps")
+        or not valid_cargo_layout
         or not isinstance(claimed_sha256, str)
         or re.fullmatch(r"[0-9a-f]{64}", claimed_sha256) is None
         or not isinstance(config_hash, str)
@@ -2787,7 +2811,7 @@ run_criterion_bench() {
   local remote_execution_verified=false
   local -a criterion_runner_args=("${CARGO_RUNNER_ARGS[@]}")
   local -a criterion_cargo_args=(
-    bench --bench "$bench_name" --profile "$CARGO_PROFILE"
+    bench --bench "$bench_name" --profile "$CARGO_PROFILE" -j "$BUILD_JOBS"
   )
   if [[ "$RUN_EXCLUSIVE_POST_GENERATION_GATE" == true ]]; then
     criterion_runner_args=("${PERF_BENCH_RUNNER_ARGS[@]}")
@@ -2819,6 +2843,7 @@ run_criterion_bench() {
     log_fail "Refusing preexisting Criterion run output: $criterion_dir"
     exit_code=88
   else
+    CARGO_BUILD_JOBS="$BUILD_JOBS" \
     PI_CRITERION_OUTPUT_SUBDIR="$criterion_run_subdir" \
     PI_BENCH_RUN_ID="$CORRELATION_ID" \
     PI_BENCH_CORRELATION_ID="$CORRELATION_ID" \
@@ -2846,7 +2871,7 @@ run_criterion_bench() {
       exit_code=90
     elif [[ "$RUN_EXCLUSIVE_POST_GENERATION_GATE" == true ]] \
       && ! grep -Eqs \
-        "^\\[RCH\\] clean-overlay receipt: base=$GIT_COMMIT_FULL overlay-fingerprint=[0-9a-f]{64}$" \
+        "^\\[RCH\\] clean-overlay receipt: base=$GIT_COMMIT_FULL overlay-fingerprint=[0-9a-f]{64}( tree=[0-9a-f]{40})?$" \
         "$result_dir/stdout.log" "$result_dir/stderr.log"; then
       log_fail "$suite_name has no current-commit clean-overlay receipt"
       exit_code=93
@@ -2993,7 +3018,8 @@ remote_marker_pattern = re.compile(
 local_marker_pattern = re.compile(r"^\[RCH\] local(?: |$)")
 receipt_pattern = re.compile(
     rf"^\[RCH\] clean-overlay receipt: base={re.escape(expected_commit)} "
-    r"overlay-fingerprint=(?P<fingerprint>[0-9a-f]{64})$"
+    r"overlay-fingerprint=(?P<fingerprint>[0-9a-f]{64})"
+    r"(?: tree=[0-9a-f]{40})?$"
 )
 
 required_test_producers = {
@@ -8467,6 +8493,7 @@ if [[ "$CARGO_RUNNER_MODE" == "rch" ]]; then
   )
 fi
 mkdir -p "$POST_GENERATION_BUDGET_DIR"
+CARGO_BUILD_JOBS="$BUILD_JOBS" \
 PERF_EVIDENCE_DIR="$POST_GENERATION_EVIDENCE_DIR" \
 PI_PERF_POST_GENERATION=1 \
 PI_PERF_STRICT=1 \
@@ -8476,7 +8503,7 @@ RCH_REQUIRE_REMOTE=1 \
 RCH_QUIET=0 \
 RCH_VISIBILITY=summary \
 "${POST_GENERATION_RUNNER_ARGS[@]}" test --test perf_budgets --profile "$CARGO_PROFILE" \
-  ci_enforced_budgets_fail_on_regression_or_missing_data -- --exact --nocapture \
+  -j "$BUILD_JOBS" ci_enforced_budgets_fail_on_regression_or_missing_data -- --exact --nocapture \
   > "$POST_GENERATION_BUDGET_DIR/stdout.log" \
   2> "$POST_GENERATION_BUDGET_DIR/stderr.log" \
   || post_generation_budget_exit=$?
@@ -8673,7 +8700,7 @@ if [[ "$post_generation_budget_exit" -eq 0 && "$CARGO_RUNNER_MODE" == "rch" ]]; 
     log_fail "Post-generation perf budget gate reported local execution"
     post_generation_budget_exit=98
   elif ! grep -Eqs \
-    "^\\[RCH\\] clean-overlay receipt: base=$GIT_COMMIT_FULL overlay-fingerprint=[0-9a-f]{64}$" \
+    "^\\[RCH\\] clean-overlay receipt: base=$GIT_COMMIT_FULL overlay-fingerprint=[0-9a-f]{64}( tree=[0-9a-f]{40})?$" \
     "$POST_GENERATION_BUDGET_DIR/stdout.log" \
     "$POST_GENERATION_BUDGET_DIR/stderr.log"; then
     log_fail "Post-generation perf budget gate has no current-commit clean-overlay receipt"

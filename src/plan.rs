@@ -14,36 +14,21 @@
 use crate::tools::ToolEffects;
 use std::sync::{Arc, RwLock};
 
+pub(crate) mod rpc;
 mod session;
 pub use session::{PlanChange, PlanPersistence, SessionPlanReview};
+pub(crate) use session::{
+    bind_recovered_plan_submission, inherit_fork_checkpoint, replacement_system_prompt,
+    startup_plan_mode,
+};
 
-/// Replay the saved plan-mode transitions on the active Session branch.
-/// The caller resets the live PlanState, which keeps approved/pending plans
-/// read-only when their memory-only proposal cannot be reconstructed.
+/// Read saved plan restrictions on the active Session branch, including
+/// checkpoints written without a legacy mode journal. Consumers that cannot
+/// return a validation error must keep an unreadable branch read-only.
+/// Transactional session installers use `startup_plan_mode` before committing
+/// the candidate so an invalid checkpoint preserves the departing session.
 pub(crate) fn replayed_plan_mode(session: &crate::session::Session) -> PlanMode {
-    session
-        .entries_for_current_path()
-        .iter()
-        .filter_map(|entry| {
-            let crate::session::SessionEntry::Custom(custom) = entry else {
-                return None;
-            };
-            if custom.custom_type != "plan_mode" {
-                return None;
-            }
-            custom
-                .data
-                .as_ref()
-                .and_then(|data| data.get("mode"))
-                .and_then(serde_json::Value::as_str)
-        })
-        .fold(PlanMode::Off, |current, mode| match mode {
-            "off" => PlanMode::Off,
-            "planning" | "rejected" => PlanMode::Planning,
-            "pending_approval" => PlanMode::PendingApproval,
-            "approved" => PlanMode::Approved,
-            _ => current,
-        })
+    startup_plan_mode(session).unwrap_or(PlanMode::Planning)
 }
 
 /// Maximum UTF-8 bytes retained for one submitted plan. The tool checks this
@@ -239,6 +224,13 @@ pub struct PlanState {
     inner: Arc<RwLock<PlanStateInner>>,
 }
 
+/// Identity of the active plan context, independent of its changing mode or
+/// proposal. Navigation and explicit model/effort intent retire automatic
+/// model-role ownership; ordinary appends and plan decisions keep it.
+/// Retaining the allocation prevents ABA without invalidating a plan review.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PlanContextOrigin(Arc<()>);
+
 /// An immutable review of one specific submission, shared without copying its
 /// text. A new submission gets a new identity even when its bytes are identical.
 ///
@@ -274,6 +266,7 @@ impl std::fmt::Debug for PlanReview {
 
 #[derive(Debug, Default)]
 struct PlanStateInner {
+    context_origin: PlanContextOrigin,
     mode: PlanMode,
     plan: Option<Arc<str>>,
     /// The SDK-owned prompt pin survives raw gate transitions so SDK exit can
@@ -296,6 +289,28 @@ impl PlanState {
         self.inner
             .read()
             .map_or(PlanMode::Planning, |inner| inner.mode)
+    }
+
+    pub(crate) fn context_origin(&self) -> Option<PlanContextOrigin> {
+        self.inner
+            .read()
+            .ok()
+            .map(|inner| inner.context_origin.clone())
+    }
+
+    pub(crate) fn accepts_context_origin(&self, origin: &PlanContextOrigin) -> bool {
+        self.inner
+            .read()
+            .is_ok_and(|inner| Arc::ptr_eq(&inner.context_origin.0, &origin.0))
+    }
+
+    /// Successful explicit model/effort intent supersedes an automatic role,
+    /// even when it selects the value already in use. Keep proposal identity,
+    /// review approval, prompt pins and the executor gate exactly as they are.
+    pub(crate) fn retire_model_role_ownership(&self) {
+        if let Ok(mut inner) = self.inner.write() {
+            inner.context_origin = PlanContextOrigin::default();
+        }
     }
 
     /// Enter planning. Returns the previous mode.
@@ -423,7 +438,7 @@ impl PlanState {
         inner.previous_model = None;
     }
 
-    /// Install plan-mode state reconstructed for a newly active Session.
+    /// Install plan-mode state reconstructed for a newly active Session or branch.
     ///
     /// Live proposal identity, prompt ownership and the pre-plan model must
     /// never cross a Session boundary. Neither PendingApproval nor Approved
@@ -432,6 +447,7 @@ impl PlanState {
     /// request a new submission, or explicitly exit planning.
     pub fn reset_for_session(&self, mode: PlanMode) {
         let mut inner = self.inner.write().expect("plan state lock");
+        inner.context_origin = PlanContextOrigin::default();
         inner.mode = match mode {
             PlanMode::PendingApproval | PlanMode::Approved => PlanMode::Planning,
             PlanMode::Off | PlanMode::Planning => mode,
@@ -506,6 +522,63 @@ impl PlanState {
 mod tests {
     use super::*;
 
+    #[test]
+    fn saved_restrictions_include_checkpoints_only_on_the_selected_branch() {
+        let mut session = crate::session::Session::in_memory();
+        let root = session.append_custom_entry("root".to_string(), None);
+        let checkpoint = session.append_custom_entry(
+            "plan_checkpoint".to_string(),
+            Some(serde_json::json!({
+                "schema": "pi.plan.checkpoint.v1",
+                "sessionId": session.header.id,
+                "mode": "approved",
+                "plan": "Saved proposal still requires a fresh review",
+            })),
+        );
+        assert_eq!(replayed_plan_mode(&session), PlanMode::Approved);
+        session.append_custom_entry(
+            "plan_mode".to_string(),
+            Some(serde_json::json!({"mode": "off"})),
+        );
+        assert_eq!(replayed_plan_mode(&session), PlanMode::Off);
+        assert!(session.navigate_to(&root));
+        session.append_custom_entry("sibling".to_string(), None);
+        assert_eq!(replayed_plan_mode(&session), PlanMode::Off);
+        assert!(session.navigate_to(&checkpoint));
+        assert_eq!(replayed_plan_mode(&session), PlanMode::Approved);
+    }
+
+    #[test]
+    fn unreadable_saved_plan_restrictions_fail_closed_for_infallible_consumers() {
+        for data in [
+            None,
+            Some(serde_json::json!({
+                "schema": "pi.plan.checkpoint.v1",
+                "sessionId": "another-session",
+                "mode": "off",
+                "plan": null,
+            })),
+        ] {
+            let mut session = crate::session::Session::in_memory();
+            session.append_custom_entry(
+                "plan_mode".to_string(),
+                Some(serde_json::json!({"mode": "off"})),
+            );
+            session.append_custom_entry("plan_checkpoint".to_string(), data);
+            assert!(startup_plan_mode(&session).is_err());
+            assert_eq!(replayed_plan_mode(&session), PlanMode::Planning);
+        }
+        for cycle in [false, true] {
+            let mut session = crate::session::Session::in_memory();
+            let leaf = session.append_custom_entry("ordinary".to_string(), None);
+            let crate::session::SessionEntry::Custom(custom) = &mut session.entries[0] else {
+                panic!("custom fixture");
+            };
+            custom.base.parent_id = Some(if cycle { leaf } else { "missing".to_string() });
+            assert_eq!(replayed_plan_mode(&session), PlanMode::Planning);
+        }
+    }
+
     fn review_fixture() -> (PlanState, PlanReview) {
         let state = PlanState::new();
         state.enter_planning();
@@ -527,6 +600,30 @@ mod tests {
         );
         assert!(state.approve_review(&another).is_none());
         assert!(state.pending_review().is_none());
+    }
+
+    #[test]
+    fn explicit_model_intent_retires_only_automatic_role_ownership() {
+        let (state, review) = review_fixture();
+        let origin = state.context_origin().unwrap();
+        let shared = state.clone();
+        shared.retire_model_role_ownership();
+        assert!(!state.accepts_context_origin(&origin));
+        let current = state.context_origin().unwrap();
+        assert!(shared.accepts_context_origin(&current));
+        assert_eq!(state.mode(), PlanMode::PendingApproval);
+        assert!(review.same_submission(&state.pending_review().unwrap()));
+        assert!(!state.allows_effects(ToolEffects::write()));
+        assert_eq!(
+            state.approve_review(&review).as_deref(),
+            Some(review.text())
+        );
+
+        shared.retire_model_role_ownership();
+        assert!(!state.accepts_context_origin(&current));
+        assert_eq!(state.mode(), PlanMode::Approved);
+        assert_eq!(state.approved_plan().as_deref(), Some(review.text()));
+        assert!(state.allows_effects(ToolEffects::write()));
     }
 
     #[test]

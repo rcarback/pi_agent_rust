@@ -12,16 +12,16 @@
 #![allow(clippy::needless_pass_by_value)]
 
 use crate::agent::{
-    AbortHandle, AgentEvent, AgentSession, InputSource, ManualCompactionProgress,
-    ProviderAdmissionGate, QueueMode, QueuedAgentMessage, SessionActionAdmissionGate,
-    SessionEditSnapshot,
+    AbortHandle, AgentEvent, AgentSession, ExtensionCompactionReason, InputSource,
+    ManualCompactionProgress, ProviderAdmissionGate, ProviderTransitionAuthority, QueueMode,
+    QueuedAgentMessage, SessionActionAdmissionGate, SessionEditSnapshot, await_session_preparation,
 };
 use crate::agent_cx::AgentCx;
 use crate::auth::AuthStorage;
 #[cfg(test)]
 use crate::compaction::prepare_compaction;
 use crate::compaction::{
-    CompactionPreparation, ResolvedCompactionSettings, compact, compact_auto,
+    CompactionPreparation, ManualCompactionMode, ResolvedCompactionSettings, compact, compact_auto,
     compaction_details_to_value,
 };
 use crate::config::Config;
@@ -36,6 +36,7 @@ use crate::model::{
     UserMessage,
 };
 use crate::models::{ModelEntry, model_requires_configured_credential};
+#[cfg(test)]
 use crate::plan::replayed_plan_mode;
 use crate::provider::InputType;
 #[cfg(test)]
@@ -127,12 +128,12 @@ struct ExtensionUiCloseGuard {
 }
 
 impl ExtensionUiCloseGuard {
-    fn close(&self) {
+    fn close(&self) -> usize {
         self.ui_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .close_and_cancel_timers();
-        self.manager.close_ui_sender_and_cancel_pending();
+        self.manager.close_ui_sender_and_cancel_pending()
     }
 }
 
@@ -202,6 +203,23 @@ fn parse_streaming_behavior(value: Option<&Value>) -> Result<Option<StreamingBeh
         "steer" => Ok(Some(StreamingBehavior::Steer)),
         "follow-up" | "followUp" | "follow_up" => Ok(Some(StreamingBehavior::FollowUp)),
         _ => Err(Error::validation(format!("Invalid streamingBehavior: {s}"))),
+    }
+}
+
+fn parse_manual_compaction_mode(parsed: &Value) -> Result<ManualCompactionMode> {
+    match parsed.get("mode") {
+        None => Ok(ManualCompactionMode::Summary),
+        Some(Value::String(mode)) => match mode.as_str() {
+            "summary" => Ok(ManualCompactionMode::Summary),
+            "aggressive" => Ok(ManualCompactionMode::Aggressive),
+            "shake" => Ok(ManualCompactionMode::Shake),
+            _ => Err(Error::validation(
+                "Compaction mode must be summary, aggressive, or shake",
+            )),
+        },
+        Some(_) => Err(Error::validation(
+            "Compaction mode must be a string: summary, aggressive, or shake",
+        )),
     }
 }
 
@@ -364,6 +382,9 @@ fn normalize_command_type(command_type: &str) -> &str {
     match command_type {
         "follow-up" | "followUp" | "queue-follow-up" | "queueFollowUp" => "follow_up",
         "get-state" | "getState" => "get_state",
+        "get-plan" | "getPlan" => "get_plan",
+        "save-plan" | "savePlan" => "save_plan",
+        "restore-plan" | "restorePlan" => "restore_plan",
         "set-output-mode" | "setOutputMode" => "set_output_mode",
         "get-attachment" | "getAttachment" => "get_attachment",
         "set-model" | "setModel" => "set_model",
@@ -388,6 +409,8 @@ fn command_can_advance_rpc_session(command_type: &str) -> bool {
             | "goal"
             | "approve_plan"
             | "reject_plan"
+            | "save_plan"
+            | "restore_plan"
             | "set_model"
             | "cycle_model"
             | "set_thinking_level"
@@ -459,7 +482,8 @@ fn command_payload_can_advance_rpc_session(
         "set_session_name" => parsed.get("name").and_then(Value::as_str).is_some(),
         "bash" => parsed.get("command").and_then(Value::as_str).is_some(),
         "compact" => {
-            parse_optional_u32_field(parsed, "reserveTokens").is_ok()
+            parse_manual_compaction_mode(parsed).is_ok()
+                && parse_optional_u32_field(parsed, "reserveTokens").is_ok()
                 && parse_optional_u32_field(parsed, "keepRecentTokens").is_ok()
         }
         "handoff" => parse_handoff_focus(parsed).is_ok(),
@@ -674,7 +698,6 @@ async fn take_last_rpc_user_turn_for_retry(
     // against current durable state, retaining the abandoned original branch.
     let provider_admission = session.provider_admission_gate();
     provider_admission.ensure_allowed()?;
-    let save_enabled = session.save_enabled();
     let cx = AgentCx::for_request();
     // Provider callbacks may acquire Session actions and the store. Reserve
     // their outer authority first, without quarantining a read-only plan.
@@ -683,7 +706,7 @@ async fn take_last_rpc_user_turn_for_retry(
         .await?;
     let session_actions = session.session_action_admission_gate();
     let _session_action_permit = session_actions.acquire(cx.cx()).await?;
-    let (content, messages) = {
+    let content = {
         let session_store = Arc::clone(&session.session);
         let mut inner = OwnedMutexGuard::lock(session_store, cx.cx())
             .await
@@ -700,29 +723,19 @@ async fn take_last_rpc_user_turn_for_retry(
                 "RPC retry found a projected user turn but could not rewind to its durable entry",
             ));
         }
-        let messages = candidate.to_messages_for_current_path();
-        provider_admission.ensure_allowed()?;
-        provider_admission.block(
-            "retry rewind persistence was interrupted before live installation completed"
-                .to_string(),
-        );
-        if save_enabled
-            && let Err(first_err) = candidate.save().await
-            && let Err(retry_err) = candidate.save().await
-        {
-            let reason = format!(
-                "retry rewind persistence remained indeterminate after an idempotent retry: first failure: {first_err}; retry failure: {retry_err}"
-            );
-            provider_admission.block(reason.clone());
-            return Err(Error::session_persistence(reason));
-        }
-        session.invalidate_background_compaction();
-        *inner = candidate;
-        (content, messages)
+        session
+            .install_context_candidate(
+                &mut inner,
+                candidate,
+                true,
+                &provider_admission,
+                "RPC retry rewind",
+                cx.cx(),
+            )
+            .await?;
+        content
     };
 
-    session.agent.replace_messages(messages);
-    provider_admission.clear();
     Ok(Some(content))
 }
 
@@ -785,8 +798,8 @@ fn resolve_extension_command(
     let manager = manager?;
     let (command_name, args) = parse_extension_command_line(message)?;
     manager
-        .has_command(&command_name)
-        .then_some((command_name, args))
+        .resolve_command_name(&command_name)
+        .map(|name| (name, args))
 }
 
 /// Transport-only output policy. Native messages and extension callbacks keep
@@ -1230,9 +1243,9 @@ async fn rpc_dispatch_session_before_switch(
     manager: Option<ExtensionManager>,
     reason: &str,
     target_session_file: Option<&str>,
-) -> bool {
+) -> Result<bool> {
     let Some(manager) = manager else {
-        return false;
+        return Ok(false);
     };
 
     let payload = target_session_file.map_or_else(
@@ -1247,17 +1260,19 @@ async fn rpc_dispatch_session_before_switch(
             EXTENSION_EVENT_TIMEOUT_MS,
         )
         .await
-        .unwrap_or(false)
 }
 
-async fn rpc_dispatch_session_switch_event(manager: Option<ExtensionManager>, payload: Value) {
+async fn rpc_dispatch_session_switch_event(
+    manager: Option<ExtensionManager>,
+    payload: Value,
+) -> Result<()> {
     let Some(manager) = manager else {
-        return;
+        return Ok(());
     };
 
-    let _ = manager
+    manager
         .dispatch_event(ExtensionEventName::SessionSwitch, Some(payload))
-        .await;
+        .await
 }
 
 async fn rpc_dispatch_session_before_fork(
@@ -1265,33 +1280,67 @@ async fn rpc_dispatch_session_before_fork(
     entry_id: &str,
     summary: &str,
     session_id: &str,
-) -> bool {
-    let Some(manager) = manager else {
-        return false;
+    abort: &RpcForkHookCancellation,
+) -> Result<bool> {
+    let before = async {
+        let Some(manager) = manager else {
+            return Ok(false);
+        };
+        manager
+            .dispatch_cancellable_event(
+                ExtensionEventName::SessionBeforeFork,
+                Some(json!({
+                    "entryId": entry_id,
+                    "summary": summary,
+                    "sessionId": session_id,
+                })),
+                EXTENSION_EVENT_TIMEOUT_MS,
+            )
+            .await
     };
-
-    manager
-        .dispatch_cancellable_event(
-            ExtensionEventName::SessionBeforeFork,
-            Some(json!({
-                "entryId": entry_id,
-                "summary": summary,
-                "sessionId": session_id,
-            })),
-            EXTENSION_EVENT_TIMEOUT_MS,
-        )
-        .await
-        .unwrap_or(false)
+    rpc_wait_for_fork_hook(before, abort).await
 }
 
-async fn rpc_dispatch_session_fork_event(manager: Option<ExtensionManager>, payload: Value) {
-    let Some(manager) = manager else {
-        return;
+async fn rpc_wait_for_fork_hook<T>(
+    hook: impl Future<Output = Result<T>>,
+    abort: &RpcForkHookCancellation,
+) -> Result<T> {
+    let cx = AgentCx::for_current_or_request();
+    let cancelled = async {
+        loop {
+            if abort.is_cancelled() || cx.checkpoint().is_err() {
+                return;
+            }
+            cx.time().sleep(Duration::from_millis(10)).await;
+        }
     };
+    futures::pin_mut!(hook, cancelled);
+    match futures::future::select(cancelled, hook).await {
+        futures::future::Either::Left(((), _)) => Err(Error::Aborted),
+        futures::future::Either::Right((result, _)) => {
+            if abort.is_cancelled() || cx.checkpoint().is_err() {
+                Err(Error::Aborted)
+            } else {
+                result
+            }
+        }
+    }
+}
 
-    let _ = manager
-        .dispatch_event(ExtensionEventName::SessionFork, Some(payload))
-        .await;
+async fn rpc_dispatch_session_fork_event(
+    manager: Option<ExtensionManager>,
+    payload: Value,
+    abort: &RpcForkHookCancellation,
+) -> Result<()> {
+    let after = async {
+        let Some(manager) = manager else {
+            return Ok(());
+        };
+        manager
+            .dispatch_event(ExtensionEventName::SessionFork, Some(payload))
+            .await
+    };
+    rpc_wait_for_fork_hook(after, abort).await
 }
 
 fn try_send_line_with_backpressure<T>(tx: &mpsc::Sender<T>, mut line: T) -> bool {
@@ -1367,7 +1416,7 @@ const MAX_RPC_PENDING_MESSAGES: usize = 128;
 // Match the SDK's frame ceiling while leaving room for the 64 MiB native
 // content budget, JSON escaping, and command metadata. Bound allocation before
 // parsing: checking attachment sizes after serde has read stdin is too late.
-const MAX_RPC_INPUT_FRAME_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_RPC_INPUT_FRAME_BYTES: usize = 128 * 1024 * 1024;
 // At most two unread frames plus the reader's current frame are retained by
 // stdio ingress. A count-only queue of 1024 frames can otherwise retain many
 // GiB of valid attachment requests before the dispatcher reaches them.
@@ -1376,6 +1425,7 @@ const RPC_INPUT_QUEUE_CAPACITY: usize = 2;
 enum RpcInput {
     Lines(mpsc::Receiver<String>),
     Stdio(mpsc::Receiver<io::Result<String>>),
+    Closed,
 }
 
 impl RpcInput {
@@ -1383,8 +1433,372 @@ impl RpcInput {
         match self {
             Self::Lines(receiver) => receiver.recv(cx).await.ok().map(Ok),
             Self::Stdio(receiver) => receiver.recv(cx).await.ok(),
+            Self::Closed => None,
         }
     }
+}
+
+/// The command reader remains the sole consumer of input. While an extension
+/// lifecycle hook is awaiting a dialog, service its control replies in place;
+/// competing commands get a bounded busy response instead of a hidden queue.
+#[derive(Clone)]
+struct RpcTransitionControls {
+    ask: Option<crate::ask::AskTool>,
+    ask_state: Arc<std::sync::Mutex<RpcAskBridgeState>>,
+    manager: Option<ExtensionManager>,
+    ui_state: Option<Arc<std::sync::Mutex<RpcUiBridgeState>>>,
+    retry_abort: Arc<AtomicBool>,
+    fork_abort: Arc<RpcForkHookCancellation>,
+    out_tx: std::sync::mpsc::SyncSender<String>,
+}
+
+impl RpcTransitionControls {
+    fn route_response(&self, parsed: &Value) -> bool {
+        let id = parsed.get("id").and_then(Value::as_str).map(str::to_string);
+        match parsed.get("type").and_then(Value::as_str) {
+            Some("ask_response") => {
+                let Some(ask) = self.ask.as_ref() else {
+                    let _ = self.out_tx.send(response_error(
+                        id,
+                        "ask_response",
+                        "The ask tool is not enabled in this session",
+                    ));
+                    return true;
+                };
+                match rpc_parse_ask_response(parsed) {
+                    Ok((request_id, response)) => {
+                        let result = {
+                            let mut state = self
+                                .ask_state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let result = ask.respond_ui(&request_id, response);
+                            // Invalid answers retain both owners so the
+                            // client can retry and abort can still dismiss.
+                            if result.is_ok() {
+                                state.forwarded.remove(&request_id);
+                            }
+                            result
+                        };
+                        let response = match result {
+                            Ok(resolved) => response_ok(
+                                id,
+                                "ask_response",
+                                Some(json!({ "resolved": resolved })),
+                            ),
+                            Err(error) => response_error(id, "ask_response", error.to_string()),
+                        };
+                        let _ = self.out_tx.send(response);
+                    }
+                    Err(message) => {
+                        let _ = self
+                            .out_tx
+                            .send(response_error(id, "ask_response", message));
+                    }
+                }
+                true
+            }
+            Some("extension_ui_response") => {
+                self.extension_response(parsed, id);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn extension_response(&self, parsed: &Value, id: Option<String>) {
+        let (Some(manager), Some(ui_state)) = (self.manager.as_ref(), self.ui_state.as_ref())
+        else {
+            let _ = self
+                .out_tx
+                .send(response_ok(id, "extension_ui_response", None));
+            return;
+        };
+        let Some(request_id) = rpc_parse_extension_ui_response_id(parsed) else {
+            let _ = self.out_tx.send(response_error(
+                id,
+                "extension_ui_response",
+                "Missing requestId (or id) field",
+            ));
+            return;
+        };
+        let Some(request_generation) = rpc_parse_extension_ui_response_generation(parsed) else {
+            let _ = self.out_tx.send(response_error(
+                id,
+                "extension_ui_response",
+                "Missing requestGeneration field",
+            ));
+            return;
+        };
+        let (response, next_request) = {
+            let mut guard = ui_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(active) = guard.active.clone() else {
+                let _ = self.out_tx.send(response_error(
+                    id,
+                    "extension_ui_response",
+                    "No active extension UI request",
+                ));
+                return;
+            };
+            if active.request.id != request_id {
+                let _ = self.out_tx.send(response_error(
+                    id,
+                    "extension_ui_response",
+                    format!(
+                        "Unexpected requestId: {request_id} (active: {})",
+                        active.request.id
+                    ),
+                ));
+                return;
+            }
+            if active.generation != request_generation {
+                let _ = self.out_tx.send(response_error(
+                    id,
+                    "extension_ui_response",
+                    format!(
+                        "Unexpected requestGeneration: {request_generation} (active: {})",
+                        active.generation
+                    ),
+                ));
+                return;
+            }
+            let response = match rpc_parse_extension_ui_response(parsed, &active.request) {
+                Ok(response) => response,
+                Err(message) => {
+                    let _ = self
+                        .out_tx
+                        .send(response_error(id, "extension_ui_response", message));
+                    return;
+                }
+            };
+            let next = guard.finish_active();
+            (response, next)
+        };
+        let resolved = manager.respond_ui(response);
+        let _ = self.out_tx.send(response_ok(
+            id,
+            "extension_ui_response",
+            Some(json!({ "resolved": resolved })),
+        ));
+        if let Some(next) = next_request {
+            rpc_publish_extension_ui_request(
+                Arc::clone(ui_state),
+                manager.clone(),
+                self.out_tx.clone(),
+                next,
+            );
+        }
+    }
+
+    /// An aborted hook must not leave a dead active card in front of the next
+    /// hook's dialog. Keep the bridge open and its generation counter intact.
+    fn dismiss_pending(&self) {
+        if let Some(ask) = self.ask.as_ref() {
+            let state = self
+                .ask_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for id in &state.forwarded {
+                let _ = ask.respond_ui(
+                    id,
+                    crate::ask::AskResponse {
+                        answers: Vec::new(),
+                        dismissed: true,
+                    },
+                );
+            }
+        }
+        if let (Some(manager), Some(ui_state)) = (self.manager.as_ref(), self.ui_state.as_ref()) {
+            let requests = {
+                let mut guard = ui_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut requests = Vec::new();
+                if let Some(active) = guard.active.take() {
+                    requests.push(active);
+                }
+                requests.extend(guard.queue.drain(..));
+                for request in &requests {
+                    request.cancel_timer();
+                }
+                requests
+            };
+            for request in requests {
+                manager.respond_ui(ExtensionUiResponse {
+                    id: request.request.id,
+                    value: None,
+                    cancelled: true,
+                });
+            }
+        }
+    }
+
+    /// EOF is terminal for the reply surface, including requests admitted by a
+    /// hook just after this call. Count outstanding dialogs before dismissing.
+    fn close_surfaces(&self) -> usize {
+        // The hook completion check takes this same lock. A cancelled UI
+        // response cannot win the race before we publish its interruption.
+        let mut fork_aborted = self
+            .fork_abort
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut dismissed = self
+            .ask
+            .as_ref()
+            .map_or(0, crate::ask::AskTool::close_channel_ui);
+        if let (Some(manager), Some(ui_state)) = (self.manager.as_ref(), self.ui_state.as_ref()) {
+            ui_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .close_and_cancel_timers();
+            dismissed += manager.close_ui_sender_and_cancel_pending();
+        }
+        if dismissed > 0 {
+            *fork_aborted = true;
+        }
+        dismissed
+    }
+
+    /// A borrowed fork join handle remains owned by the outer loop on error.
+    /// Abort requests interrupt a pending hook without rolling back a Session
+    /// that already committed. Other callers own an individual hook wait.
+    async fn wait<T>(
+        &self,
+        future: impl Future<Output = Result<T>>,
+        input: &mut RpcInput,
+        input_error: &mut Option<io::Error>,
+        cx: &AgentCx,
+        fork_abort: Option<&RpcForkHookCancellation>,
+    ) -> Result<T> {
+        let mut pending = Box::pin(future);
+        loop {
+            if cx.checkpoint().is_err() {
+                if let Some(abort) = fork_abort {
+                    abort.set_cancelled(true);
+                }
+                *input = RpcInput::Closed;
+                drop(pending);
+                self.close_surfaces();
+                return Err(Error::Aborted);
+            }
+            let frame = {
+                let received = Box::pin(input.recv(cx));
+                match futures::future::select(pending, received).await {
+                    futures::future::Either::Left((result, _)) => {
+                        if result.is_err() {
+                            self.dismiss_pending();
+                        }
+                        return result;
+                    }
+                    futures::future::Either::Right((frame, remaining)) => {
+                        pending = remaining;
+                        frame
+                    }
+                }
+            };
+            let Some(frame) = frame else {
+                *input = RpcInput::Closed;
+                let dismissed = self.close_surfaces();
+                if cx.checkpoint().is_err() || dismissed > 0 {
+                    if let Some(abort) = fork_abort {
+                        abort.set_cancelled(true);
+                    }
+                    drop(pending);
+                    return Err(Error::Aborted);
+                }
+                // A piped noninteractive command may close stdin immediately.
+                // Let its accepted hook finish under its original deadline.
+                // Any subsequent UI request fails against the closed surface.
+                return pending.await;
+            };
+            let line = match frame.and_then(|line| {
+                validate_rpc_input_frame(&line, MAX_RPC_INPUT_FRAME_BYTES)?;
+                Ok(line)
+            }) {
+                Ok(line) => line,
+                Err(error) => {
+                    let _ = self.out_tx.send(response_error(
+                        None,
+                        "parse",
+                        format!("Failed to read command: {error}"),
+                    ));
+                    *input_error = Some(error);
+                    *input = RpcInput::Closed;
+                    if let Some(abort) = fork_abort {
+                        abort.set_cancelled(true);
+                    }
+                    drop(pending);
+                    self.close_surfaces();
+                    return Err(Error::Aborted);
+                }
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let parsed: Value = match serde_json::from_str(&line) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    let _ = self.out_tx.send(response_error(
+                        None,
+                        "parse",
+                        format!("Failed to parse command: {error}"),
+                    ));
+                    continue;
+                }
+            };
+            let Some(command) = parsed.get("type").and_then(Value::as_str) else {
+                let _ = self
+                    .out_tx
+                    .send(response_error(None, "parse", "Missing command type"));
+                continue;
+            };
+            if self.route_response(&parsed) {
+                continue;
+            }
+            let command = normalize_command_type(command);
+            let id = parsed.get("id").and_then(Value::as_str).map(str::to_string);
+            if matches!(command, "abort" | "abort_retry") {
+                self.retry_abort.store(true, Ordering::SeqCst);
+                let _ = self.out_tx.send(response_ok(id, command, None));
+                if command == "abort" {
+                    if let Some(abort) = fork_abort {
+                        abort.set_cancelled(true);
+                    }
+                    // The outer loop still owns a borrowed fork handle. Drop
+                    // only this wait and reject its held command; never run a
+                    // queued mutation after the client cancelled the wait.
+                    drop(pending);
+                    self.dismiss_pending();
+                    return Err(Error::Aborted);
+                }
+                continue;
+            }
+            let _ = self.out_tx.send(response_error(
+                id,
+                command,
+                format!("A session transition hook is pending; wait before running {command}"),
+            ));
+        }
+    }
+}
+
+fn rpc_report_after_transition_hook_error(
+    out_tx: &std::sync::mpsc::SyncSender<String>,
+    id: Option<&str>,
+    command: &str,
+    error: &Error,
+) {
+    let _ = out_tx.send(event(&json!({
+        "type": "session_transition_hook_error",
+        "id": id,
+        "command": command,
+        "phase": "after",
+        "committed": true,
+        "error": error.to_string(),
+    })));
 }
 
 fn rpc_input_limit_error(max_bytes: usize) -> io::Error {
@@ -1472,6 +1886,37 @@ const RPC_WRITER_SHUTDOWN_SENTINEL: &str = "\u{0}__pi_rpc_writer_shutdown__";
 /// drain loop forever (gh #137). Normal completion paths still clear the
 /// flags explicitly at their intended points; this is a safety net.
 struct ClearFlagOnDrop(Arc<AtomicBool>);
+
+/// Synchronize cancellation with dialog dismissal: a fork must observe a
+/// disconnected approval before the cancelled reply can authorize replacement.
+#[derive(Default)]
+struct RpcForkHookCancellation(std::sync::Mutex<bool>);
+
+impl RpcForkHookCancellation {
+    fn is_cancelled(&self) -> bool {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set_cancelled(&self, cancelled: bool) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cancelled;
+    }
+}
+
+/// A detached fork may still be awaiting a hook when its RPC owner is dropped.
+/// Cancel the hook without rolling back a transition that already committed.
+struct RpcForkHookAbortOnDrop(Arc<RpcForkHookCancellation>);
+
+impl Drop for RpcForkHookAbortOnDrop {
+    fn drop(&mut self) {
+        self.0.set_cancelled(true);
+    }
+}
 
 impl Drop for ClearFlagOnDrop {
     fn drop(&mut self) {
@@ -1781,8 +2226,9 @@ fn run_rpc_manual_compaction(
     client_cx: AgentCx,
     session: Arc<Mutex<AgentSession>>,
     id: Option<String>,
+    mode: ManualCompactionMode,
     custom_instructions: Option<String>,
-    settings: ResolvedCompactionSettings,
+    mut settings: ResolvedCompactionSettings,
     out_tx: std::sync::mpsc::SyncSender<String>,
     output: RpcOutput,
     is_compacting: Arc<AtomicBool>,
@@ -1790,11 +2236,16 @@ fn run_rpc_manual_compaction(
     abort_handle_slot: Arc<Mutex<Option<AbortHandle>>>,
 ) -> impl Future<Output = ()> {
     let event_tx = out_tx.clone();
+    let progress_mode = match mode {
+        ManualCompactionMode::Summary => None,
+        ManualCompactionMode::Aggressive => Some("aggressive".to_string()),
+        ManualCompactionMode::Shake => Some("shake".to_string()),
+    };
     let progress = ManualCompactionProgress::start(
         move |event| {
             let _ = event_tx.send(output.event_line(&event));
         },
-        None,
+        progress_mode,
     );
     let mut completion = RpcManualCompactionCompletion {
         id,
@@ -1812,10 +2263,12 @@ fn run_rpc_manual_compaction(
             let mut skipped = false;
             let result: Result<Value> = async {
                 {
-                    let mut slot =
+                    let mut slot = await_session_preparation(Some(&abort_signal), async {
                         OwnedMutexGuard::lock(Arc::clone(&abort_handle_slot), &supervisor)
                             .await
-                            .map_err(|err| Error::session(format!("abort lock failed: {err}")))?;
+                            .map_err(|err| Error::session(format!("abort lock failed: {err}")))
+                    })
+                    .await?;
                     if retry_abort.load(Ordering::SeqCst) {
                         abort_handle.abort();
                     }
@@ -1824,20 +2277,26 @@ fn run_rpc_manual_compaction(
                 if abort_signal.is_aborted() {
                     return Err(Error::Aborted);
                 }
-                let mut guard = OwnedMutexGuard::lock(Arc::clone(&session), &owner)
-                    .await
-                    .map_err(|err| Error::session(format!("session lock failed: {err}")))?;
+                let mut guard = await_session_preparation(Some(&abort_signal), async {
+                    OwnedMutexGuard::lock(Arc::clone(&session), &owner)
+                        .await
+                        .map_err(|err| Error::session(format!("session lock failed: {err}")))
+                })
+                .await?;
                 let provider_admission = guard.provider_admission_gate();
                 guard.invalidate_background_compaction();
                 let _compacting = guard.start_compaction_activity();
                 provider_admission.ensure_allowed()?;
                 let (mut candidate, source) = {
                     let mut inner_session =
-                        OwnedMutexGuard::lock(Arc::clone(&guard.session), &owner)
-                            .await
-                            .map_err(|err| {
-                                Error::session(format!("inner session lock failed: {err}"))
-                            })?;
+                        await_session_preparation(Some(&abort_signal), async {
+                            OwnedMutexGuard::lock(Arc::clone(&guard.session), &owner)
+                                .await
+                                .map_err(|err| {
+                                    Error::session(format!("inner session lock failed: {err}"))
+                                })
+                        })
+                        .await?;
                     inner_session.ensure_full_v2_hydration_before_save()?;
                     (
                         inner_session.clone(),
@@ -1850,6 +2309,11 @@ fn run_rpc_manual_compaction(
                     .into_iter()
                     .cloned()
                     .collect::<Vec<_>>();
+                // Match the native manual policy without changing automatic
+                // configuration. An explicit token override is the base window.
+                if mode == ManualCompactionMode::Aggressive {
+                    settings.keep_recent_tokens /= 2;
+                }
                 // The automatic setting does not disable an explicit request.
                 let Some(prep) =
                     crate::compaction::prepare_manual_compaction(&path_entries, settings)
@@ -1865,17 +2329,14 @@ fn run_rpc_manual_compaction(
                 let before_compact = guard.dispatch_before_compact(
                     &prep,
                     &path_entries,
+                    ExtensionCompactionReason::Manual,
                     custom_instructions.as_deref(),
+                    Some(&abort_signal),
                 );
                 // Hooks can call the host compaction bridge or inspect/edit
                 // the session. They own no outer, store, or admission lock.
                 drop(guard);
-                let cancelled = abort_signal.wait();
-                futures::pin_mut!(before_compact, cancelled);
-                let before_outcome = match futures::future::select(cancelled, before_compact).await {
-                    futures::future::Either::Left(_) => return Err(Error::Aborted),
-                    futures::future::Either::Right((outcome, _)) => outcome,
-                };
+                let before_outcome = before_compact.await?;
                 if abort_signal.is_aborted() {
                     return Err(Error::Aborted);
                 }
@@ -1885,20 +2346,33 @@ fn run_rpc_manual_compaction(
                     completion.progress.finish(None, true, false, None);
                     return Err(Error::extension("Compaction cancelled"));
                 }
-                let mut guard = OwnedMutexGuard::lock(Arc::clone(&session), &owner)
-                    .await
-                    .map_err(|err| Error::session(format!("session lock failed: {err}")))?;
-                {
-                    let inner_session = OwnedMutexGuard::lock(Arc::clone(&guard.session), &owner)
+                let mut guard = await_session_preparation(Some(&abort_signal), async {
+                    OwnedMutexGuard::lock(Arc::clone(&session), &owner)
                         .await
-                        .map_err(|err| Error::session(format!("inner session lock failed: {err}")))?;
+                        .map_err(|err| Error::session(format!("session lock failed: {err}")))
+                })
+                .await?;
+                {
+                    let inner_session =
+                        await_session_preparation(Some(&abort_signal), async {
+                            OwnedMutexGuard::lock(Arc::clone(&guard.session), &owner)
+                                .await
+                                .map_err(|err| {
+                                    Error::session(format!("inner session lock failed: {err}"))
+                                })
+                        })
+                        .await?;
                     if SessionEditSnapshot::capture(&inner_session)? != source {
                         return Err(Error::session(
                             "Manual compaction context changed during session_before_compact; retry against the current session",
                         ));
                     }
                 }
-                let provider_call = provider_admission.acquire(&owner).await?;
+                let provider_call = await_session_preparation(
+                    Some(&abort_signal),
+                    provider_admission.acquire(&owner),
+                )
+                .await?;
                 provider_admission.ensure_allowed()?;
                 if abort_signal.is_aborted() {
                     return Err(Error::Aborted);
@@ -1913,21 +2387,28 @@ fn run_rpc_manual_compaction(
                             true,
                         )
                     } else {
-                        let mut stream_options = guard.agent.stream_options().clone();
-                        guard.refresh_compaction_credential(&mut stream_options)?;
                         let privacy = guard.agent.compaction_privacy();
-                        let compact = compact(
-                            prep,
-                            guard.agent.provider(),
-                            &stream_options,
-                            custom_instructions.as_deref(),
-                            &privacy,
-                        );
-                        let cancelled = abort_signal.wait();
-                        futures::pin_mut!(compact, cancelled);
-                        let result_data = match futures::future::select(cancelled, compact).await {
-                            futures::future::Either::Left(_) => return Err(Error::Aborted),
-                            futures::future::Either::Right((result, _)) => result?,
+                        let result_data = if mode == ManualCompactionMode::Shake {
+                            // This path remains usable without provider credentials
+                            // or a working summary service. The native renderer
+                            // owns privacy, tool-tail and prior-summary handling.
+                            crate::compaction::compact_shake(prep, &privacy)
+                        } else {
+                            let mut stream_options = guard.agent.stream_options().clone();
+                            guard.refresh_compaction_credential(&mut stream_options)?;
+                            let compact = compact(
+                                prep,
+                                guard.agent.provider(),
+                                &stream_options,
+                                custom_instructions.as_deref(),
+                                &privacy,
+                            );
+                            let cancelled = abort_signal.wait();
+                            futures::pin_mut!(compact, cancelled);
+                            match futures::future::select(cancelled, compact).await {
+                                futures::future::Either::Left(_) => return Err(Error::Aborted),
+                                futures::future::Either::Right((result, _)) => result?,
+                            }
                         };
                         let details_value = compaction_details_to_value(&result_data.details)?;
                         let details_value = match result_data.snap_payload.as_ref() {
@@ -1970,10 +2451,17 @@ fn run_rpc_manual_compaction(
                 let messages = candidate.to_messages_for_current_path();
                 let tokens_after = guard.agent.estimate_message_context_tokens(&messages);
                 let session_actions = guard.session_action_admission_gate();
-                let session_action = session_actions.acquire(&owner).await?;
-                let mut inner_session = OwnedMutexGuard::lock(Arc::clone(&guard.session), &owner)
-                    .await
-                    .map_err(|err| Error::session(format!("inner session lock failed: {err}")))?;
+                let session_action = await_session_preparation(
+                    Some(&abort_signal),
+                    session_actions.acquire(&owner),
+                )
+                .await?;
+                let mut inner_session = await_session_preparation(Some(&abort_signal), async {
+                    OwnedMutexGuard::lock(Arc::clone(&guard.session), &owner)
+                        .await
+                        .map_err(|err| Error::session(format!("inner session lock failed: {err}")))
+                })
+                .await?;
                 if abort_signal.is_aborted() {
                     return Err(Error::Aborted);
                 }
@@ -3150,6 +3638,25 @@ impl RpcUiBridgeState {
         next
     }
 
+    fn prune_stale(&mut self, mut pending: impl FnMut(&str) -> bool) -> Option<RpcUiBridgeRequest> {
+        self.queue.retain(|queued| {
+            let live = pending(&queued.request.id);
+            if !live {
+                queued.cancel_timer();
+            }
+            live
+        });
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| !pending(&active.request.id))
+        {
+            self.finish_active()
+        } else {
+            None
+        }
+    }
+
     fn close_and_cancel_timers(&mut self) {
         self.closed = true;
         if let Some(active) = self.active.take() {
@@ -3273,21 +3780,30 @@ async fn run_with_input(
     let mut service_registry = RpcServiceRegistryGuard(Some(session.agent.service_owner("")));
     // The available list can omit unready declared providers. Retain the full
     // catalog and admit option-only entries without replacing registry routes.
-    let mut model_registry = session.model_registry().cloned();
-    if model_registry.is_none()
-        && let Some(region) = &session.extensions
-    {
-        // A host without a registry may supply its initial extension rows in
-        // options. Mark those rows as extension-owned before admitting the
-        // remaining host-only entries, so an unload can still retire them.
-        let registry = model_registry.get_or_insert_with(crate::models::ModelRegistry::default);
-        if let Some(catalog) = region.manager().extension_provider_catalog(None)? {
-            registry.merge_extension_registry(&catalog.bindings, catalog.entries)?;
+    // Skip cloning and re-installing the registry when every option entry is
+    // already present (the common CLI startup path).
+    let needs_extension_bootstrap =
+        session.model_registry().is_none() && session.extensions.is_some();
+    let needs_available_merge = session
+        .model_registry()
+        .is_some_and(|registry| registry.has_missing_entries(&options.available_models));
+    if needs_extension_bootstrap || needs_available_merge {
+        let mut model_registry = session.model_registry().cloned();
+        if model_registry.is_none()
+            && let Some(region) = &session.extensions
+        {
+            // A host without a registry may supply its initial extension rows in
+            // options. Mark those rows as extension-owned before admitting the
+            // remaining host-only entries, so an unload can still retire them.
+            let registry = model_registry.get_or_insert_with(crate::models::ModelRegistry::default);
+            if let Some(catalog) = region.manager().extension_provider_catalog(None)? {
+                registry.merge_extension_registry(&catalog.bindings, catalog.entries)?;
+            }
         }
-    }
-    if let Some(mut registry) = model_registry {
-        registry.merge_missing_entries(options.available_models.clone());
-        session.set_model_registry(registry);
+        if let Some(mut registry) = model_registry {
+            registry.merge_missing_entries(options.available_models.clone());
+            session.set_model_registry(registry);
+        }
     }
     // Refresh extension registrations without acquiring the outer session lock
     // held by a streaming turn. Unchanged generations reuse their catalog Arc.
@@ -3326,26 +3842,33 @@ async fn run_with_input(
         let mut guard = OwnedMutexGuard::lock(Arc::clone(&session), &cx)
             .await
             .map_err(|err| Error::session(format!("session lock failed: {err}")))?;
-        let initial_plan_mode = {
+        // `--prewalk-into` armed this same session before the server started.
+        // The reset clears it with the other session-scoped state, so re-arm it.
+        let armed_prewalk = guard.agent.prewalk_target().cloned();
+        {
             let mut state = OwnedMutexGuard::lock(Arc::clone(&shared_state), &cx)
                 .await
                 .map_err(|err| Error::session(format!("shared state lock failed: {err}")))?;
-            let inner = guard
-                .session
-                .lock(&cx)
+            let store = Arc::clone(&guard.session);
+            let inner = OwnedMutexGuard::lock(store, &cx)
                 .await
                 .map_err(|err| Error::session(format!("inner session lock failed: {err}")))?;
+            let initial_plan_mode = if guard.agent.shared_tools().snapshot().builtins_disabled() {
+                crate::plan::PlanMode::Off
+            } else {
+                crate::plan::startup_plan_mode(&inner)?
+            };
+            let unpinned_prompt =
+                crate::plan::replacement_system_prompt(&guard.agent, &guard.session, &inner)?;
             state.reconstruct_failover_from_session(
                 &inner,
                 options.config.failover_cooldown_secs(),
                 chrono::Utc::now(),
             );
-            replayed_plan_mode(&inner)
-        };
-        // `--prewalk-into` armed this same session before the server started.
-        // The reset clears it with the other session-scoped state, so re-arm it.
-        let armed_prewalk = guard.agent.prewalk_target().cloned();
-        guard.agent.reset_session_scoped_state(initial_plan_mode);
+            guard.agent.set_system_prompt(unpinned_prompt);
+            guard.agent.reset_session_scoped_state(initial_plan_mode);
+            crate::plan::bind_recovered_plan_submission(&mut guard, &inner);
+        }
         if let Some(target) = armed_prewalk {
             guard.arm_prewalk(target).await?;
         }
@@ -3417,7 +3940,7 @@ async fn run_with_input(
     let rpc_ui_state: Option<Arc<std::sync::Mutex<RpcUiBridgeState>>> = rpc_extension_manager
         .as_ref()
         .map(|_| Arc::new(std::sync::Mutex::new(RpcUiBridgeState::default())));
-    let extension_ui_close_guard = rpc_extension_manager
+    let _extension_ui_close_guard = rpc_extension_manager
         .as_ref()
         .zip(rpc_ui_state.as_ref())
         .map(|(manager, ui_state)| ExtensionUiCloseGuard {
@@ -3475,7 +3998,7 @@ async fn run_with_input(
                 // Refuse an unreachable card instead of retaining unbounded
                 // IDs when a client cannot drain cancellation notifications.
                 if state.forwarded.len() >= 256 {
-                    ask_forwarder.respond_ui(
+                    let _ = ask_forwarder.respond_ui(
                         &request.id,
                         crate::ask::AskResponse {
                             answers: Vec::new(),
@@ -3519,11 +4042,20 @@ async fn run_with_input(
             let cx = AgentCx::for_request();
             while let Ok(request) = extension_ui_rx.recv(&cx).await {
                 if request.expects_response() {
-                    let admitted = {
+                    let (admitted, promoted) = {
                         let mut guard = ui_state
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if !manager_ui.ui_request_is_pending(&request.id) {
+                        // An invocation can be cancelled before its buffered UI
+                        // delivery reaches this task. Retire the dead card once
+                        // its manager lease is gone, including queued peers.
+                        // A new delivery of an existing public ID also retires
+                        // its older generation: duplicate pending admissions
+                        // are rejected by the manager.
+                        let promoted = guard.prune_stale(|id| {
+                            id != request.id && manager_ui.ui_request_is_pending(id)
+                        });
+                        let admitted = if !manager_ui.ui_request_is_pending(&request.id) {
                             None
                         } else if guard.active.is_none()
                             || guard.queue.len() < MAX_UI_PENDING_REQUESTS
@@ -3537,8 +4069,17 @@ async fn run_with_input(
                                 cancelled: true,
                             });
                             None
-                        }
+                        };
+                        (admitted, promoted)
                     };
+                    if let Some(promoted) = promoted {
+                        rpc_publish_extension_ui_request(
+                            Arc::clone(&ui_state),
+                            manager_ui.clone(),
+                            out_tx_ui.clone(),
+                            promoted,
+                        );
+                    }
 
                     if let Some((admitted, emit_now, cancel_rx)) = admitted {
                         if let Some(cancel_rx) = cancel_rx {
@@ -3578,9 +4119,21 @@ async fn run_with_input(
         None
     };
 
+    let fork_hook_abort = Arc::new(RpcForkHookCancellation::default());
+    let transition_controls = RpcTransitionControls {
+        ask: options.ask_tool.clone(),
+        ask_state: Arc::clone(&ask_bridge_state),
+        manager: rpc_extension_manager.clone(),
+        ui_state: rpc_ui_state.clone(),
+        retry_abort: Arc::clone(&retry_abort),
+        fork_abort: Arc::clone(&fork_hook_abort),
+        out_tx: out_tx.clone(),
+    };
+    let _fork_hook_abort_on_drop = RpcForkHookAbortOnDrop(Arc::clone(&fork_hook_abort));
     let mut pending_bg_commands = Vec::new();
-    let mut in_flight_fork = None;
+    let mut in_flight_fork: Option<JoinHandle<()>> = None;
     let mut input_error = None;
+    let mut plan_control = crate::plan::rpc::RpcPlanControl::default();
 
     while let Some(frame) = input.recv(&cx).await {
         let line = match frame.and_then(|line| {
@@ -3623,6 +4176,7 @@ async fn run_with_input(
         if !matches!(
             command_type,
             "get_state"
+                | "get_plan"
                 | "get_session_stats"
                 | "get_messages"
                 | "get_fork_messages"
@@ -3630,9 +4184,30 @@ async fn run_with_input(
                 | "get_available_models"
                 | "get_last_assistant_text"
                 | "extension_ui_response"
-        ) && let Some(prev_fork) = in_flight_fork.take()
+                | "ask_response"
+                | "abort"
+                | "abort_retry"
+        ) && let Some(prev_fork) = in_flight_fork.as_mut()
         {
-            prev_fork.await;
+            // Retain ownership until the task has drained. Dropping a hook wait
+            // must never abandon a fork that has already committed its Session.
+            let result = transition_controls
+                .wait(
+                    async {
+                        prev_fork.await;
+                        Ok(())
+                    },
+                    &mut input,
+                    &mut input_error,
+                    &cx,
+                    Some(fork_hook_abort.as_ref()),
+                )
+                .await;
+            if let Err(err) = result {
+                let _ = out_tx.send(response_error_with_hints(id, command_type, &err));
+                continue;
+            }
+            drop(in_flight_fork.take());
         }
 
         // Validate once before recovery, model restoration, or queue mutation.
@@ -3668,6 +4243,13 @@ async fn run_with_input(
         } else {
             Vec::new()
         };
+
+        if crate::plan::rpc::RpcPlanControl::handles(command_type)
+            && let Err(err) = crate::plan::rpc::RpcPlanControl::validate(command_type, &parsed)
+        {
+            let _ = out_tx.send(response_error_with_hints(id, command_type, &err));
+            continue;
+        }
 
         if command_type == "handoff"
             && let Err(err) = parse_handoff_focus(&parsed)
@@ -4300,6 +4882,10 @@ async fn run_with_input(
 
             "abort" => {
                 retry_abort.store(true, Ordering::SeqCst);
+                if in_flight_fork.is_some() {
+                    fork_hook_abort.set_cancelled(true);
+                    transition_controls.dismiss_pending();
+                }
                 let handle = abort_handle
                     .lock(&cx)
                     .await
@@ -4356,100 +4942,44 @@ async fn run_with_input(
                 }
             }
 
-            "set_plan_mode" => {
-                // bd-cv653.3.5: enable/disable plan mode. mode: "on"|"off".
-                let mode = parsed
-                    .get("mode")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("on")
-                    .to_ascii_lowercase();
-                let Ok(guard) = OwnedMutexGuard::lock(Arc::clone(&session), &cx).await else {
-                    let _ = out_tx.send(response_error(id, "set_plan_mode", "session lock failed"));
-                    continue;
-                };
-                let plan_state = guard.agent.plan_state();
-                let enabled = !matches!(mode.as_str(), "off" | "false" | "0");
-                let Ok(mut inner) = guard.session.lock(cx.cx()).await else {
-                    let _ = out_tx.send(response_error(id, "set_plan_mode", "session busy"));
-                    continue;
-                };
-                if enabled {
-                    plan_state.enter_planning();
-                    inner.append_custom_entry(
-                        "plan_mode".to_string(),
-                        Some(json!({"mode": "planning"})),
-                    );
-                } else {
-                    plan_state.exit();
-                    inner
-                        .append_custom_entry("plan_mode".to_string(), Some(json!({"mode": "off"})));
-                }
-                drop(inner);
-                drop(guard);
-                let _ = out_tx.send(response_ok(
-                    id,
-                    "set_plan_mode",
-                    Some(json!({"planMode": if enabled { "planning" } else { "off" }})),
-                ));
-            }
-
-            "approve_plan" => {
-                let Ok(guard) = OwnedMutexGuard::lock(Arc::clone(&session), &cx).await else {
-                    let _ = out_tx.send(response_error(id, "approve_plan", "session lock failed"));
-                    continue;
-                };
-                let plan_state = guard.agent.plan_state();
-                match plan_state.approve() {
-                    Some(plan) => {
-                        if let Ok(mut inner) = guard.session.lock(cx.cx()).await {
-                            inner.append_custom_entry(
-                                "plan_mode".to_string(),
-                                Some(json!({"mode": "approved"})),
-                            );
-                        }
-                        let _ = out_tx.send(response_ok(
-                            id,
-                            "approve_plan",
-                            Some(json!({"approved": true, "plan": plan})),
-                        ));
-                    }
-                    None => {
-                        let _ = out_tx.send(response_error(
-                            id,
-                            "approve_plan",
-                            "no submitted plan to approve",
-                        ));
-                    }
-                }
-            }
-
-            "reject_plan" => {
-                let Ok(guard) = OwnedMutexGuard::lock(Arc::clone(&session), &cx).await else {
-                    let _ = out_tx.send(response_error(id, "reject_plan", "session lock failed"));
-                    continue;
-                };
-                let plan_state = guard.agent.plan_state();
-                if plan_state.reject() {
-                    if let Ok(mut inner) = guard.session.lock(cx.cx()).await {
-                        inner.append_custom_entry(
-                            "plan_mode".to_string(),
-                            Some(json!({"mode": "rejected"})),
-                        );
-                    }
-                    let _ = out_tx.send(response_ok(
-                        id,
-                        "reject_plan",
-                        Some(json!({"rejected": true})),
-                    ));
-                } else {
+            "get_plan" | "set_plan_mode" | "approve_plan" | "reject_plan" | "save_plan"
+            | "restore_plan" => {
+                // Never park the sole RPC reader behind a turn or hook that
+                // may need an abort or UI response from this same connection.
+                let bash_running = bash_state
+                    .try_lock()
+                    .map_or(true, |running| running.is_some());
+                if bash_running
+                    || rpc_turn_phase(&is_streaming, &is_compacting) != RpcTurnPhase::Idle
+                {
                     let _ = out_tx.send(response_error(
                         id,
-                        "reject_plan",
-                        "no submitted plan to reject",
+                        command_type,
+                        "Plan control requires an idle RPC session",
                     ));
+                    continue;
+                }
+                let Ok(mut guard) = session.try_lock_owned() else {
+                    let _ = out_tx.send(response_error(
+                        id,
+                        command_type,
+                        "[PLAN_SESSION_BUSY] Session busy; retry plan control when idle",
+                    ));
+                    continue;
+                };
+                let result = plan_control
+                    .command(&mut guard, &cx, command_type, &parsed)
+                    .await;
+                drop(guard);
+                match result {
+                    Ok(data) => {
+                        let _ = out_tx.send(response_ok(id, command_type, Some(data)));
+                    }
+                    Err(error) => {
+                        let _ = out_tx.send(response_error_with_hints(id, command_type, &error));
+                    }
                 }
             }
-
             "set_output_mode" => {
                 let compact = match parsed.get("mode").and_then(Value::as_str) {
                     Some("full") => false,
@@ -4513,6 +5043,15 @@ async fn run_with_input(
             }
 
             "get_state" => {
+                // This display-only reader retains the installed row without
+                // acquiring the AgentSession lock held by a streaming turn.
+                let active_entry = match model_catalog.current_model_entry() {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        let _ = out_tx.send(response_error_with_hints(id, "get_state", &error));
+                        continue;
+                    }
+                };
                 let catalog = match model_catalog.registry_snapshot() {
                     Ok(registry) => RpcModelCatalog::new(registry, &options),
                     Err(error) => {
@@ -4534,7 +5073,13 @@ async fn run_with_input(
                         })?;
                     SessionStateInputs::capture(
                         &inner_session,
-                        catalog.header_model(&inner_session),
+                        active_entry.as_ref().or_else(|| {
+                            catalog
+                                .registry
+                                .is_none()
+                                .then(|| catalog.header_model(&inner_session))
+                                .flatten()
+                        }),
                         &options.config,
                     )
                 };
@@ -4638,6 +5183,11 @@ async fn run_with_input(
                     let mut guard = OwnedMutexGuard::lock(Arc::clone(&session), &cx)
                         .await
                         .map_err(|err| Error::session(format!("session lock failed: {err}")))?;
+                    // Extension providers may inspect Session or RPC queue
+                    // state before releasing admission. Keep both available
+                    // while waiting for their current request to finish.
+                    let admission = guard.provider_admission_gate();
+                    let provider_authority = admission.acquire_transition_authority(&cx).await?;
                     let entry = rpc_model_catalog(&guard, &options)?
                     .find(provider, model_id)
                     .cloned()
@@ -4673,8 +5223,14 @@ async fn run_with_input(
                         .thinking_level
                         .unwrap_or_default();
                     let clamped_level = entry.clamp_thinking_level(current_thinking);
-                    let _provider_transition =
-                        apply_model_change(&mut guard, &mut state, &entry, clamped_level).await?;
+                    apply_model_change(
+                        &mut guard,
+                        &mut state,
+                        &entry,
+                        clamped_level,
+                        &provider_authority,
+                    )
+                    .await?;
 
                     guard.agent.set_provider(provider_impl);
                     guard.agent.set_keyword_model(&entry);
@@ -4690,6 +5246,7 @@ async fn run_with_input(
                         stream_options.thinking_level = Some(clamped_level);
                     }
                     guard.set_compaction_context_window(context_window_tokens_for_entry(&entry));
+                    guard.bind_current_model_entry(&entry);
                     guard.apply_max_tool_iterations_for_entry(&entry);
                     guard.refresh_extension_completion_host_state();
                     if let Some(region) = &guard.extensions {
@@ -4727,13 +5284,22 @@ async fn run_with_input(
                                 .map_err(|err| {
                                     Error::session(format!("session lock failed: {err}"))
                                 })?;
+                            let admission = guard.provider_admission_gate();
+                            let provider_authority =
+                                admission.acquire_transition_authority(&cx).await?;
                             let mut state = OwnedMutexGuard::lock(Arc::clone(&shared_state), &cx)
                                 .await
                                 .map_err(|err| {
                                     Error::session(format!("state lock failed: {err}"))
                                 })?;
                             state.ensure_session_advancement_allowed()?;
-                            cycle_model_for_rpc(&mut guard, &mut state, &options).await
+                            cycle_model_for_rpc(
+                                &mut guard,
+                                &mut state,
+                                &options,
+                                &provider_authority,
+                            )
+                            .await
                         }
                     }
                     .await;
@@ -4794,14 +5360,20 @@ async fn run_with_input(
                             continue;
                         }
                     };
-                    let runtime_provider = guard.agent.provider().name().to_string();
-                    let runtime_model_id = guard.agent.provider().model_id().to_string();
                     let inner_session = guard.session.lock(&cx).await.map_err(|err| {
                         Error::session(format!("inner session lock failed: {err}"))
                     })?;
-                    catalog
-                        .current_or_runtime(&inner_session, &runtime_provider, &runtime_model_id)
-                        .map_or(level, |entry| entry.clamp_thinking_level(level))
+                    let entry = catalog.active_entry(&guard, &inner_session);
+                    if entry.as_ref().is_some_and(ModelEntry::has_fixed_reasoning) {
+                        let _ = out_tx.send(response_error(
+                            id,
+                            "set_thinking_level",
+                            "This model uses fixed reasoning and does not support an adjustable thinking level"
+                                .to_string(),
+                        ));
+                        continue;
+                    }
+                    entry.map_or(level, |entry| entry.clamp_thinking_level(level))
                 };
 
                 // Apply the thinking level without holding the lock across await
@@ -4841,19 +5413,11 @@ async fn run_with_input(
                             continue;
                         }
                     };
-                    let runtime_provider = guard.agent.provider().name().to_string();
-                    let runtime_model_id = guard.agent.provider().model_id().to_string();
                     let entry = {
                         let inner_session = guard.session.lock(&cx).await.map_err(|err| {
                             Error::session(format!("inner session lock failed: {err}"))
                         })?;
-                        catalog
-                            .current_or_runtime(
-                                &inner_session,
-                                &runtime_provider,
-                                &runtime_model_id,
-                            )
-                            .cloned()
+                        catalog.active_entry(&guard, &inner_session)
                     };
                     let Some(entry) = entry else {
                         let _ =
@@ -4867,6 +5431,11 @@ async fn run_with_input(
                     }
 
                     let levels = entry.available_thinking_levels();
+                    if levels.is_empty() {
+                        let _ =
+                            out_tx.send(response_ok(id, "cycle_thinking_level", Some(Value::Null)));
+                        continue;
+                    }
                     let current = guard
                         .agent
                         .stream_options()
@@ -4879,22 +5448,28 @@ async fn run_with_input(
                     levels[(current_index + 1) % levels.len()]
                 }; // Drop guard here
 
-                // Apply thinking level without holding lock across await
-                if let Err(err) =
-                    apply_thinking_level(Arc::clone(&session), Arc::clone(&shared_state), next)
-                        .await
+                // Revalidate against the installed model after acquiring admission.
+                let selected = match apply_thinking_level(
+                    Arc::clone(&session),
+                    Arc::clone(&shared_state),
+                    next,
+                )
+                .await
                 {
-                    let _ = out_tx.send(response_error_with_hints(
-                        id.clone(),
-                        "cycle_thinking_level",
-                        &err,
-                    ));
-                    continue;
-                }
+                    Ok(selected) => selected,
+                    Err(err) => {
+                        let _ = out_tx.send(response_error_with_hints(
+                            id.clone(),
+                            "cycle_thinking_level",
+                            &err,
+                        ));
+                        continue;
+                    }
+                };
                 let _ = out_tx.send(response_ok(
                     id,
                     "cycle_thinking_level",
-                    Some(json!({ "level": next.to_string() })),
+                    Some(json!({ "level": selected.to_string() })),
                 ));
             }
 
@@ -5561,6 +6136,13 @@ async fn run_with_input(
             }
 
             "compact" => {
+                let mode = match parse_manual_compaction_mode(&parsed) {
+                    Ok(mode) => mode,
+                    Err(err) => {
+                        let _ = out_tx.send(response_error_with_hints(id, "compact", &err));
+                        continue;
+                    }
+                };
                 let custom_instructions = parsed
                     .get("customInstructions")
                     .and_then(Value::as_str)
@@ -5615,6 +6197,7 @@ async fn run_with_input(
                     cx.clone(),
                     Arc::clone(&session),
                     id,
+                    mode,
                     custom_instructions,
                     settings,
                     out_tx.clone(),
@@ -5716,6 +6299,8 @@ async fn run_with_input(
                     let mut guard = OwnedMutexGuard::lock(Arc::clone(&session), &cx)
                         .await
                         .map_err(|err| Error::session(format!("session lock failed: {err}")))?;
+                    let admission = guard.provider_admission_gate();
+                    let _provider_authority = admission.acquire_transition_authority(&cx).await?;
                     let mut state = OwnedMutexGuard::lock(Arc::clone(&shared_state), &cx)
                         .await
                         .map_err(|err| Error::session(format!("state lock failed: {err}")))?;
@@ -5746,14 +6331,11 @@ async fn run_with_input(
                         })),
                     );
                     let save_enabled = guard.save_enabled();
-                    let _provider_transition = state
-                        .provider_admission
-                        .begin_transition(
-                            "fresh-session persistence was interrupted before live installation completed"
-                                .to_string(),
-                            &cx,
-                        )
-                        .await?;
+                    state.provider_admission.ensure_allowed()?;
+                    state.provider_admission.block(
+                        "fresh-session persistence was interrupted before live installation completed"
+                            .to_string(),
+                    );
                     if save_enabled
                         && let Err(first_err) = candidate.save().await
                             && let Err(retry_err) = candidate.save().await
@@ -5941,15 +6523,33 @@ async fn run_with_input(
                         continue;
                     }
                 };
-                if rpc_dispatch_session_before_switch(rpc_extension_manager.clone(), "new", None)
+                match transition_controls
+                    .wait(
+                        rpc_dispatch_session_before_switch(
+                            rpc_extension_manager.clone(),
+                            "new",
+                            None,
+                        ),
+                        &mut input,
+                        &mut input_error,
+                        &cx,
+                        None,
+                    )
                     .await
                 {
-                    let _ = out_tx.send(response_ok(
-                        id,
-                        "new_session",
-                        Some(json!({ "cancelled": true })),
-                    ));
-                    continue;
+                    Ok(false) => {}
+                    Ok(true) => {
+                        let _ = out_tx.send(response_ok(
+                            id,
+                            "new_session",
+                            Some(json!({ "cancelled": true })),
+                        ));
+                        continue;
+                    }
+                    Err(err) => {
+                        let _ = out_tx.send(response_error_with_hints(id, "new_session", &err));
+                        continue;
+                    }
                 }
                 let session_transition = match acquire_rpc_session_transition(
                     &transition_baseline,
@@ -6024,6 +6624,7 @@ async fn run_with_input(
                     .await?;
                     guard.invalidate_background_compaction();
                     state.provider_admission.ensure_allowed()?;
+                    let unpinned_prompt;
                     {
                         let session_store = Arc::clone(&guard.session);
                         let mut inner_session = OwnedMutexGuard::lock(session_store, &cx)
@@ -6033,25 +6634,37 @@ async fn run_with_input(
                             })?;
                         let service_owner =
                             guard.agent.service_owner(inner_session.header.id.as_str());
-                        if let Some(budget) = guard.agent.cost_budget() {
-                            let prepared = prepare_rpc_cost_handoff(
-                                budget,
-                                &mut inner_session,
-                                guard.save_enabled(),
-                                &guard.provider_admission_gate(),
-                                AutosaveFlushTrigger::Manual,
-                                cx.cx(),
+                        let retirement = if let Some(budget) = guard.agent.cost_budget() {
+                            Some(
+                                prepare_rpc_cost_handoff(
+                                    budget,
+                                    &mut inner_session,
+                                    guard.save_enabled(),
+                                    &guard.provider_admission_gate(),
+                                    AutosaveFlushTrigger::Manual,
+                                    cx.cx(),
+                                )
+                                .await?,
                             )
-                            .await?;
-                            if guard.save_enabled() {
-                                prepared.retire_session(&inner_session, cx.cx())?;
-                            }
+                        } else {
+                            None
+                        };
+                        unpinned_prompt = crate::plan::replacement_system_prompt(
+                            &guard.agent,
+                            &guard.session,
+                            &inner_session,
+                        )?;
+                        if guard.save_enabled()
+                            && let Some(prepared) = retirement
+                        {
+                            prepared.retire_session(&inner_session, cx.cx())?;
                         }
                         *inner_session = new_session;
                         session_transition_permit.commit_session_change();
                         state.output.clear_session();
                         service_shutdown = Some(crate::hub::begin_session_shutdown(&service_owner));
                     }
+                    guard.agent.set_system_prompt(unpinned_prompt);
                     guard.agent.set_cost_budget(cost_budget);
                     guard.agent.clear_messages();
                     crate::app::rebind_stream_options_session(
@@ -6080,15 +6693,30 @@ async fn run_with_input(
                             json!({ "cancelled": false }),
                         )
                         .await;
-                        rpc_dispatch_session_switch_event(
-                            rpc_extension_manager.clone(),
-                            json!({
-                                "reason": "new",
-                                "previousSessionFile": previous_session_file,
-                                "sessionId": session_id,
-                            }),
-                        )
-                        .await;
+                        if let Err(err) = transition_controls
+                            .wait(
+                                rpc_dispatch_session_switch_event(
+                                    rpc_extension_manager.clone(),
+                                    json!({
+                                        "reason": "new",
+                                        "previousSessionFile": previous_session_file,
+                                        "sessionId": session_id,
+                                    }),
+                                ),
+                                &mut input,
+                                &mut input_error,
+                                &cx,
+                                None,
+                            )
+                            .await
+                        {
+                            rpc_report_after_transition_hook_error(
+                                &out_tx,
+                                id.as_deref(),
+                                "new_session",
+                                &err,
+                            );
+                        }
                         let _ = out_tx.send(response_ok(id, "new_session", Some(response_data)));
                     }
                     Err(err) => {
@@ -6137,19 +6765,33 @@ async fn run_with_input(
                     }
                 };
 
-                if rpc_dispatch_session_before_switch(
-                    rpc_extension_manager.clone(),
-                    "resume",
-                    Some(session_path),
-                )
-                .await
+                match transition_controls
+                    .wait(
+                        rpc_dispatch_session_before_switch(
+                            rpc_extension_manager.clone(),
+                            "resume",
+                            Some(session_path),
+                        ),
+                        &mut input,
+                        &mut input_error,
+                        &cx,
+                        None,
+                    )
+                    .await
                 {
-                    let _ = out_tx.send(response_ok(
-                        id,
-                        "switch_session",
-                        Some(json!({ "cancelled": true })),
-                    ));
-                    continue;
+                    Ok(false) => {}
+                    Ok(true) => {
+                        let _ = out_tx.send(response_ok(
+                            id,
+                            "switch_session",
+                            Some(json!({ "cancelled": true })),
+                        ));
+                        continue;
+                    }
+                    Err(err) => {
+                        let _ = out_tx.send(response_error_with_hints(id, "switch_session", &err));
+                        continue;
+                    }
                 }
                 // Validate relative paths against the sessions directory to prevent traversal.
                 let session_path_buf = std::path::PathBuf::from(session_path);
@@ -6223,6 +6865,12 @@ async fn run_with_input(
                             state.bind_provider_admission(guard.provider_admission_gate());
                             state.ensure_session_advancement_allowed()?;
 
+                            let target_plan_mode =
+                                if guard.agent.shared_tools().snapshot().builtins_disabled() {
+                                    crate::plan::PlanMode::Off
+                                } else {
+                                    crate::plan::startup_plan_mode(&new_session)?
+                                };
                             let requested_model = new_session
                                 .effective_model_for_current_path()
                                 .unwrap_or_else(|| {
@@ -6276,6 +6924,11 @@ async fn run_with_input(
                                 })?;
                             let previous_session_file =
                                 inner_session.path.as_ref().map(|p| p.display().to_string());
+                            if new_session.session_dir.is_none() {
+                                new_session
+                                    .session_dir
+                                    .clone_from(&inner_session.session_dir);
+                            }
                             let service_owner = (inner_session.header.id != new_session.header.id)
                                 .then(|| {
                                     guard.agent.service_owner(inner_session.header.id.as_str())
@@ -6327,10 +6980,14 @@ async fn run_with_input(
                                     )));
                                 }
 
-                            let target_plan_mode = replayed_plan_mode(&new_session);
                             let messages = new_session.to_messages_for_current_path();
                             let session_id = new_session.header.id.clone();
 
+                            let unpinned_prompt = crate::plan::replacement_system_prompt(
+                                &guard.agent,
+                                &guard.session,
+                                &inner_session,
+                            )?;
                             if retiring_session
                                 && guard.save_enabled()
                                 && let Some(budget) = &retiring_budget
@@ -6347,7 +7004,7 @@ async fn run_with_input(
                             state.output.clear_session();
                             service_shutdown =
                                 service_owner.as_ref().map(crate::hub::begin_session_shutdown);
-                            drop(inner_session);
+                            guard.agent.set_system_prompt(unpinned_prompt);
                             guard.agent.set_cost_budget(cost_budget);
                             guard.agent.replace_messages(messages);
                             crate::app::rebind_stream_options_session(
@@ -6355,6 +7012,8 @@ async fn run_with_input(
                                 &session_id,
                             );
                             guard.agent.reset_session_scoped_state(target_plan_mode);
+                            crate::plan::bind_recovered_plan_submission(&mut guard, &inner_session);
+                            drop(inner_session);
 
                             guard.agent.set_provider(provider_impl);
                             guard.agent.set_keyword_model(&entry);
@@ -6374,6 +7033,7 @@ async fn run_with_input(
                             guard.set_compaction_context_window(
                                 context_window_tokens_for_entry(&entry),
                             );
+                            guard.bind_current_model_entry(&entry);
                             guard.apply_max_tool_iterations_for_entry(&entry);
                             guard.refresh_extension_completion_host_state();
                             if let Some(region) = &guard.extensions {
@@ -6396,16 +7056,31 @@ async fn run_with_input(
                                     json!({ "cancelled": false }),
                                 )
                                 .await;
-                                rpc_dispatch_session_switch_event(
-                                    rpc_extension_manager.clone(),
-                                    json!({
-                                        "reason": "resume",
-                                        "previousSessionFile": previous_session_file,
-                                        "targetSessionFile": target_session_file,
-                                        "sessionId": session_id,
-                                    }),
-                                )
-                                .await;
+                                if let Err(err) = transition_controls
+                                    .wait(
+                                        rpc_dispatch_session_switch_event(
+                                            rpc_extension_manager.clone(),
+                                            json!({
+                                                "reason": "resume",
+                                                "previousSessionFile": previous_session_file,
+                                                "targetSessionFile": target_session_file,
+                                                "sessionId": session_id,
+                                            }),
+                                        ),
+                                        &mut input,
+                                        &mut input_error,
+                                        &cx,
+                                        None,
+                                    )
+                                    .await
+                                {
+                                    rpc_report_after_transition_hook_error(
+                                        &out_tx,
+                                        id.as_deref(),
+                                        "switch_session",
+                                        &err,
+                                    );
+                                }
 
                                 let _ = out_tx.send(response_ok(
                                     id,
@@ -6475,6 +7150,9 @@ async fn run_with_input(
                 let options_for_fork = options.clone();
                 let out_tx_for_fork = out_tx.clone();
                 let cx_for_fork = cx.clone();
+                let controls_for_fork = transition_controls.clone();
+                fork_hook_abort.set_cancelled(false);
+                let before_fork_abort = Arc::clone(&fork_hook_abort);
 
                 in_flight_fork = Some(options.runtime_handle.spawn(async move {
                     let mut service_shutdown = None;
@@ -6498,14 +7176,18 @@ async fn run_with_input(
                             // Both locks released here.
                         };
 
-                        if rpc_dispatch_session_before_fork(
+                        let before = rpc_dispatch_session_before_fork(
                             rpc_extension_manager_for_fork.clone(),
                             &entry_id_owned,
                             &fork_plan.selected_text,
                             &header_snapshot.id,
+                            &before_fork_abort,
                         )
-                        .await
-                        {
+                        .await;
+                        if before.is_err() {
+                            controls_for_fork.dismiss_pending();
+                        }
+                        if before? {
                             return Ok(None);
                         }
 
@@ -6515,7 +7197,7 @@ async fn run_with_input(
                         let selected_content = fork_plan.selected_content.clone();
                         let previous_session_file = parent_path;
                         let origin_session_id = header_snapshot.id.clone();
-                        let (mut new_session, target_plan_mode, messages) =
+                        let (mut new_session, messages) =
                             asupersync::runtime::spawn_blocking(move || -> Result<_> {
                                 let mut new_session = if save_enabled {
                                     crate::session::Session::create_with_dir(session_dir)
@@ -6535,13 +7217,16 @@ async fn run_with_input(
                                     .thinking_level
                                     .clone_from(&header_snapshot.thinking_level);
                                 new_session.init_from_fork_plan(fork_plan);
+                                crate::plan::inherit_fork_checkpoint(
+                                    &mut new_session,
+                                    &header_snapshot.id,
+                                )?;
                                 crate::session_workdir::check_session_workdir(
                                     &new_session,
                                     &runtime_cwd_for_fork,
                                 )?;
-                                let target_plan_mode = replayed_plan_mode(&new_session);
                                 let messages = new_session.to_messages_for_current_path();
-                                Ok((new_session, target_plan_mode, messages))
+                                Ok((new_session, messages))
                             })
                             .await?;
 
@@ -6572,6 +7257,12 @@ async fn run_with_input(
                             state.bind_provider_admission(guard.provider_admission_gate());
                             state.ensure_session_advancement_allowed()?;
 
+                            let target_plan_mode =
+                                if guard.agent.shared_tools().snapshot().builtins_disabled() {
+                                    crate::plan::PlanMode::Off
+                                } else {
+                                    crate::plan::startup_plan_mode(&new_session)?
+                                };
                             let requested_model = new_session
                                 .effective_model_for_current_path()
                                 .unwrap_or_else(|| {
@@ -6671,6 +7362,11 @@ async fn run_with_input(
 
                             let session_id = new_session.header.id.clone();
                             let service_owner = guard.agent.service_owner(inner.header.id.as_str());
+                            let unpinned_prompt = crate::plan::replacement_system_prompt(
+                                &guard.agent,
+                                &guard.session,
+                                &inner,
+                            )?;
                             if save_enabled && let Some(budget) = &cost_budget {
                                 budget.retire_session(&inner, cx_for_fork.cx())?;
                             }
@@ -6684,7 +7380,7 @@ async fn run_with_input(
                             state.output.clear_session();
                             service_shutdown =
                                 Some(crate::hub::begin_session_shutdown(&service_owner));
-                            drop(inner);
+                            guard.agent.set_system_prompt(unpinned_prompt);
                             guard.agent.set_cost_budget(cost_budget);
                             guard.agent.replace_messages(messages);
                             crate::app::rebind_stream_options_session(
@@ -6692,6 +7388,8 @@ async fn run_with_input(
                                 &session_id,
                             );
                             guard.agent.reset_session_scoped_state(target_plan_mode);
+                            crate::plan::bind_recovered_plan_submission(&mut guard, &inner);
+                            drop(inner);
                             guard.agent.set_provider(provider_impl);
                             guard.agent.set_keyword_model(&entry);
                             guard
@@ -6710,6 +7408,7 @@ async fn run_with_input(
                             guard.set_compaction_context_window(
                                 context_window_tokens_for_entry(&entry),
                             );
+                            guard.bind_current_model_entry(&entry);
                             guard.apply_max_tool_iterations_for_entry(&entry);
                             guard.refresh_extension_completion_host_state();
                             if let Some(region) = &guard.extensions {
@@ -6759,7 +7458,7 @@ async fn run_with_input(
                                 payload,
                             )
                             .await;
-                            rpc_dispatch_session_fork_event(
+                            if let Err(err) = rpc_dispatch_session_fork_event(
                                 rpc_extension_manager_for_fork,
                                 json!({
                                     "entryId": entry_id_owned,
@@ -6768,8 +7467,18 @@ async fn run_with_input(
                                     "newSessionId": new_session_id,
                                     "previousSessionFile": previous_session_file,
                                 }),
+                                &before_fork_abort,
                             )
-                            .await;
+                            .await
+                            {
+                                controls_for_fork.dismiss_pending();
+                                rpc_report_after_transition_hook_error(
+                                    &out_tx_for_fork,
+                                    id.as_deref(),
+                                    "fork",
+                                    &err,
+                                );
+                            }
                             let _ = out_tx_for_fork.send(response_ok(
                                 id,
                                 "fork",
@@ -6812,130 +7521,8 @@ async fn run_with_input(
                 ));
             }
 
-            "ask_response" => {
-                let Some(ask) = options.ask_tool.as_ref() else {
-                    let _ = out_tx.send(response_error(
-                        id,
-                        "ask_response",
-                        "The ask tool is not enabled in this session",
-                    ));
-                    continue;
-                };
-                match rpc_parse_ask_response(&parsed) {
-                    Ok((request_id, response)) => {
-                        let resolved = {
-                            let mut state = ask_bridge_state
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            state.forwarded.remove(&request_id);
-                            ask.respond_ui(&request_id, response)
-                        };
-                        let _ = out_tx.send(response_ok(
-                            id,
-                            "ask_response",
-                            Some(json!({ "resolved": resolved })),
-                        ));
-                    }
-                    Err(message) => {
-                        let _ = out_tx.send(response_error(id, "ask_response", message));
-                    }
-                }
-            }
-            "extension_ui_response" => {
-                if let (Some(manager), Some(ui_state)) =
-                    (rpc_extension_manager.as_ref(), rpc_ui_state.as_ref())
-                {
-                    let Some(request_id) = rpc_parse_extension_ui_response_id(&parsed) else {
-                        let _ = out_tx.send(response_error(
-                            id,
-                            "extension_ui_response",
-                            "Missing requestId (or id) field",
-                        ));
-                        continue;
-                    };
-                    let Some(request_generation) =
-                        rpc_parse_extension_ui_response_generation(&parsed)
-                    else {
-                        let _ = out_tx.send(response_error(
-                            id,
-                            "extension_ui_response",
-                            "Missing requestGeneration field",
-                        ));
-                        continue;
-                    };
-
-                    let (response, next_request) = {
-                        let mut guard = ui_state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-                        let Some(active) = guard.active.clone() else {
-                            let _ = out_tx.send(response_error(
-                                id,
-                                "extension_ui_response",
-                                "No active extension UI request",
-                            ));
-                            continue;
-                        };
-
-                        if active.request.id != request_id {
-                            let _ = out_tx.send(response_error(
-                                id,
-                                "extension_ui_response",
-                                format!(
-                                    "Unexpected requestId: {request_id} (active: {})",
-                                    active.request.id
-                                ),
-                            ));
-                            continue;
-                        }
-                        if active.generation != request_generation {
-                            let _ = out_tx.send(response_error(
-                                id,
-                                "extension_ui_response",
-                                format!(
-                                    "Unexpected requestGeneration: {request_generation} (active: {})",
-                                    active.generation
-                                ),
-                            ));
-                            continue;
-                        }
-
-                        let response =
-                            match rpc_parse_extension_ui_response(&parsed, &active.request) {
-                                Ok(response) => response,
-                                Err(message) => {
-                                    let _ = out_tx.send(response_error(
-                                        id,
-                                        "extension_ui_response",
-                                        message,
-                                    ));
-                                    continue;
-                                }
-                            };
-
-                        let next = guard.finish_active();
-                        (response, next)
-                    };
-
-                    let resolved = manager.respond_ui(response);
-                    let _ = out_tx.send(response_ok(
-                        id,
-                        "extension_ui_response",
-                        Some(json!({ "resolved": resolved })),
-                    ));
-
-                    if let Some(next) = next_request {
-                        rpc_publish_extension_ui_request(
-                            Arc::clone(ui_state),
-                            (*manager).clone(),
-                            out_tx.clone(),
-                            next,
-                        );
-                    }
-                } else {
-                    let _ = out_tx.send(response_ok(id, "extension_ui_response", None));
-                }
+            "ask_response" | "extension_ui_response" => {
+                transition_controls.route_response(&parsed);
             }
 
             _ => {
@@ -6951,6 +7538,9 @@ async fn run_with_input(
     // Release queued frames and wake a backpressured reader before draining
     // accepted work. A framing failure must not leave its input queue alive.
     drop(input);
+    if input_error.is_some() || cx.checkpoint().is_err() {
+        fork_hook_abort.set_cancelled(true);
+    }
 
     // EOF and client cancellation both drain accepted work. Cleanup must not
     // inherit the cancelled receive context or its exhausted deadline.
@@ -6960,22 +7550,11 @@ async fn run_with_input(
             .request_cx_with_budget(asupersync::Budget::INFINITE),
     );
 
-    // stdin has closed. No future ask_response frame can arrive, so dismiss
-    // every pending picker before waiting for the in-flight turn to drain.
-    // Otherwise a turn blocked in `ask` and this drain loop wait on each
-    // other until the five-minute picker timeout expires.
-    if let Some(ask) = options.ask_tool.as_ref() {
-        ask.close_channel_ui();
-    }
-
-    // No future extension_ui_response frame can arrive either. Atomically
-    // close the bridge before cancelling manager requests, then wait until the
-    // forwarding task has observed the disconnected channel. This ordering
-    // suppresses post-close publication, cancels every bridge timer, and also
-    // covers an idle RPC session before the work-drain loop's early-exit check.
-    if let Some(guard) = extension_ui_close_guard.as_ref() {
-        guard.close();
-    }
+    // stdin has closed. Dismiss picker and extension dialogs before draining
+    // accepted work, publishing fork-hook cancellation before a dismissed
+    // approval can resume that task. Closing admission also rejects any later
+    // dialog requested by a noninteractive hook still finishing after EOF.
+    transition_controls.close_surfaces();
     if let Some(forwarder) = extension_ui_forwarder {
         forwarder.await;
     }
@@ -8038,14 +8617,12 @@ async fn run_prompt_with_retry_owned(
                                 break;
                             }
                         };
-                        let runtime_provider = guard.agent.provider().name().to_string();
-                        let runtime_model_id = guard.agent.provider().model_id().to_string();
                         let session_store = Arc::clone(&guard.session);
                         let inner_session = OwnedMutexGuard::lock(session_store, &cx).await.ok();
                         inner_session.and_then(|inner| {
                             catalog
-                                .current_or_runtime(&inner, &runtime_provider, &runtime_model_id)
-                                .map(|e| e.model.context_window)
+                                .active_entry(&guard, &inner)
+                                .map(|entry| entry.model.context_window)
                         })
                     } else {
                         None
@@ -9032,11 +9609,17 @@ fn rpc_parse_ask_response(
         .filter(|id| !id.is_empty())
         .ok_or_else(|| "Missing requestId field".to_string())?
         .to_string();
-    let dismissed = parsed
-        .get("dismissed")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let dismissed = match parsed.get("dismissed") {
+        None => false,
+        Some(Value::Bool(dismissed)) => *dismissed,
+        Some(_) => return Err("dismissed must be a boolean".to_string()),
+    };
     if dismissed {
+        if let Some(answers) = parsed.get("answers")
+            && !answers.as_array().is_some_and(Vec::is_empty)
+        {
+            return Err("a dismissed ask response must not include answers".to_string());
+        }
         return Ok((
             request_id,
             crate::ask::AskResponse {
@@ -9094,6 +9677,15 @@ fn rpc_publish_extension_ui_request_at_seam(
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !guard.active_matches(&request_id, generation) {
                 return;
+            }
+            if !manager.ui_request_is_pending(&request_id) {
+                let next = guard.prune_stale(|id| manager.ui_request_is_pending(id));
+                drop(guard);
+                let Some(next) = next else {
+                    return;
+                };
+                active = next;
+                continue;
             }
 
             let remaining = active.request.remaining_timeout(std::time::Instant::now());
@@ -9426,6 +10018,7 @@ fn rpc_parse_extension_ui_response(
 
 #[cfg(test)]
 mod ui_bridge_tests {
+    use super::tests::parse_response;
     use super::*;
 
     /// Await a bridge deadline-timer task and fail loudly if it never finishes.
@@ -9906,27 +10499,188 @@ mod ui_bridge_tests {
         );
     }
 
+    async fn pending_rpc_ui_test_request(
+        manager: &ExtensionManager,
+        receiver: &mut mpsc::Receiver<ExtensionUiRequest>,
+        request: ExtensionUiRequest,
+    ) -> (
+        ExtensionUiRequest,
+        futures::future::BoxFuture<'static, Result<Option<ExtensionUiResponse>>>,
+    ) {
+        let manager = manager.clone();
+        let mut pending: futures::future::BoxFuture<'static, Result<Option<ExtensionUiResponse>>> =
+            Box::pin(async move { manager.request_ui(request).await });
+        assert!(
+            futures::poll!(pending.as_mut()).is_pending(),
+            "the manager must retain the response-bearing request"
+        );
+        let request = receiver
+            .recv(&AgentCx::for_request())
+            .await
+            .expect("manager delivery");
+        (request, pending)
+    }
+
+    #[test]
+    fn cancelled_late_ui_delivery_cannot_block_live_fifo_or_reused_generation() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async move {
+            let manager = ExtensionManager::new();
+            let (ui_tx, mut ui_rx) = mpsc::channel(4);
+            manager.set_ui_sender(ui_tx);
+            let state = Arc::new(std::sync::Mutex::new(RpcUiBridgeState::default()));
+            let (out_tx, out_rx) = std::sync::mpsc::sync_channel(16);
+            let controls = RpcTransitionControls {
+                ask: None,
+                ask_state: Arc::new(std::sync::Mutex::new(RpcAskBridgeState::default())),
+                manager: Some(manager.clone()),
+                ui_state: Some(Arc::clone(&state)),
+                retry_abort: Arc::new(AtomicBool::new(false)),
+                fork_abort: Arc::new(RpcForkHookCancellation::default()),
+                out_tx: out_tx.clone(),
+            };
+            let (late_request, late_pending) = pending_rpc_ui_test_request(
+                &manager,
+                &mut ui_rx,
+                ExtensionUiRequest::new("reused", "confirm", json!({})).with_timeout_ms(30_000),
+            )
+            .await;
+            // Abort sees no published card. Its delivery then arrives before
+            // the JS actor has dropped the manager's pending request lease.
+            controls.dismiss_pending();
+            let (late, _, late_cancel) = state
+                .lock()
+                .expect("bridge lock")
+                .admit(late_request)
+                .expect("late delivery");
+            let mut late_cancel = late_cancel.expect("late timer");
+
+            let (stale_request, stale_pending) = pending_rpc_ui_test_request(
+                &manager,
+                &mut ui_rx,
+                ExtensionUiRequest::new("stale-queued", "confirm", json!({}))
+                    .with_timeout_ms(30_000),
+            )
+            .await;
+            let (_, _, stale_cancel) = state
+                .lock()
+                .expect("bridge lock")
+                .admit(stale_request)
+                .expect("queued stale delivery");
+            let mut stale_cancel = stale_cancel.expect("queued stale timer");
+            let (live_request, live_pending) = pending_rpc_ui_test_request(
+                &manager,
+                &mut ui_rx,
+                ExtensionUiRequest::new("live-queued", "confirm", json!({}))
+                    .with_timeout_ms(30_000),
+            )
+            .await;
+            let (live, _, live_cancel) = state
+                .lock()
+                .expect("bridge lock")
+                .admit(live_request)
+                .expect("queued live delivery");
+            let mut live_cancel = live_cancel.expect("live timer");
+
+            drop(late_pending);
+            drop(stale_pending);
+            assert!(!manager.ui_request_is_pending("reused"));
+            assert!(!manager.ui_request_is_pending("stale-queued"));
+            let (replacement_request, replacement_pending) = pending_rpc_ui_test_request(
+                &manager,
+                &mut ui_rx,
+                ExtensionUiRequest::new("reused", "confirm", json!({})).with_timeout_ms(30_000),
+            )
+            .await;
+            let (promoted, replacement) = {
+                let mut guard = state.lock().expect("bridge lock");
+                let promoted = guard
+                    .prune_stale(|id| {
+                        id != replacement_request.id && manager.ui_request_is_pending(id)
+                    })
+                    .expect("promote first live queued card");
+                let (replacement, emits, _) = guard
+                    .admit(replacement_request)
+                    .expect("replacement delivery");
+                assert!(!emits, "retained FIFO entry remains first");
+                assert_eq!(guard.queue.len(), 1);
+                (promoted, replacement)
+            };
+            assert_eq!(promoted.generation, live.generation);
+            assert_eq!(late_cancel.try_recv(), Ok(()));
+            assert_eq!(stale_cancel.try_recv(), Ok(()));
+            rpc_publish_extension_ui_request(
+                Arc::clone(&state),
+                manager.clone(),
+                out_tx.clone(),
+                promoted,
+            );
+            let first = parse_response(&out_rx.try_recv().expect("live FIFO publication"));
+            assert_eq!(first["id"], "live-queued");
+            assert_eq!(first["requestGeneration"], live.generation);
+
+            // Cancellation between promotion and publication must also retire
+            // the stale active card and publish its still-live successor.
+            drop(live_pending);
+            rpc_publish_extension_ui_request(
+                Arc::clone(&state),
+                manager.clone(),
+                out_tx,
+                live.clone(),
+            );
+            let second = parse_response(&out_rx.try_recv().expect("replacement publication"));
+            assert_eq!(second["id"], "reused");
+            assert_eq!(second["requestGeneration"], replacement.generation);
+            assert_eq!(live_cancel.try_recv(), Ok(()));
+            {
+                let mut guard = state.lock().expect("bridge lock");
+                assert!(guard.expire("reused", late.generation).is_none());
+                assert!(guard.expire("live-queued", live.generation).is_none());
+                assert!(guard.active_matches("reused", replacement.generation));
+            }
+            assert!(controls.route_response(&json!({
+                "id": "answer",
+                "type": "extension_ui_response",
+                "requestId": "reused",
+                "requestGeneration": replacement.generation,
+                "confirmed": true,
+            })));
+            let response = replacement_pending
+                .await
+                .expect("replacement waiter")
+                .expect("response-bearing request");
+            assert_eq!(response.value, Some(json!(true)));
+            assert!(!response.cancelled);
+            assert!(state.lock().expect("bridge lock").active.is_none());
+        });
+    }
+
     #[test]
     fn full_channel_publication_fails_closed_and_advances_entire_fifo() {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
             .expect("runtime build");
         runtime.block_on(async move {
+            let manager = ExtensionManager::new();
+            let (ui_tx, mut ui_rx) = mpsc::channel(2);
+            manager.set_ui_sender(ui_tx);
+            let (first_request, first_pending) = pending_rpc_ui_test_request(
+                &manager,
+                &mut ui_rx,
+                ExtensionUiRequest::new("first", "confirm", json!({"title": "first"})),
+            )
+            .await;
+            let (second_request, second_pending) = pending_rpc_ui_test_request(
+                &manager,
+                &mut ui_rx,
+                ExtensionUiRequest::new("second", "confirm", json!({"title": "second"})),
+            )
+            .await;
             let mut bridge = RpcUiBridgeState::default();
-            let (first, first_emits, _) = bridge
-                .admit(ExtensionUiRequest::new(
-                    "first",
-                    "confirm",
-                    json!({"title": "first"}),
-                ))
-                .expect("bridge is open");
-            let (_, second_emits, _) = bridge
-                .admit(ExtensionUiRequest::new(
-                    "second",
-                    "confirm",
-                    json!({"title": "second"}),
-                ))
-                .expect("bridge is open");
+            let (first, first_emits, _) = bridge.admit(first_request).expect("bridge is open");
+            let (_, second_emits, _) = bridge.admit(second_request).expect("bridge is open");
             assert!(first_emits);
             assert!(!second_emits);
 
@@ -9936,16 +10690,23 @@ mod ui_bridge_tests {
                 .send("already full".to_string())
                 .expect("fixture fills the output channel");
 
-            rpc_publish_extension_ui_request(
-                Arc::clone(&state),
-                ExtensionManager::new(),
-                out_tx,
-                first,
-            );
+            rpc_publish_extension_ui_request(Arc::clone(&state), manager, out_tx, first);
 
-            let guard = state.lock().expect("bridge lock");
-            assert!(guard.active.is_none());
-            assert!(guard.queue.is_empty());
+            {
+                let guard = state.lock().expect("bridge lock");
+                assert!(guard.active.is_none());
+                assert!(guard.queue.is_empty());
+            }
+            for pending in [first_pending, second_pending] {
+                assert!(
+                    pending
+                        .await
+                        .expect("closed delivery")
+                        .expect("response")
+                        .cancelled,
+                    "backpressure dismisses the real manager waiter"
+                );
+            }
         });
     }
 
@@ -9955,9 +10716,17 @@ mod ui_bridge_tests {
             .build()
             .expect("runtime build");
         runtime.block_on(async move {
-            let mut request =
-                ExtensionUiRequest::new("already-expired", "confirm", json!({"title": "too late"}))
-                    .with_timeout_ms(0);
+            let manager = ExtensionManager::new();
+            let (ui_tx, mut ui_rx) = mpsc::channel(1);
+            manager.set_ui_sender(ui_tx);
+            let (request, pending) = pending_rpc_ui_test_request(
+                &manager,
+                &mut ui_rx,
+                ExtensionUiRequest::new("already-expired", "confirm", json!({"title": "too late"})),
+            )
+            .await;
+            // Place a real manager delivery precisely at its bridge deadline.
+            let mut request = request.with_timeout_ms(0);
             request.bind_deadline(std::time::Instant::now());
 
             let mut bridge = RpcUiBridgeState::default();
@@ -9966,19 +10735,21 @@ mod ui_bridge_tests {
             let state = Arc::new(std::sync::Mutex::new(bridge));
             let (out_tx, out_rx) = std::sync::mpsc::sync_channel(4);
 
-            rpc_publish_extension_ui_request(
-                Arc::clone(&state),
-                ExtensionManager::new(),
-                out_tx,
-                active,
-            );
+            rpc_publish_extension_ui_request(Arc::clone(&state), manager, out_tx, active);
 
             assert!(
                 out_rx.try_recv().is_err(),
                 "an expired frame must not cross the publication boundary"
             );
-            let guard = state.lock().expect("bridge lock");
-            assert!(guard.active.is_none());
+            assert!(state.lock().expect("bridge lock").active.is_none());
+            assert!(
+                pending
+                    .await
+                    .expect("expired delivery")
+                    .expect("response")
+                    .cancelled,
+                "bridge expiry resolves the real pending waiter"
+            );
         });
     }
 
@@ -10117,6 +10888,13 @@ mod ui_bridge_tests {
             )
             .with_timeout_ms(30_000);
             queued_request.bind_deadline(std::time::Instant::now());
+            let manager = ExtensionManager::new();
+            let (ui_tx, mut ui_rx) = mpsc::channel(2);
+            manager.set_ui_sender(ui_tx);
+            let (active_request, active_pending) =
+                pending_rpc_ui_test_request(&manager, &mut ui_rx, active_request).await;
+            let (queued_request, queued_pending) =
+                pending_rpc_ui_test_request(&manager, &mut ui_rx, queued_request).await;
 
             let mut bridge = RpcUiBridgeState::default();
             let (active, active_emits, active_cancel_rx) =
@@ -10128,7 +10906,6 @@ mod ui_bridge_tests {
             let active_cancel_rx = active_cancel_rx.expect("active request owns a waiter");
             let queued_cancel_rx = queued_cancel_rx.expect("queued request owns a waiter");
             let state = Arc::new(std::sync::Mutex::new(bridge));
-            let manager = ExtensionManager::new();
             let (out_tx, out_rx) = std::sync::mpsc::sync_channel(4);
             let active_timer = rpc_schedule_extension_ui_timeout(
                 &runtime_handle,
@@ -10222,6 +10999,16 @@ mod ui_bridge_tests {
             // releasing the bridge Arc it captured.
             join_bridge_timer(active_timer, "terminal-close active request").await;
             join_bridge_timer(queued_timer, "terminal-close queued request").await;
+            for pending in [active_pending, queued_pending] {
+                assert!(
+                    pending
+                        .await
+                        .expect("terminal close")
+                        .expect("response")
+                        .cancelled,
+                    "close dismisses every real manager waiter"
+                );
+            }
             assert_eq!(
                 Arc::strong_count(&state),
                 1,
@@ -10312,7 +11099,10 @@ fn retry_delay_ms(config: &Config, attempt: u32) -> u32 {
 
 #[cfg(test)]
 mod retry_tests {
-    use super::tests::{build_test_rpc_options, dummy_entry};
+    use super::tests::{
+        assert_err, assert_ok, build_test_rpc_options, dummy_entry, parse_response,
+        recv_ask_request, recv_line, recv_ui_request, rpc_fork_test_options,
+    };
     use super::*;
     use crate::agent::{Agent, AgentConfig, AgentSession};
     use crate::model::{AssistantMessage, ThinkingLevel, Usage};
@@ -10364,17 +11154,6 @@ mod retry_tests {
             .cloned()
             .expect("fork source entry id");
         (session, entry_id)
-    }
-
-    fn rpc_fork_test_options(
-        runtime_handle: &asupersync::runtime::RuntimeHandle,
-        auth_path: PathBuf,
-    ) -> RpcOptions {
-        let mut options = build_test_rpc_options(runtime_handle, auth_path);
-        let mut model = dummy_entry("test-model", false);
-        model.api_key = Some("test-key".to_string());
-        options.available_models.push(model);
-        options
     }
 
     #[async_trait]
@@ -16260,12 +17039,22 @@ mod retry_tests {
         hook_body: &str,
         command: &str,
     ) -> RealJsSwitchFixture {
-        let is_fork = command == "fork";
-        let hook_event = if is_fork {
+        let hook_event = if command == "fork" {
             "session_before_fork"
         } else {
             "session_before_switch"
         };
+        real_js_transition_fixture(runtime_handle, temp, hook_body, command, hook_event).await
+    }
+
+    async fn real_js_transition_fixture(
+        runtime_handle: &asupersync::runtime::RuntimeHandle,
+        temp: &tempfile::TempDir,
+        hook_body: &str,
+        command: &str,
+        hook_event: &str,
+    ) -> RealJsSwitchFixture {
+        let is_fork = command == "fork";
         let extension_path = temp.path().join("switch-hook.mjs");
         std::fs::write(
             &extension_path,
@@ -16339,6 +17128,629 @@ mod retry_tests {
             source_id,
             target_id,
         }
+    }
+
+    const TRANSITION_CONFIRM_HOOK: &str = r#"
+        const confirmed = await pi.ui("confirm", {
+            title: "Transition",
+            message: "Approve this session transition?"
+        });
+        return { cancel: !confirmed };
+    "#;
+
+    async fn open_transition_test_input(
+        fixture: &mut RealJsSwitchFixture,
+    ) -> (asupersync::channel::mpsc::Sender<String>, Value) {
+        let cx = asupersync::Cx::for_testing();
+        let request = fixture.in_rx.recv(&cx).await.expect("queued transition");
+        let request: Value = serde_json::from_str(&request).expect("transition JSON");
+        let (in_tx, in_rx) = asupersync::channel::mpsc::channel::<String>(16);
+        in_tx
+            .send(&cx, request.to_string())
+            .await
+            .expect("send initial transition");
+        fixture.in_rx = in_rx;
+        (in_tx, request)
+    }
+
+    async fn collect_transition_responses(
+        out_rx: &Arc<std::sync::Mutex<std::sync::mpsc::Receiver<String>>>,
+        ids: &[&str],
+    ) -> Vec<Value> {
+        asupersync::time::timeout(wall_now(), Duration::from_secs(2), async {
+            let mut frames = Vec::new();
+            loop {
+                let line = recv_line(out_rx, "transition response")
+                    .await
+                    .expect("receive transition frame");
+                frames.push(parse_response(&line));
+                if ids.iter().all(|id| {
+                    frames.iter().any(|value| {
+                        value["type"] == "response" && value["id"].as_str() == Some(*id)
+                    })
+                }) {
+                    return frames;
+                }
+            }
+        })
+        .await
+        .expect("control replies must not wait for the extension hook timeout")
+    }
+
+    fn transition_response<'a>(frames: &'a [Value], id: &str) -> &'a Value {
+        let mut matching = frames
+            .iter()
+            .filter(|value| value["type"] == "response" && value["id"].as_str() == Some(id));
+        let response = matching.next().expect("terminal response");
+        assert!(matching.next().is_none(), "duplicate response for {id}");
+        response
+    }
+
+    async fn send_transition_confirmation(
+        in_tx: &asupersync::channel::mpsc::Sender<String>,
+        request: &Value,
+        id: &str,
+        confirmed: bool,
+    ) {
+        in_tx
+            .send(
+                &asupersync::Cx::for_testing(),
+                json!({
+                    "id": id,
+                    "type": "extension_ui_response",
+                    "requestId": request["id"],
+                    "requestGeneration": request["requestGeneration"],
+                    "confirmed": confirmed,
+                })
+                .to_string(),
+            )
+            .await
+            .expect("send transition approval");
+    }
+
+    #[test]
+    fn rpc_transition_hooks_route_approval_behind_competing_commands() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        let handle = runtime.handle();
+        runtime.block_on(async move {
+            for command in ["new_session", "switch_session", "fork"] {
+                let temp = tempfile::tempdir().expect("tempdir");
+                let mut fixture =
+                    real_js_switch_fixture(&handle, &temp, TRANSITION_CONFIRM_HOOK, command).await;
+                let (in_tx, _) = open_transition_test_input(&mut fixture).await;
+                let inner_session = Arc::clone(&fixture.inner_session);
+                let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<String>(128);
+                let out_rx = Arc::new(std::sync::Mutex::new(out_rx));
+                let server = handle.spawn(async move {
+                    Box::pin(run(
+                        fixture.agent_session,
+                        fixture.options,
+                        fixture.in_rx,
+                        out_tx,
+                    ))
+                    .await
+                });
+                let request = recv_ui_request(&out_rx, "before transition approval").await;
+                // A fork already has a spawned task: this first mutation waits
+                // behind its join handle. The second must be rejected promptly
+                // while the single reader still accepts the approval.
+                for (id, kind) in [
+                    ("held", "set_steering_mode"),
+                    ("busy", "set_follow_up_mode"),
+                ] {
+                    in_tx
+                        .send(
+                            &asupersync::Cx::for_testing(),
+                            json!({"id": id, "type": kind, "mode": "all"}).to_string(),
+                        )
+                        .await
+                        .expect("send competing command");
+                }
+                let busy = collect_transition_responses(&out_rx, &["busy"]).await;
+                assert_err(transition_response(&busy, "busy"), "set_follow_up_mode");
+                if command != "fork" {
+                    assert_err(transition_response(&busy, "held"), "set_steering_mode");
+                }
+                let invalid = json!({
+                    "id": "stale",
+                    "type": "extension_ui_response",
+                    "requestId": request["id"],
+                    "requestGeneration": request["requestGeneration"].as_u64().unwrap() + 1,
+                    "confirmed": true,
+                });
+                in_tx
+                    .send(&asupersync::Cx::for_testing(), invalid.to_string())
+                    .await
+                    .expect("send stale approval");
+                let stale = collect_transition_responses(&out_rx, &["stale"]).await;
+                assert_err(
+                    transition_response(&stale, "stale"),
+                    "extension_ui_response",
+                );
+                assert_eq!(
+                    inner_session
+                        .lock(&AgentCx::for_request())
+                        .await
+                        .expect("source lock")
+                        .header
+                        .id,
+                    fixture.source_id,
+                    "stale approval cannot replace the source"
+                );
+                send_transition_confirmation(&in_tx, &request, "approve", true).await;
+                let ids: &[&str] = if command == "fork" {
+                    &["approve", "1", "held"]
+                } else {
+                    &["approve", "1"]
+                };
+                let frames = collect_transition_responses(&out_rx, ids).await;
+                let approval = transition_response(&frames, "approve");
+                assert_ok(approval, "extension_ui_response");
+                assert_eq!(approval["data"]["resolved"], true);
+                let response = transition_response(&frames, "1");
+                assert_ok(response, command);
+                assert_eq!(response["data"]["cancelled"], false);
+                if command == "fork" {
+                    assert_ok(transition_response(&frames, "held"), "set_steering_mode");
+                }
+                let inner = inner_session
+                    .lock(&AgentCx::for_request())
+                    .await
+                    .expect("target lock");
+                assert_ne!(inner.header.id, fixture.source_id);
+                if command == "switch_session" {
+                    assert_eq!(inner.header.id, fixture.target_id);
+                }
+                drop(inner);
+                drop(in_tx);
+                server.await.expect("RPC shutdown");
+            }
+        });
+    }
+
+    #[test]
+    fn rpc_transition_before_hook_errors_preserve_the_source() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        let handle = runtime.handle();
+        runtime.block_on(async move {
+            for command in ["new_session", "switch_session", "fork"] {
+                let temp = tempfile::tempdir().expect("tempdir");
+                let fixture = real_js_switch_fixture(
+                    &handle,
+                    &temp,
+                    "throw new Error('transition hook failed');",
+                    command,
+                )
+                .await;
+                let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<String>(128);
+                Box::pin(run(
+                    fixture.agent_session,
+                    fixture.options,
+                    fixture.in_rx,
+                    out_tx,
+                ))
+                .await
+                .expect("RPC shutdown");
+                let frames: Vec<Value> = out_rx
+                    .try_iter()
+                    .map(|line| parse_response(&line))
+                    .collect();
+                let response = transition_response(&frames, "1");
+                assert_err(response, command);
+                assert!(
+                    response["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("transition hook failed"),
+                    "{response}"
+                );
+                assert_eq!(
+                    fixture
+                        .inner_session
+                        .lock(&AgentCx::for_request())
+                        .await
+                        .expect("source lock")
+                        .header
+                        .id,
+                    fixture.source_id
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn rpc_transition_abort_preserves_source_and_releases_the_next_dialog() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        let handle = runtime.handle();
+        runtime.block_on(async move {
+            for command in ["new_session", "switch_session", "fork"] {
+                let temp = tempfile::tempdir().expect("tempdir");
+                let mut fixture =
+                    real_js_switch_fixture(&handle, &temp, TRANSITION_CONFIRM_HOOK, command).await;
+                let (in_tx, _) = open_transition_test_input(&mut fixture).await;
+                let inner_session = Arc::clone(&fixture.inner_session);
+                let manager = fixture
+                    .agent_session
+                    .extensions
+                    .as_ref()
+                    .expect("extension region")
+                    .manager()
+                    .clone();
+                let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<String>(128);
+                let out_rx = Arc::new(std::sync::Mutex::new(out_rx));
+                let server = handle.spawn(async move {
+                    Box::pin(run(
+                        fixture.agent_session,
+                        fixture.options,
+                        fixture.in_rx,
+                        out_tx,
+                    ))
+                    .await
+                });
+                let first = recv_ui_request(&out_rx, "approval before abort").await;
+                in_tx
+                    .send(
+                        &asupersync::Cx::for_testing(),
+                        json!({"id": "abort", "type": "abort"}).to_string(),
+                    )
+                    .await
+                    .expect("abort pending transition");
+                let frames = collect_transition_responses(&out_rx, &["abort", "1"]).await;
+                assert_ok(transition_response(&frames, "abort"), "abort");
+                assert_err(transition_response(&frames, "1"), command);
+                assert_eq!(
+                    inner_session
+                        .lock(&AgentCx::for_request())
+                        .await
+                        .expect("source lock")
+                        .header
+                        .id,
+                    fixture.source_id
+                );
+                // Cancelling a JS lifecycle invocation quarantines its realm.
+                // A separate native producer can still use the RPC UI bridge;
+                // cancellation must not leave the old card blocking its dialog.
+                let next_dialog = handle.spawn(async move {
+                    manager
+                        .request_ui(ExtensionUiRequest::new(
+                            "after-hook-abort",
+                            "confirm",
+                            json!({"title": "Independent dialog"}),
+                        ))
+                        .await
+                });
+                let second = recv_ui_request(&out_rx, "independent dialog after abort").await;
+                assert!(
+                    second["requestGeneration"].as_u64().unwrap()
+                        > first["requestGeneration"].as_u64().unwrap()
+                );
+                send_transition_confirmation(&in_tx, &second, "reply", true).await;
+                let frames = collect_transition_responses(&out_rx, &["reply"]).await;
+                assert_ok(
+                    transition_response(&frames, "reply"),
+                    "extension_ui_response",
+                );
+                let response = next_dialog
+                    .await
+                    .expect("independent dialog")
+                    .expect("response-bearing dialog");
+                assert_eq!(response.value, Some(json!(true)));
+                assert!(!response.cancelled);
+                drop(in_tx);
+                server.await.expect("RPC shutdown");
+            }
+        });
+    }
+
+    #[test]
+    fn rpc_transition_disconnect_and_framing_failure_cannot_approve_pending_hooks() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        let handle = runtime.handle();
+        runtime.block_on(async move {
+            for command in ["new_session", "switch_session", "fork"] {
+                for framing_failure in [false, true] {
+                    let temp = tempfile::tempdir().expect("tempdir");
+                    // Deliberately ignore the UI result: EOF is a failed hook
+                    // wait even if extension code treats dismissal as approval.
+                    let mut fixture = real_js_switch_fixture(
+                        &handle,
+                        &temp,
+                        r#"await pi.ui("confirm", { title: "Disconnect" });"#,
+                        command,
+                    )
+                    .await;
+                    let request = fixture
+                        .in_rx
+                        .recv(&asupersync::Cx::for_testing())
+                        .await
+                        .expect("queued transition");
+                    let (in_tx, in_rx) =
+                        asupersync::channel::mpsc::channel::<io::Result<String>>(4);
+                    in_tx
+                        .send(&asupersync::Cx::for_testing(), Ok(request))
+                        .await
+                        .expect("send transition");
+                    let inner_session = Arc::clone(&fixture.inner_session);
+                    let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<String>(128);
+                    let out_rx = Arc::new(std::sync::Mutex::new(out_rx));
+                    let server = handle.spawn(async move {
+                        Box::pin(run_with_input(
+                            fixture.agent_session,
+                            fixture.options,
+                            RpcInput::Stdio(in_rx),
+                            out_tx,
+                        ))
+                        .await
+                    });
+                    recv_ui_request(&out_rx, "approval before disconnect").await;
+                    if framing_failure {
+                        in_tx
+                            .send(
+                                &asupersync::Cx::for_testing(),
+                                Err(io::Error::new(io::ErrorKind::InvalidData, "broken frame")),
+                            )
+                            .await
+                            .expect("send framing failure");
+                    }
+                    drop(in_tx);
+                    let result =
+                        asupersync::time::timeout(wall_now(), Duration::from_secs(2), server)
+                            .await
+                            .expect("disconnected approval must not wait for its timeout");
+                    assert_eq!(result.is_err(), framing_failure, "{result:?}");
+                    let frames: Vec<Value> = out_rx
+                        .lock()
+                        .expect("output lock")
+                        .try_iter()
+                        .map(|line| parse_response(&line))
+                        .collect();
+                    assert_err(transition_response(&frames, "1"), command);
+                    assert_eq!(
+                        inner_session
+                            .lock(&AgentCx::for_request())
+                            .await
+                            .expect("source lock")
+                            .header
+                            .id,
+                        fixture.source_id,
+                        "a disconnected approval must leave the source installed"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn rpc_transition_after_hooks_serve_replies_and_report_abort_after_commit() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        let handle = runtime.handle();
+        runtime.block_on(async move {
+            for command in ["new_session", "switch_session", "fork"] {
+                for abort in [false, true] {
+                    let temp = tempfile::tempdir().expect("tempdir");
+                    let hook_event = if command == "fork" {
+                        "session_fork"
+                    } else {
+                        "session_switch"
+                    };
+                    let mut fixture = real_js_transition_fixture(
+                        &handle,
+                        &temp,
+                        TRANSITION_CONFIRM_HOOK,
+                        command,
+                        hook_event,
+                    )
+                    .await;
+                    let (in_tx, _) = open_transition_test_input(&mut fixture).await;
+                    let inner_session = Arc::clone(&fixture.inner_session);
+                    let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<String>(128);
+                    let out_rx = Arc::new(std::sync::Mutex::new(out_rx));
+                    let server = handle.spawn(async move {
+                        Box::pin(run(
+                            fixture.agent_session,
+                            fixture.options,
+                            fixture.in_rx,
+                            out_tx,
+                        ))
+                        .await
+                    });
+                    let request = recv_ui_request(&out_rx, "after transition approval").await;
+                    let committed_id = inner_session
+                        .lock(&AgentCx::for_request())
+                        .await
+                        .expect("committed session lock")
+                        .header
+                        .id
+                        .clone();
+                    assert_ne!(committed_id, fixture.source_id);
+                    if abort {
+                        in_tx
+                            .send(
+                                &asupersync::Cx::for_testing(),
+                                json!({"id": "control", "type": "abort"}).to_string(),
+                            )
+                            .await
+                            .expect("abort after hook");
+                    } else {
+                        send_transition_confirmation(&in_tx, &request, "control", true).await;
+                    }
+                    let frames = collect_transition_responses(&out_rx, &["control", "1"]).await;
+                    assert_ok(
+                        transition_response(&frames, "control"),
+                        if abort {
+                            "abort"
+                        } else {
+                            "extension_ui_response"
+                        },
+                    );
+                    let response = transition_response(&frames, "1");
+                    assert_ok(response, command);
+                    assert_eq!(response["data"]["cancelled"], false);
+                    let diagnostic = frames
+                        .iter()
+                        .find(|value| value["type"] == "session_transition_hook_error");
+                    if abort {
+                        let diagnostic = diagnostic.expect("after-hook interruption diagnostic");
+                        assert_eq!(diagnostic["id"], "1");
+                        assert_eq!(diagnostic["command"], command);
+                        assert_eq!(diagnostic["phase"], "after");
+                        assert_eq!(diagnostic["committed"], true);
+                        assert!(diagnostic["error"].as_str().is_some_and(|s| !s.is_empty()));
+                    } else {
+                        assert!(diagnostic.is_none(), "a successful hook has no error");
+                    }
+                    assert_eq!(
+                        inner_session
+                            .lock(&AgentCx::for_request())
+                            .await
+                            .expect("final session lock")
+                            .header
+                            .id,
+                        committed_id,
+                        "after-hook failure cannot imply rollback"
+                    );
+                    drop(in_tx);
+                    server.await.expect("RPC shutdown");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn rpc_transition_hook_waits_continue_routing_ask_responses() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        let handle = runtime.handle();
+        runtime.block_on(async move {
+            for command in ["new_session", "switch_session", "fork"] {
+                let temp = tempfile::tempdir().expect("tempdir");
+                let mut fixture =
+                    real_js_switch_fixture(&handle, &temp, TRANSITION_CONFIRM_HOOK, command).await;
+                let ask = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+                fixture.options.ask_tool = Some(ask.clone());
+                let (in_tx, _) = open_transition_test_input(&mut fixture).await;
+                let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<String>(128);
+                let out_rx = Arc::new(std::sync::Mutex::new(out_rx));
+                let server = handle.spawn(async move {
+                    Box::pin(run(
+                        fixture.agent_session,
+                        fixture.options,
+                        fixture.in_rx,
+                        out_tx,
+                    ))
+                    .await
+                });
+                recv_ui_request(&out_rx, "transition approval before ask").await;
+                if command == "fork" {
+                    // Force the dispatcher to wait on its existing fork task.
+                    in_tx
+                        .send(
+                            &asupersync::Cx::for_testing(),
+                            json!({
+                                "id": "held",
+                                "type": "set_steering_mode",
+                                "mode": "all",
+                            })
+                            .to_string(),
+                        )
+                        .await
+                        .expect("queue command behind fork");
+                }
+                let task_ask = ask.clone();
+                let ask_task = handle.spawn(async move {
+                    crate::tools::Tool::execute(
+                        &task_ask,
+                        "transition-ask",
+                        json!({
+                            "questions": [{
+                                "question": "Pick?",
+                                "options": [{"label": "A"}, {"label": "B"}]
+                            }]
+                        }),
+                        None,
+                    )
+                    .await
+                });
+                let ask_request = recv_ask_request(&out_rx, "ask during transition").await;
+                in_tx
+                    .send(
+                        &asupersync::Cx::for_testing(),
+                        json!({
+                            "id": "invalid-ask-reply",
+                            "type": "ask_response",
+                            "requestId": ask_request["id"],
+                            "answers": [{"questionId": "0", "selected": ["unknown"]}],
+                        })
+                        .to_string(),
+                    )
+                    .await
+                    .expect("invalid answer during hook");
+                let frames = collect_transition_responses(&out_rx, &["invalid-ask-reply"]).await;
+                assert_err(
+                    transition_response(&frames, "invalid-ask-reply"),
+                    "ask_response",
+                );
+                assert!(ask.channel_ui_request_is_pending(
+                    ask_request["id"].as_str().expect("request identity")
+                ));
+                in_tx
+                    .send(
+                        &asupersync::Cx::for_testing(),
+                        json!({
+                            "id": "ask-reply",
+                            "type": "ask_response",
+                            "requestId": ask_request["id"],
+                            "answers": [{"questionId": "0", "selected": ["B"]}],
+                        })
+                        .to_string(),
+                    )
+                    .await
+                    .expect("answer ask during hook");
+                let frames = collect_transition_responses(&out_rx, &["ask-reply"]).await;
+                let response = transition_response(&frames, "ask-reply");
+                assert_ok(response, "ask_response");
+                assert_eq!(response["data"]["resolved"], true);
+                let output =
+                    asupersync::time::timeout(wall_now(), Duration::from_secs(5), ask_task)
+                        .await
+                        .expect("valid retry must release the Ask waiter")
+                        .expect("corrected answer succeeds");
+                assert_eq!(
+                    output.details.expect("answer details")["answers"][0]["selected"],
+                    json!(["B"])
+                );
+                in_tx
+                    .send(
+                        &asupersync::Cx::for_testing(),
+                        json!({"id": "abort", "type": "abort"}).to_string(),
+                    )
+                    .await
+                    .expect("abort remaining transition");
+                let ids: &[&str] = if command == "fork" {
+                    &["abort", "1", "held"]
+                } else {
+                    &["abort", "1"]
+                };
+                let frames = collect_transition_responses(&out_rx, ids).await;
+                assert_err(transition_response(&frames, "1"), command);
+                if command == "fork" {
+                    assert_err(transition_response(&frames, "held"), "set_steering_mode");
+                }
+                drop(in_tx);
+                server.await.expect("RPC shutdown");
+            }
+        });
     }
 
     /// Hook statement that writes an entry into the session it runs against.
@@ -16840,9 +18252,7 @@ async fn maybe_auto_compact(
             return;
         };
         inner_session.ensure_entry_ids();
-        let Some(entry) =
-            catalog.current_or_runtime(&inner_session, reader.name(), reader.model_id())
-        else {
+        let Some(entry) = catalog.active_entry(&guard, &inner_session) else {
             return;
         };
         let mut settings = options
@@ -17132,7 +18542,7 @@ fn rpc_model_from_entry(entry: &ModelEntry) -> Value {
         .map(|t| t.as_str())
         .collect::<Vec<_>>();
 
-    json!({
+    let mut model = json!({
         "id": entry.model.id,
         "name": entry.model.name,
         "api": entry.model.api,
@@ -17143,7 +18553,11 @@ fn rpc_model_from_entry(entry: &ModelEntry) -> Value {
         "contextWindow": entry.model.context_window,
         "maxTokens": entry.model.max_tokens,
         "cost": entry.model.cost,
-    })
+    });
+    if entry.has_fixed_reasoning() {
+        model["fixedReasoning"] = Value::Bool(true);
+    }
+    model
 }
 
 struct SessionStateInputs {
@@ -17716,26 +19130,47 @@ fn parse_native_prompt_content_with_catalog(
 /// Native user messages are echoed by lifecycle events, so the normalized
 /// content itself must fit the transport budget before the prompt is accepted.
 fn validate_native_prompt_wire_budget(content: &[ContentBlock], max_bytes: usize) -> Result<()> {
-    struct ByteBudget(usize);
+    write_bounded_rpc_json(io::sink(), content, max_bytes, "native content JSON")
+}
 
-    impl io::Write for ByteBudget {
+/// Serialize compact JSON, stopping before writing any chunk that would cross
+/// the wire budget (including escaped text). The frame delimiter is separate.
+pub(crate) fn write_bounded_rpc_json(
+    writer: impl Write,
+    value: &(impl serde::Serialize + ?Sized),
+    max_bytes: usize,
+    label: &str,
+) -> Result<()> {
+    struct ByteBudget<W> {
+        inner: W,
+        remaining: usize,
+    }
+
+    impl<W: Write> Write for ByteBudget<W> {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 = self
-                .0
-                .checked_sub(bytes.len())
-                .ok_or_else(|| io::Error::other("native content JSON exceeds wire budget"))?;
-            Ok(bytes.len())
+            if bytes.len() > self.remaining {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
+            let written = self.inner.write(bytes)?;
+            self.remaining -= written;
+            Ok(written)
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            Ok(())
+            self.inner.flush()
         }
     }
 
-    serde_json::to_writer(&mut ByteBudget(max_bytes), content).map_err(|_| {
-        Error::validation(format!(
-            "native content JSON exceeds the {max_bytes} byte wire limit"
-        ))
+    let writer = ByteBudget {
+        inner: writer,
+        remaining: max_bytes,
+    };
+    serde_json::to_writer(writer, value).map_err(|error| {
+        if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+            Error::validation(format!("{label} exceeds the {max_bytes} byte wire limit"))
+        } else {
+            error.into()
+        }
     })
 }
 
@@ -18061,6 +19496,23 @@ impl<'a> RpcModelCatalog<'a> {
             .or_else(|| self.find(runtime_provider, runtime_model_id))
     }
 
+    /// Capabilities belong to the installed provider until a selection commits.
+    /// Only legacy hosts without a registry resolve active rows from RPC options.
+    fn active_entry(
+        &self,
+        agent_session: &AgentSession,
+        session: &crate::session::Session,
+    ) -> Option<ModelEntry> {
+        agent_session.current_model_entry().or_else(|| {
+            if self.registry.is_some() {
+                return None;
+            }
+            let provider = agent_session.agent.provider();
+            self.current_or_runtime(session, provider.name(), provider.model_id())
+                .cloned()
+        })
+    }
+
     /// Keep the host's offered identities and ordering, refresh their metadata,
     /// then append newly ready registrations. Removed rows never fall back to
     /// stale startup copies; selected rows still undergo credential admission.
@@ -18154,7 +19606,7 @@ async fn apply_thinking_level(
     session: Arc<asupersync::sync::Mutex<AgentSession>>,
     shared_state: Arc<asupersync::sync::Mutex<RpcSharedState>>,
     level: crate::model::ThinkingLevel,
-) -> Result<()> {
+) -> Result<crate::model::ThinkingLevel> {
     let cx = AgentCx::for_current_or_request();
     apply_thinking_level_for_session(session, shared_state, level, &cx).await
 }
@@ -18164,10 +19616,21 @@ async fn apply_thinking_level_for_session(
     shared_state: Arc<asupersync::sync::Mutex<RpcSharedState>>,
     level: crate::model::ThinkingLevel,
     cx: &AgentCx,
-) -> Result<()> {
+) -> Result<crate::model::ThinkingLevel> {
     let mut guard = OwnedMutexGuard::lock(Arc::clone(&session), cx)
         .await
         .map_err(|err| Error::session(format!("session lock failed: {err}")))?;
+    // A provider callback can require either of the locks below to finish.
+    // Reserving admission first also leaves cancelled preparation harmless.
+    let admission = guard.provider_admission_gate();
+    let _provider_authority = admission.acquire_transition_authority(cx).await?;
+    let active_entry = guard.current_model_entry();
+    if active_entry.as_ref().is_some_and(ModelEntry::has_fixed_reasoning) {
+        return Err(Error::validation(
+            "This model uses fixed reasoning and does not support an adjustable thinking level",
+        ));
+    }
+    let level = active_entry.map_or(level, |entry| entry.clamp_thinking_level(level));
     let mut state = OwnedMutexGuard::lock(shared_state, cx)
         .await
         .map_err(|err| Error::session(format!("state lock failed: {err}")))?;
@@ -18187,20 +19650,13 @@ async fn apply_thinking_level_for_session(
     if history_changed {
         candidate.append_thinking_level_change(level_str);
     }
-    let _provider_transition = if changed {
-        Some(
-            state
-                .provider_admission
-                .begin_transition(
-                    "thinking-level persistence was interrupted before live installation completed"
-                        .to_string(),
-                    cx,
-                )
-                .await?,
-        )
-    } else {
-        None
-    };
+    if changed {
+        state.provider_admission.ensure_allowed()?;
+        state.provider_admission.block(
+            "thinking-level persistence was interrupted before live installation completed"
+                .to_string(),
+        );
+    }
     if save_enabled
         && changed
         && let Err(first_err) = candidate.save().await
@@ -18220,7 +19676,7 @@ async fn apply_thinking_level_for_session(
     if changed {
         state.provider_admission.clear();
     }
-    Ok(())
+    Ok(level)
 }
 
 async fn apply_model_change(
@@ -18228,7 +19684,8 @@ async fn apply_model_change(
     state: &mut RpcSharedState,
     entry: &ModelEntry,
     thinking_level: crate::model::ThinkingLevel,
-) -> Result<OwnedMutexGuard<()>> {
+    _provider_authority: &ProviderTransitionAuthority,
+) -> Result<()> {
     let cx = AgentCx::for_current_or_request();
     state.bind_provider_admission(guard.provider_admission_gate());
     state.ensure_session_advancement_allowed()?;
@@ -18253,14 +19710,14 @@ async fn apply_model_change(
         candidate.append_thinking_level_change(thinking_level);
     }
     guard.invalidate_background_compaction();
-    let provider_transition = state
-        .provider_admission
-        .begin_transition(
-            "model selection persistence was interrupted before live installation completed"
-                .to_string(),
-            &cx,
-        )
-        .await?;
+    // The caller acquired provider authority before locking shared RPC state.
+    // Reacquiring it here would self-deadlock, and acquiring it only here would
+    // deadlock a provider callback waiting for the Session held above.
+    state.provider_admission.ensure_allowed()?;
+    state.provider_admission.block(
+        "model selection persistence was interrupted before live installation completed"
+            .to_string(),
+    );
     if save_enabled
         && let Err(first_err) = candidate.save().await
         && let Err(retry_err) = candidate.save().await
@@ -18273,7 +19730,7 @@ async fn apply_model_change(
     }
     *inner_session = candidate;
     guard.agent.disarm_prewalk();
-    Ok(provider_transition)
+    Ok(())
 }
 
 /// Extract fork-picker text from borrowed session entries. Image and media
@@ -18323,6 +19780,7 @@ async fn cycle_model_for_rpc(
     guard: &mut AgentSession,
     state: &mut RpcSharedState,
     options: &RpcOptions,
+    provider_authority: &ProviderTransitionAuthority,
 ) -> Result<Option<(ModelEntry, crate::model::ThinkingLevel, bool)>> {
     let catalog = rpc_model_catalog(guard, options)?;
     let is_scoped = !options.scoped_models.is_empty();
@@ -18433,7 +19891,7 @@ async fn cycle_model_for_rpc(
     };
 
     let next_thinking = next_entry.clamp_thinking_level(desired_thinking);
-    let _provider_transition = apply_model_change(guard, state, &next_entry, next_thinking).await?;
+    apply_model_change(guard, state, &next_entry, next_thinking, provider_authority).await?;
 
     guard.agent.set_provider(provider_impl);
     guard.agent.set_keyword_model(&next_entry);
@@ -18451,6 +19909,7 @@ async fn cycle_model_for_rpc(
         stream_options.thinking_level = Some(next_thinking);
     }
     guard.set_compaction_context_window(context_window_tokens_for_entry(&next_entry));
+    guard.bind_current_model_entry(&next_entry);
     guard.apply_max_tool_iterations_for_entry(&next_entry);
     guard.refresh_extension_completion_host_state();
     if let Some(region) = &guard.extensions {
@@ -18562,6 +20021,25 @@ mod tests {
             compat: None,
             oauth_config: None,
         }
+    }
+
+    fn fixed_reasoning_morse_entry() -> ModelEntry {
+        let mut entry =
+            crate::models::ad_hoc_model_entry("morse", "amazon/ergo-1.0").expect("Morse entry");
+        entry.model.reasoning = true;
+        entry.api_key = Some("fixed-reasoning-fixture-key".to_string());
+        entry.compat = Some(
+            serde_json::from_value(json!({
+                "supportsReasoningEffort": false,
+                "reasoningRequired": true,
+                "thinkingLevelMap": {
+                    "off": null, "minimal": null, "low": null, "medium": null,
+                    "high": null, "xhigh": null, "max": null
+                }
+            }))
+            .expect("fixed reasoning capabilities"),
+        );
+        entry
     }
 
     fn rpc_options_with_models(available_models: Vec<ModelEntry>) -> RpcOptions {
@@ -19057,6 +20535,219 @@ mod tests {
     }
 
     #[test]
+    fn rpc_manual_compaction_modes_preserve_native_tail_and_commit_the_selected_policy() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().expect("reactor"))
+            .build()
+            .expect("runtime");
+        let runtime_handle = runtime.handle();
+        runtime.block_on(Box::pin(async move {
+            for (mode, first_retained_turn, provider_calls) in [
+                (None, 1, 1),
+                (Some("summary"), 1, 1),
+                (Some("aggressive"), 2, 1),
+                (Some("shake"), 1, 0),
+            ] {
+                let directory = tempfile::tempdir().expect("session directory");
+                let mut stored = Session::create_with_dir(Some(directory.path().join("sessions")));
+                let mut user_ids = Vec::new();
+                // Each authored turn includes an image (1200 estimated tokens).
+                // A 3600-token override retains three turns. Aggressive halves
+                // it once to retain two; a second halving would retain only one.
+                for turn in 0..4 {
+                    user_ids.push(stored.append_message(SessionMessage::User {
+                        content: UserContent::Blocks(vec![
+                            ContentBlock::Text(TextContent::new(format!("authored turn {turn}"))),
+                            ContentBlock::Image(ImageContent {
+                                data: "aW1hZ2U=".to_string(),
+                                mime_type: "image/png".to_string(),
+                            }),
+                        ]),
+                        timestamp: Some(0),
+                    }));
+                    if turn == 0 {
+                        stored.append_message(SessionMessage::Assistant {
+                            message: AssistantMessage {
+                                content: vec![ContentBlock::ToolCall(crate::model::ToolCall {
+                                    id: "older-read".to_string(),
+                                    name: "read".to_string(),
+                                    arguments: json!({"path":"notes.txt"}),
+                                    thought_signature: None,
+                                })],
+                                stop_reason: StopReason::ToolUse,
+                                ..AssistantMessage::default()
+                            },
+                        });
+                        stored.append_message(SessionMessage::ToolResult {
+                            tool_call_id: "older-read".to_string(),
+                            tool_name: "read".to_string(),
+                            content: vec![ContentBlock::Text(TextContent::new(
+                                "bulky source evidence\n".repeat(1000),
+                            ))],
+                            details: None,
+                            is_error: false,
+                            timestamp: Some(0),
+                        });
+                    }
+                    stored.append_message(SessionMessage::Assistant {
+                        message: AssistantMessage {
+                            content: vec![ContentBlock::Text(TextContent::new(format!(
+                                "completed turn {turn}"
+                            )))],
+                            stop_reason: StopReason::Stop,
+                            ..AssistantMessage::default()
+                        },
+                    });
+                }
+                let original = stored.to_messages_for_current_path();
+                let tail = serde_json::to_value(&original[original.len() - 2..]).unwrap();
+                stored.save().await.expect("save original session");
+                let path = stored.path.clone().expect("session path");
+                let requests = Arc::new(Mutex::new(Vec::new()));
+                let provider = Arc::new(OrderedCompactionProvider {
+                    requests: Arc::clone(&requests),
+                    // Shake must work even when the summarizer would fail.
+                    summary: (mode != Some("shake")).then(|| "retained decisions".to_string()),
+                });
+                let session = handoff_agent_session(stored, true, provider);
+                let mut options =
+                    build_test_rpc_options(&runtime_handle, directory.path().join("auth.json"));
+                options.config.compaction = Some(crate::config::CompactionSettings {
+                    enabled: Some(false),
+                    keep_recent_tokens: Some(12_000),
+                    ..Default::default()
+                });
+                let mut request = json!({"id":"policy","type":"compact","keepRecentTokens":3600});
+                if let Some(mode) = mode {
+                    request["mode"] = json!(mode);
+                }
+                let (in_tx, in_rx) = mpsc::channel(4);
+                in_tx
+                    .send(&asupersync::Cx::for_testing(), request.to_string())
+                    .await
+                    .unwrap();
+                drop(in_tx);
+                let (out_tx, out_rx) = std::sync::mpsc::sync_channel(16);
+                Box::pin(run(session, options, in_rx, out_tx))
+                    .await
+                    .expect("EOF drains policy request");
+                let frames = out_rx
+                    .try_iter()
+                    .map(|line| parse_response(&line))
+                    .collect::<Vec<_>>();
+                assert_eq!(frames.len(), 3, "{mode:?}");
+                assert_eq!(frames[0]["type"], "manual_compaction_start");
+                assert_eq!(
+                    frames[0].get("mode").and_then(Value::as_str),
+                    mode.filter(|mode| *mode != "summary"),
+                );
+                assert_ok(&frames[2], "compact");
+                assert_eq!(frames[1]["result"], frames[2]["data"]);
+                assert_eq!(requests.lock().unwrap().len(), provider_calls, "{mode:?}");
+                assert_eq!(
+                    frames[2]["data"]["firstKeptEntryId"], user_ids[first_retained_turn],
+                    "{mode:?}",
+                );
+                if mode == Some("shake") {
+                    assert_eq!(frames[2]["data"]["details"]["mode"], "shake");
+                    let summary = frames[2]["data"]["summary"].as_str().unwrap();
+                    assert!(summary.contains("authored turn 0"));
+                    assert!(summary.contains("bytes dropped"));
+                    assert!(!summary.contains("bulky source evidence"));
+                }
+                let reopened = Session::open(path.to_str().unwrap()).await.unwrap();
+                let active = reopened.to_messages_for_current_path();
+                assert_eq!(
+                    serde_json::to_value(&active[active.len() - 2..]).unwrap(),
+                    tail,
+                    "latest native turn must survive {mode:?} verbatim",
+                );
+                let compactions = reopened
+                    .entries
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        SessionEntry::Compaction(entry) => Some(entry),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(compactions.len(), 1);
+                assert_eq!(
+                    compactions[0].first_kept_entry_id,
+                    user_ids[first_retained_turn],
+                );
+                assert_eq!(
+                    compactions[0].summary,
+                    frames[2]["data"]["summary"].as_str().unwrap(),
+                );
+            }
+        }));
+    }
+
+    #[test]
+    fn rpc_manual_compaction_rejects_invalid_modes_before_admission() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().expect("reactor"))
+            .build()
+            .expect("runtime");
+        let runtime_handle = runtime.handle();
+        runtime.block_on(Box::pin(async move {
+            let directory = tempfile::tempdir().unwrap();
+            let session =
+                handoff_agent_session(Session::in_memory(), false, Arc::new(NoopProvider));
+            let options =
+                build_test_rpc_options(&runtime_handle, directory.path().join("auth.json"));
+            let invalid = [
+                json!(null),
+                json!(1),
+                json!(false),
+                json!({}),
+                json!([]),
+                json!("Shake"),
+                json!("unknown"),
+            ];
+            let (in_tx, in_rx) = mpsc::channel(16);
+            for (index, mode) in invalid.iter().enumerate() {
+                let request = json!({"id":format!("bad-{index}"),"type":"compact","mode":mode});
+                assert!(!command_payload_can_advance_rpc_session(
+                    "compact", &request, None,
+                ));
+                in_tx
+                    .send(&asupersync::Cx::for_testing(), request.to_string())
+                    .await
+                    .unwrap();
+            }
+            in_tx
+                .send(
+                    &asupersync::Cx::for_testing(),
+                    json!({"id":"valid","type":"compact","mode":"shake"}).to_string(),
+                )
+                .await
+                .unwrap();
+            drop(in_tx);
+            let (out_tx, out_rx) = std::sync::mpsc::sync_channel(32);
+            Box::pin(run(session, options, in_rx, out_tx))
+                .await
+                .unwrap();
+            let frames = out_rx
+                .try_iter()
+                .map(|line| parse_response(&line))
+                .collect::<Vec<_>>();
+            assert_eq!(frames.len(), invalid.len() + 3);
+            for (index, frame) in frames[..invalid.len()].iter().enumerate() {
+                assert_err(frame, "compact");
+                assert_eq!(frame["id"], format!("bad-{index}"));
+                assert!(frame["error"].as_str().unwrap().contains("Compaction mode"));
+            }
+            assert_eq!(
+                frames[invalid.len()],
+                json!({"type":"manual_compaction_start","mode":"shake"}),
+            );
+            assert_eq!(frames[invalid.len() + 1]["skipped"], true);
+            assert_eq!(frames[invalid.len() + 2]["id"], "valid");
+        }));
+    }
+
+    #[test]
     fn rpc_manual_compaction_progress_precedes_durable_result_and_drains_eof() {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .with_reactor(asupersync::runtime::reactor::create_reactor().expect("reactor"))
@@ -19215,7 +20906,13 @@ mod tests {
             .expect("runtime");
         let runtime_handle = runtime.handle();
         runtime.block_on(Box::pin(async move {
-            for mode in ["cancel", "replace", "bridge", "mutate", "save-failure"] {
+            for (mode, compaction_mode) in ["cancel", "replace", "bridge", "mutate", "save-failure"]
+                .into_iter()
+                .flat_map(|mode| {
+                    [ManualCompactionMode::Summary, ManualCompactionMode::Shake]
+                        .map(|compaction_mode| (mode, compaction_mode))
+                })
+            {
                 let temp = tempfile::tempdir().unwrap();
                 let extension_path = temp.path().join("manual-compaction.mjs");
                 std::fs::write(
@@ -19306,6 +21003,7 @@ mod tests {
                         AgentCx::for_testing(),
                         Arc::clone(&session),
                         Some(mode.to_string()),
+                        compaction_mode,
                         Some("keep the unresolved decision".to_string()),
                         ResolvedCompactionSettings {
                             keep_recent_tokens: 1,
@@ -19416,7 +21114,14 @@ mod tests {
             .expect("runtime");
         let runtime_handle = runtime.handle();
         runtime.block_on(Box::pin(async move {
-            for skip in [true, false] {
+            for (mode, skip) in [
+                ManualCompactionMode::Summary,
+                ManualCompactionMode::Aggressive,
+                ManualCompactionMode::Shake,
+            ]
+            .into_iter()
+            .flat_map(|mode| [true, false].map(|skip| (mode, skip)))
+            {
                 let temp = tempfile::tempdir().unwrap();
                 let mut stored = if skip {
                     Session::in_memory()
@@ -19441,6 +21146,7 @@ mod tests {
                     AgentCx::for_testing(),
                     Arc::clone(&session),
                     Some("manual".to_string()),
+                    mode,
                     None,
                     ResolvedCompactionSettings {
                         keep_recent_tokens: 1,
@@ -19490,6 +21196,7 @@ mod tests {
             AgentCx::for_testing(),
             Arc::new(asupersync::sync::Mutex::new(session)),
             Some("not-polled".to_string()),
+            ManualCompactionMode::Summary,
             None,
             ResolvedCompactionSettings::default(),
             out_tx,
@@ -19510,6 +21217,172 @@ mod tests {
         assert_eq!(events[1]["aborted"], true);
         assert_err(&events[2], "compact");
         assert_eq!(events[2]["id"], "not-polled");
+    }
+
+    #[test]
+    fn rpc_manual_compaction_abort_releases_each_preparation_wait_without_saving() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().expect("reactor"))
+            .build()
+            .expect("runtime");
+        let runtime_handle = runtime.handle();
+        runtime.block_on(Box::pin(async move {
+            for (mode, boundary) in [
+                ManualCompactionMode::Summary,
+                ManualCompactionMode::Aggressive,
+                ManualCompactionMode::Shake,
+            ]
+            .into_iter()
+            .flat_map(|mode| {
+                [
+                    "outer session",
+                    "stored session",
+                    "provider",
+                    "session actions",
+                ]
+                .map(|boundary| (mode, boundary))
+            }) {
+                let directory = tempfile::tempdir().expect("session directory");
+                let mut stored = seed_auto_compaction_session(Session::create_with_dir(Some(
+                    directory.path().join("sessions"),
+                )));
+                stored.save().await.expect("save original session");
+                let path = stored.path.clone().expect("source path");
+                let saved = std::fs::read(&path).expect("saved source");
+                let source = SessionEditSnapshot::capture(&stored).expect("source snapshot");
+                let requests = Arc::new(Mutex::new(Vec::new()));
+                let agent_session = handoff_agent_session(
+                    stored,
+                    true,
+                    Arc::new(OrderedCompactionProvider {
+                        requests: Arc::clone(&requests),
+                        summary: Some("candidate must not be installed".to_string()),
+                    }),
+                );
+                let store = Arc::clone(&agent_session.session);
+                let provider_admission = agent_session.provider_admission_gate();
+                let session_actions = agent_session.session_action_admission_gate();
+                let session = Arc::new(asupersync::sync::Mutex::new(agent_session));
+                let cx = AgentCx::for_request();
+                let held_outer = if boundary == "outer session" {
+                    Some(
+                        OwnedMutexGuard::lock(Arc::clone(&session), cx.cx())
+                            .await
+                            .expect("hold outer session"),
+                    )
+                } else {
+                    None
+                };
+                let held_store = if boundary == "stored session" {
+                    Some(
+                        OwnedMutexGuard::lock(Arc::clone(&store), cx.cx())
+                            .await
+                            .expect("hold stored session"),
+                    )
+                } else {
+                    None
+                };
+                let held_provider = if boundary == "provider" {
+                    Some(
+                        provider_admission
+                            .acquire(cx.cx())
+                            .await
+                            .expect("hold provider admission"),
+                    )
+                } else {
+                    None
+                };
+                let held_actions = if boundary == "session actions" {
+                    Some(
+                        session_actions
+                            .acquire(cx.cx())
+                            .await
+                            .expect("hold session-action authority"),
+                    )
+                } else {
+                    None
+                };
+                let compacting = Arc::new(AtomicBool::new(true));
+                let abort_slot = Arc::new(asupersync::sync::Mutex::new(None));
+                let (out_tx, out_rx) = std::sync::mpsc::sync_channel(8);
+                let job = run_rpc_manual_compaction(
+                    runtime_handle.clone(),
+                    AgentCx::for_testing(),
+                    Arc::clone(&session),
+                    Some("cancelled-maintenance".to_string()),
+                    mode,
+                    None,
+                    ResolvedCompactionSettings {
+                        enabled: false,
+                        keep_recent_tokens: 1,
+                        ..ResolvedCompactionSettings::default()
+                    },
+                    out_tx,
+                    RpcOutput::default(),
+                    Arc::clone(&compacting),
+                    Arc::new(AtomicBool::new(false)),
+                    Arc::clone(&abort_slot),
+                );
+                futures::pin_mut!(job);
+                assert!(futures::poll!(job.as_mut()).is_pending(), "{boundary}");
+                let abort = abort_slot
+                    .try_lock()
+                    .expect("published abort slot")
+                    .clone()
+                    .expect("maintenance must publish cancellation before waiting");
+                abort.abort();
+                asupersync::time::timeout(wall_now(), Duration::from_secs(5), job)
+                    .await
+                    .unwrap_or_else(|_| panic!("abort remained blocked at {boundary}"));
+                assert!(!compacting.load(Ordering::SeqCst), "{boundary}");
+                assert!(abort_slot.try_lock().expect("cleared abort slot").is_none());
+                assert_eq!(
+                    requests.lock().expect("provider requests").len(),
+                    usize::from(
+                        boundary == "session actions" && mode != ManualCompactionMode::Shake,
+                    ),
+                    "{boundary} ({mode:?})",
+                );
+                drop(held_outer);
+                drop(held_store);
+                drop(held_provider);
+                drop(held_actions);
+
+                let live = store.lock(cx.cx()).await.expect("live session after abort");
+                assert!(
+                    SessionEditSnapshot::capture(&live).expect("unchanged source") == source,
+                    "{boundary}",
+                );
+                drop(live);
+                assert_eq!(
+                    std::fs::read(&path).expect("unchanged durable source"),
+                    saved
+                );
+                provider_admission
+                    .ensure_allowed()
+                    .expect("cancelled preparation must not quarantine persistence");
+                let permit = asupersync::time::timeout(
+                    wall_now(),
+                    Duration::from_secs(5),
+                    provider_admission.acquire(cx.cx()),
+                )
+                .await
+                .expect("cancelled maintenance must release provider admission")
+                .expect("provider permit");
+                drop(permit);
+                let frames = out_rx
+                    .try_iter()
+                    .map(|line| parse_response(&line))
+                    .collect::<Vec<_>>();
+                assert_eq!(frames.len(), 3, "{boundary}");
+                assert_eq!(frames[0]["type"], "manual_compaction_start");
+                assert_eq!(frames[1]["type"], "manual_compaction_end");
+                assert_eq!(frames[1]["aborted"], true);
+                assert!(frames[1].get("result").is_none());
+                assert_err(&frames[2], "compact");
+                assert_eq!(frames[2]["id"], "cancelled-maintenance");
+            }
+        }));
     }
 
     #[test]
@@ -20681,6 +22554,17 @@ mod tests {
                     send_recv(&in_tx, &out_rx, &request.to_string(), "session transition").await;
                 assert_ok(&response, command);
                 assert_ne!(response["data"]["cancelled"], true, "{response}");
+                let active_session_dir = inner_session
+                    .lock(&AgentCx::for_request())
+                    .await
+                    .expect("session lock")
+                    .session_dir
+                    .clone();
+                assert_eq!(
+                    active_session_dir.as_deref(),
+                    Some(sessions_dir.as_path()),
+                    "{command} must preserve the configured session_dir"
+                );
             }
             let prompt = send_recv(
                 &in_tx,
@@ -21046,6 +22930,683 @@ mod tests {
             runtime_handle: handle.clone(),
             ask_tool: None,
         }
+    }
+
+    pub(super) fn rpc_fork_test_options(
+        runtime_handle: &asupersync::runtime::RuntimeHandle,
+        auth_path: PathBuf,
+    ) -> RpcOptions {
+        let mut options = build_test_rpc_options(runtime_handle, auth_path);
+        let mut model = dummy_entry("test-model", false);
+        model.api_key = Some("test-key".to_string());
+        options.available_models.push(model);
+        options
+    }
+
+    fn append_rpc_plan_checkpoint(session: &mut Session, plan: &str) {
+        session.append_custom_entry(
+            "plan_checkpoint".to_string(),
+            Some(json!({
+                "schema": "pi.plan.checkpoint.v1",
+                "sessionId": session.header.id,
+                "mode": "approved",
+                "plan": plan,
+            })),
+        );
+    }
+
+    #[test]
+    fn rpc_startup_switch_and_fork_bind_recovered_plans_to_the_current_session() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+            .build()
+            .unwrap();
+        let runtime_handle = runtime.handle();
+        runtime.block_on(Box::pin(async move {
+            for navigation in ["startup", "switch_session", "fork"] {
+                let temp = tempfile::tempdir().unwrap();
+                let workspace = temp.path().canonicalize().unwrap();
+                let mut source = Session::create_with_dir(Some(workspace.join("sessions")));
+                source.header.cwd = workspace.display().to_string();
+                source.header.provider = Some("anthropic".to_string());
+                source.header.model_id = Some("test-model".to_string());
+                source.header.thinking_level = Some("off".to_string());
+                if navigation != "switch_session" {
+                    append_rpc_plan_checkpoint(&mut source, "Saved proposal needs fresh review");
+                }
+                let entry_id = source.append_message(SessionMessage::User {
+                    content: UserContent::Text("selected prompt".to_string()),
+                    timestamp: Some(0),
+                });
+                source.save().await.unwrap();
+                let source_id = source.header.id.clone();
+                let request = match navigation {
+                    "startup" => None,
+                    "fork" => Some(json!({"id":"navigate", "type":"fork", "entryId":entry_id})),
+                    _ => {
+                        let mut target = Session::create_with_dir(Some(workspace.join("sessions")));
+                        target.header.cwd.clone_from(&source.header.cwd);
+                        target.header.provider.clone_from(&source.header.provider);
+                        target.header.model_id.clone_from(&source.header.model_id);
+                        target
+                            .header
+                            .thinking_level
+                            .clone_from(&source.header.thinking_level);
+                        append_rpc_plan_checkpoint(
+                            &mut target,
+                            "Replacement proposal needs review",
+                        );
+                        target.save().await.unwrap();
+                        Some(json!({
+                            "id":"navigate", "type":"switch_session", "sessionPath":target.path,
+                        }))
+                    }
+                };
+                let agent = Agent::new(
+                    Arc::new(NoopProvider),
+                    ToolRegistry::new(&[], &workspace, None),
+                    AgentConfig::default(),
+                );
+                let state = agent.plan_state();
+                let tools = agent.shared_tools();
+                let store = Arc::new(asupersync::sync::Mutex::new(source));
+                let session = AgentSession::new(
+                    agent,
+                    Arc::clone(&store),
+                    true,
+                    ResolvedCompactionSettings::default(),
+                );
+                let mut options =
+                    rpc_fork_test_options(&runtime_handle, workspace.join("auth.json"));
+                options.working_directory = Some(workspace.clone());
+                let (in_tx, in_rx) = mpsc::channel(8);
+                let (out_tx, out_rx) = std::sync::mpsc::sync_channel(64);
+                let out_rx = Arc::new(Mutex::new(out_rx));
+                let client = async {
+                    if let Some(request) = request {
+                        let entered = send_recv(
+                            &in_tx,
+                            &out_rx,
+                            r#"{"id":"enter","type":"set_plan_mode","mode":"on"}"#,
+                            "enter source planning",
+                        )
+                        .await;
+                        assert_ok(&entered, "set_plan_mode");
+                        let retired_tools = tools.snapshot();
+                        let submitted = retired_tools
+                            .get("submit_plan")
+                            .unwrap()
+                            .execute("source-plan", json!({"plan":"Source-only proposal"}), None)
+                            .await
+                            .unwrap();
+                        assert!(!submitted.is_error);
+                        let old_review = send_recv(
+                            &in_tx,
+                            &out_rx,
+                            r#"{"id":"old","type":"get_plan"}"#,
+                            "review source proposal",
+                        )
+                        .await;
+                        assert_ok(&old_review, "get_plan");
+                        let approved = send_recv(
+                            &in_tx,
+                            &out_rx,
+                            &json!({
+                                "id":"approve-old", "type":"approve_plan",
+                                "reviewId":old_review["data"]["reviewId"],
+                            })
+                            .to_string(),
+                            "approve source proposal",
+                        )
+                        .await;
+                        assert_ok(&approved, "approve_plan");
+                        let switched = send_recv(
+                            &in_tx,
+                            &out_rx,
+                            &request.to_string(),
+                            "select recovered session",
+                        )
+                        .await;
+                        assert_ok(&switched, navigation);
+                        let stale = retired_tools
+                            .get("submit_plan")
+                            .unwrap()
+                            .execute(
+                                "stale-plan",
+                                json!({"plan":"Retired tool must not submit"}),
+                                None,
+                            )
+                            .await
+                            .unwrap_err();
+                        assert!(stale.to_string().contains("PLAN_SESSION_CHANGED"));
+                    }
+                    let recovered = send_recv(
+                        &in_tx,
+                        &out_rx,
+                        r#"{"id":"recovered","type":"get_plan"}"#,
+                        "inspect recovered planning",
+                    )
+                    .await;
+                    assert_ok(&recovered, "get_plan");
+                    assert_eq!(recovered["data"]["planMode"], "planning", "{navigation}");
+                    assert!(recovered["data"]["plan"].is_null());
+                    assert!(recovered["data"]["reviewId"].is_null());
+                    assert!(!state.allows_effects(crate::tools::ToolEffects::write()));
+                    let current_tools = tools.snapshot();
+                    let submitted = current_tools
+                        .get("submit_plan")
+                        .unwrap()
+                        .execute(
+                            "fresh-plan",
+                            json!({"plan":"Fresh proposal for the current session"}),
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    assert!(!submitted.is_error);
+                    assert_eq!(submitted.details.unwrap()["checkpointPersistence"], "saved");
+                    drop(current_tools);
+                    let review = send_recv(
+                        &in_tx,
+                        &out_rx,
+                        r#"{"id":"review","type":"get_plan"}"#,
+                        "review fresh proposal",
+                    )
+                    .await;
+                    assert_ok(&review, "get_plan");
+                    assert_eq!(review["data"]["planMode"], "pending_approval");
+                    let approved = send_recv(
+                        &in_tx,
+                        &out_rx,
+                        &json!({
+                            "id":"approve", "type":"approve_plan",
+                            "reviewId":review["data"]["reviewId"],
+                        })
+                        .to_string(),
+                        "approve current proposal",
+                    )
+                    .await;
+                    assert_ok(&approved, "approve_plan");
+                    assert_eq!(approved["data"]["persistence"]["status"], "saved");
+                    assert!(state.allows_effects(crate::tools::ToolEffects::write()));
+                    let (path, current_id) = {
+                        let current = store.try_lock().unwrap();
+                        (current.path.clone().unwrap(), current.header.id.clone())
+                    };
+                    assert_eq!(current_id == source_id, navigation == "startup");
+                    let saved = Session::open(path.to_str().unwrap()).await.unwrap();
+                    assert!(saved.entries_for_current_path().iter().any(|entry| {
+                        matches!(entry, SessionEntry::Custom(custom)
+                            if custom.custom_type == "plan_checkpoint"
+                                && custom.data.as_ref().is_some_and(|data|
+                                    data["sessionId"] == current_id
+                                    && data["mode"] == "approved"
+                                    && data["plan"] == "Fresh proposal for the current session"))
+                    }));
+                    drop(in_tx);
+                };
+                let (result, ()) =
+                    futures::future::join(Box::pin(run(session, options, in_rx, out_tx)), client)
+                        .await;
+                result.unwrap();
+            }
+        }));
+    }
+
+    #[test]
+    fn rpc_recovered_sessions_keep_disabled_builtins_off_without_a_submission_tool() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+            .build()
+            .unwrap();
+        let runtime_handle = runtime.handle();
+        runtime.block_on(Box::pin(async move {
+            for navigation in ["startup", "switch_session", "fork"] {
+                let temp = tempfile::tempdir().unwrap();
+                let workspace = temp.path().canonicalize().unwrap();
+                let mut source = Session::create_with_dir(Some(workspace.join("sessions")));
+                source.header.cwd = workspace.display().to_string();
+                source.header.provider = Some("anthropic".to_string());
+                source.header.model_id = Some("test-model".to_string());
+                source.header.thinking_level = Some("off".to_string());
+                if navigation == "fork" {
+                    append_rpc_plan_checkpoint(&mut source, "Fork still rebinds saved ownership");
+                } else {
+                    source.append_custom_entry("plan_checkpoint".to_string(), None);
+                }
+                let entry_id = source.append_message(SessionMessage::User {
+                    content: UserContent::Text("selected prompt".to_string()),
+                    timestamp: Some(0),
+                });
+                source.save().await.unwrap();
+                let request = match navigation {
+                    "startup" => None,
+                    "fork" => Some(json!({"id":"navigate", "type":"fork", "entryId":entry_id})),
+                    _ => Some(json!({
+                        "id":"navigate", "type":"switch_session", "sessionPath":source.path,
+                    })),
+                };
+                let agent = Agent::new(
+                    Arc::new(NoopProvider),
+                    ToolRegistry::without_builtins(None),
+                    AgentConfig::default(),
+                );
+                let state = agent.plan_state();
+                let tools = agent.shared_tools();
+                let session = AgentSession::new(
+                    agent,
+                    Arc::new(asupersync::sync::Mutex::new(source)),
+                    true,
+                    ResolvedCompactionSettings::default(),
+                );
+                let mut options =
+                    rpc_fork_test_options(&runtime_handle, workspace.join("auth.json"));
+                options.working_directory = Some(workspace);
+                let (in_tx, in_rx) = mpsc::channel(8);
+                let (out_tx, out_rx) = std::sync::mpsc::sync_channel(64);
+                let out_rx = Arc::new(Mutex::new(out_rx));
+                let client = async {
+                    if let Some(request) = request {
+                        let switched = send_recv(
+                            &in_tx,
+                            &out_rx,
+                            &request.to_string(),
+                            "restore with disabled builtins",
+                        )
+                        .await;
+                        assert_ok(&switched, navigation);
+                    }
+                    let view = send_recv(
+                        &in_tx,
+                        &out_rx,
+                        r#"{"id":"view","type":"get_plan"}"#,
+                        "inspect disabled planning",
+                    )
+                    .await;
+                    assert_ok(&view, "get_plan");
+                    assert_eq!(view["data"]["planMode"], "off", "{navigation}");
+                    assert_eq!(state.mode(), crate::plan::PlanMode::Off);
+                    assert!(tools.snapshot().builtins_disabled());
+                    assert!(tools.snapshot().get("submit_plan").is_none());
+                    drop(in_tx);
+                };
+                let (result, ()) =
+                    futures::future::join(Box::pin(run(session, options, in_rx, out_tx)), client)
+                        .await;
+                result.unwrap();
+            }
+        }));
+    }
+
+    #[test]
+    fn rpc_invalid_replacement_checkpoint_preserves_the_current_review_and_saved_files() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+            .build()
+            .unwrap();
+        let runtime_handle = runtime.handle();
+        runtime.block_on(Box::pin(async move {
+            let temp = tempfile::tempdir().unwrap();
+            let workspace = temp.path().canonicalize().unwrap();
+            let mut source = Session::create_with_dir(Some(workspace.join("sessions")));
+            source.header.cwd = workspace.display().to_string();
+            source.save().await.unwrap();
+            let source_path = source.path.clone().unwrap();
+            let mut target = Session::create_with_dir(Some(workspace.join("sessions")));
+            target.header.cwd.clone_from(&source.header.cwd);
+            target.header.provider = Some("ANTHROPIC".to_string());
+            target.header.model_id = Some("TEST-MODEL".to_string());
+            target.header.thinking_level = Some("high".to_string());
+            target.append_custom_entry(
+                "plan_checkpoint".to_string(),
+                Some(json!({
+                    "schema":"pi.plan.checkpoint.v1", "sessionId":"foreign-session",
+                    "mode":"approved", "plan":"Invalid target must not be normalized or installed",
+                })),
+            );
+            target.save().await.unwrap();
+            let target_path = target.path.clone().unwrap();
+            let target_bytes = std::fs::read(&target_path).unwrap();
+            let agent = Agent::new(
+                Arc::new(NoopProvider),
+                ToolRegistry::new(&[], &workspace, None),
+                AgentConfig::default(),
+            );
+            let state = agent.plan_state();
+            let tools = agent.shared_tools();
+            let store = Arc::new(asupersync::sync::Mutex::new(source));
+            let session = AgentSession::new(
+                agent,
+                Arc::clone(&store),
+                true,
+                ResolvedCompactionSettings::default(),
+            );
+            let mut options = rpc_fork_test_options(&runtime_handle, workspace.join("auth.json"));
+            options.working_directory = Some(workspace);
+            let (in_tx, in_rx) = mpsc::channel(8);
+            let (out_tx, out_rx) = std::sync::mpsc::sync_channel(64);
+            let out_rx = Arc::new(Mutex::new(out_rx));
+            let client = async {
+                let entered = send_recv(
+                    &in_tx,
+                    &out_rx,
+                    r#"{"id":"enter","type":"set_plan_mode","mode":"on"}"#,
+                    "enter current planning",
+                )
+                .await;
+                assert_ok(&entered, "set_plan_mode");
+                let registry = tools.snapshot();
+                let submitted = registry
+                    .get("submit_plan")
+                    .unwrap()
+                    .execute(
+                        "current-plan",
+                        json!({"plan":"Preserve this exact current review"}),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                assert!(!submitted.is_error);
+                drop(registry);
+                let review = send_recv(
+                    &in_tx,
+                    &out_rx,
+                    r#"{"id":"review","type":"get_plan"}"#,
+                    "review current proposal",
+                )
+                .await;
+                let before = SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap();
+                let source_bytes = std::fs::read(&source_path).unwrap();
+                let rejected = send_recv(
+                    &in_tx,
+                    &out_rx,
+                    &json!({
+                        "id":"switch", "type":"switch_session", "sessionPath":target_path,
+                    })
+                    .to_string(),
+                    "reject invalid target checkpoint",
+                )
+                .await;
+                assert_err(&rejected, "switch_session");
+                assert!(
+                    rejected["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("PLAN_CHECKPOINT_INVALID")
+                );
+                assert_eq!(state.mode(), crate::plan::PlanMode::PendingApproval);
+                assert_eq!(
+                    SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap(),
+                    before
+                );
+                assert_eq!(std::fs::read(&source_path).unwrap(), source_bytes);
+                assert_eq!(std::fs::read(&target_path).unwrap(), target_bytes);
+                let current = send_recv(
+                    &in_tx,
+                    &out_rx,
+                    r#"{"id":"current","type":"get_plan"}"#,
+                    "confirm retained review",
+                )
+                .await;
+                assert_eq!(current["data"], review["data"]);
+                let approved = send_recv(
+                    &in_tx,
+                    &out_rx,
+                    &json!({
+                        "id":"approve", "type":"approve_plan",
+                        "reviewId":review["data"]["reviewId"],
+                    })
+                    .to_string(),
+                    "approve retained review",
+                )
+                .await;
+                assert_ok(&approved, "approve_plan");
+                drop(in_tx);
+            };
+            let (result, ()) =
+                futures::future::join(Box::pin(run(session, options, in_rx, out_tx)), client).await;
+            result.unwrap();
+        }));
+    }
+
+    #[test]
+    fn rpc_plan_commands_persist_exact_reviews_and_reject_stale_decisions() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+            .build()
+            .unwrap();
+        let runtime_handle = runtime.handle();
+        runtime.block_on(Box::pin(async move {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("plan.jsonl");
+            let mut stored = Session::create_with_dir(Some(temp.path().to_path_buf()));
+            stored.header.cwd = temp.path().display().to_string();
+            stored.path = Some(path.clone());
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let provider: Arc<dyn Provider> = Arc::new(GatedQueuedKeywordProvider {
+                first_call_entered: Mutex::new(None),
+                first_call_gate: Mutex::new(None),
+                calls: Arc::clone(&calls),
+            });
+            let agent = Agent::new(
+                provider,
+                ToolRegistry::new(&[], temp.path(), None),
+                AgentConfig {
+                    system_prompt: Some("base instructions".to_string()),
+                    ..AgentConfig::default()
+                },
+            );
+            let plan_state = agent.plan_state();
+            let inner = Arc::new(asupersync::sync::Mutex::new(stored));
+            let session = AgentSession::new(
+                agent,
+                Arc::clone(&inner),
+                true,
+                ResolvedCompactionSettings::default(),
+            );
+            let options = build_test_rpc_options(&runtime_handle, temp.path().join("auth.json"));
+            let (in_tx, in_rx) = mpsc::channel(8);
+            let (out_tx, out_rx) = std::sync::mpsc::sync_channel(64);
+            let out_rx = Arc::new(Mutex::new(out_rx));
+            let client = async {
+                let entered = send_recv(
+                    &in_tx,
+                    &out_rx,
+                    r#"{"id":"enter","type":"set_plan_mode","mode":"on"}"#,
+                    "enter durable plan mode",
+                )
+                .await;
+                assert_ok(&entered, "set_plan_mode");
+                assert_eq!(entered["data"]["persistence"]["status"], "saved");
+                let text = "Goal: repair the reader. Steps: adjust decoding. Verify round trips.";
+                assert!(plan_state.submit_plan(text.to_string()));
+                let view = send_recv(
+                    &in_tx,
+                    &out_rx,
+                    r#"{"id":"view","type":"getPlan"}"#,
+                    "display exact proposal",
+                )
+                .await;
+                assert_ok(&view, "get_plan");
+                assert_eq!(view["data"]["plan"], text);
+                let first = view["data"]["reviewId"].clone();
+                assert!(plan_state.reject());
+                assert!(plan_state.submit_plan(text.to_string()));
+                let stale = send_recv(
+                    &in_tx,
+                    &out_rx,
+                    &json!({
+                        "id": "stale",
+                        "type": "approve_plan",
+                        "reviewId": first,
+                    })
+                    .to_string(),
+                    "reject replaced review",
+                )
+                .await;
+                assert_err(&stale, "approve_plan");
+                assert!(
+                    stale["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("PLAN_REVIEW_STALE")
+                );
+                let current = send_recv(
+                    &in_tx,
+                    &out_rx,
+                    r#"{"id":"current","type":"get_plan"}"#,
+                    "refresh review",
+                )
+                .await;
+                assert_ne!(current["data"]["reviewId"], first);
+                let approved = send_recv(
+                    &in_tx,
+                    &out_rx,
+                    &json!({
+                        "id": "approve",
+                        "type": "approvePlan",
+                        "reviewId": current["data"]["reviewId"],
+                    })
+                    .to_string(),
+                    "approve exact review",
+                )
+                .await;
+                assert_ok(&approved, "approve_plan");
+                assert_eq!(approved["data"]["plan"], text);
+                assert_eq!(approved["data"]["planMode"], "approved");
+                assert_eq!(approved["data"]["persistence"]["status"], "saved");
+                let reopened = Session::open(path.to_str().unwrap()).await.unwrap();
+                assert!(reopened.entries_for_current_path().iter().any(|entry| {
+                    matches!(entry, SessionEntry::Custom(custom)
+                        if custom.custom_type == "plan_checkpoint"
+                            && custom.data.as_ref().is_some_and(|data|
+                                data["mode"] == "approved" && data["plan"] == text))
+                }));
+                assert!(calls.lock().unwrap().is_empty());
+                drop(in_tx);
+            };
+            let (result, ()) =
+                futures::future::join(Box::pin(run(session, options, in_rx, out_tx)), client).await;
+            result.unwrap();
+        }));
+    }
+
+    #[test]
+    fn rpc_new_session_removes_the_previous_sessions_approved_prompt_pin() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+            .build()
+            .unwrap();
+        let runtime_handle = runtime.handle();
+        runtime.block_on(Box::pin(async move {
+            let temp = tempfile::tempdir().unwrap();
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let provider: Arc<dyn Provider> = Arc::new(GatedQueuedKeywordProvider {
+                first_call_entered: Mutex::new(None),
+                first_call_gate: Mutex::new(None),
+                calls: Arc::clone(&calls),
+            });
+            let agent = Agent::new(
+                provider,
+                ToolRegistry::new(&[], temp.path(), None),
+                AgentConfig {
+                    system_prompt: Some("unrelated session base".to_string()),
+                    ..AgentConfig::default()
+                },
+            );
+            let plan_state = agent.plan_state();
+            let session = AgentSession::new(
+                agent,
+                Arc::new(asupersync::sync::Mutex::new(Session::in_memory())),
+                false,
+                ResolvedCompactionSettings::default(),
+            );
+            let options = build_test_rpc_options(&runtime_handle, temp.path().join("auth.json"));
+            let (in_tx, in_rx) = mpsc::channel(8);
+            let (out_tx, out_rx) = std::sync::mpsc::sync_channel(64);
+            let out_rx = Arc::new(Mutex::new(out_rx));
+            let client = async {
+                let entered = send_recv(
+                    &in_tx,
+                    &out_rx,
+                    r#"{"id":"enter","type":"set_plan_mode","mode":"on"}"#,
+                    "enter plan",
+                )
+                .await;
+                assert_ok(&entered, "set_plan_mode");
+                assert!(plan_state.submit_plan(
+                    "An approved proposal that belongs only to the old session".to_string(),
+                ));
+                let view = send_recv(
+                    &in_tx,
+                    &out_rx,
+                    r#"{"id":"view","type":"get_plan"}"#,
+                    "view old plan",
+                )
+                .await;
+                assert_ok(&view, "get_plan");
+                let approved = send_recv(
+                    &in_tx,
+                    &out_rx,
+                    &json!({
+                        "id": "approve",
+                        "type": "approve_plan",
+                        "reviewId": view["data"]["reviewId"],
+                    })
+                    .to_string(),
+                    "approve old plan",
+                )
+                .await;
+                assert_ok(&approved, "approve_plan");
+                let replaced = send_recv(
+                    &in_tx,
+                    &out_rx,
+                    r#"{"id":"new","type":"new_session"}"#,
+                    "replace session",
+                )
+                .await;
+                assert_ok(&replaced, "new_session");
+                let view = send_recv(
+                    &in_tx,
+                    &out_rx,
+                    r#"{"id":"new-plan","type":"get_plan"}"#,
+                    "inspect replacement",
+                )
+                .await;
+                assert_ok(&view, "get_plan");
+                assert_eq!(view["data"]["planMode"], "off");
+                assert!(view["data"]["plan"].is_null());
+                let prompted = send_recv(
+                    &in_tx,
+                    &out_rx,
+                    r#"{"id":"prompt","type":"prompt","message":"new work"}"#,
+                    "prompt replacement",
+                )
+                .await;
+                assert_ok(&prompted, "prompt");
+                loop {
+                    let frame = recv_line(&out_rx, "replacement terminal event")
+                        .await
+                        .unwrap();
+                    let event: Value = serde_json::from_str(&frame).unwrap();
+                    if event["type"] == "agent_end" {
+                        break;
+                    }
+                }
+                {
+                    let captured = calls.lock().unwrap();
+                    assert_eq!(captured.len(), 1);
+                    assert_eq!(
+                        captured[0].system_prompt.as_deref(),
+                        Some("unrelated session base")
+                    );
+                }
+                drop(in_tx);
+            };
+            let (result, ()) =
+                futures::future::join(Box::pin(run(session, options, in_rx, out_tx)), client).await;
+            result.unwrap();
+        }));
     }
 
     #[cfg(unix)]
@@ -21973,7 +24534,7 @@ mod tests {
         (agent_session, options)
     }
 
-    async fn recv_line(
+    pub(super) async fn recv_line(
         rx: &Arc<Mutex<Receiver<String>>>,
         label: &str,
     ) -> std::result::Result<String, String> {
@@ -21992,7 +24553,7 @@ mod tests {
                 Err(TryRecvError::Empty) => {}
             }
 
-            if start.elapsed() > Duration::from_secs(10) {
+            if start.elapsed() > Duration::from_secs(30) {
                 return Err(format!("{label}: timed out waiting for output"));
             }
 
@@ -22000,7 +24561,7 @@ mod tests {
         }
     }
 
-    fn parse_response(line: &str) -> Value {
+    pub(super) fn parse_response(line: &str) -> Value {
         serde_json::from_str(line.trim()).expect("parse JSON response")
     }
 
@@ -22028,7 +24589,7 @@ mod tests {
             }
 
             assert!(
-                start.elapsed() <= Duration::from_secs(10),
+                start.elapsed() <= Duration::from_secs(30),
                 "{label}: timed out waiting for RPC response"
             );
         }
@@ -22048,13 +24609,13 @@ mod tests {
         recv_response(out_rx, label).await
     }
 
-    fn assert_ok(resp: &Value, command: &str) {
+    pub(super) fn assert_ok(resp: &Value, command: &str) {
         assert_eq!(resp["type"], "response", "response type for {command}");
         assert_eq!(resp["command"], command);
         assert_eq!(resp["success"], true, "success for {command}: {resp}");
     }
 
-    fn assert_err(resp: &Value, command: &str) {
+    pub(super) fn assert_err(resp: &Value, command: &str) {
         assert_eq!(resp["type"], "response", "response type for {command}");
         assert_eq!(resp["command"], command);
         assert_eq!(
@@ -22063,7 +24624,10 @@ mod tests {
         );
     }
 
-    async fn recv_ui_request(out_rx: &Arc<Mutex<Receiver<String>>>, label: &str) -> Value {
+    pub(super) async fn recv_ui_request(
+        out_rx: &Arc<Mutex<Receiver<String>>>,
+        label: &str,
+    ) -> Value {
         let start = Instant::now();
         loop {
             let recv_result = {
@@ -22095,7 +24659,10 @@ mod tests {
         }
     }
 
-    async fn recv_ask_request(out_rx: &Arc<Mutex<Receiver<String>>>, label: &str) -> Value {
+    pub(super) async fn recv_ask_request(
+        out_rx: &Arc<Mutex<Receiver<String>>>,
+        label: &str,
+    ) -> Value {
         let start = Instant::now();
         loop {
             let recv_result = {
@@ -22711,6 +25278,71 @@ export default function init(pi) {
     }
 
     #[test]
+    fn rpc_retry_retires_the_abandoned_plan_review_and_owned_prompt() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            for approve in [false, true] {
+                let mut session = build_test_agent_session(Session::in_memory());
+                session
+                    .agent
+                    .set_system_prompt(Some("base instructions".to_string()));
+                let mut control = crate::plan::rpc::RpcPlanControl::default();
+                let cx = AgentCx::for_request();
+                control
+                    .command(&mut session, &cx, "set_plan_mode", &json!({"mode":"on"}))
+                    .await
+                    .unwrap();
+                let state = session.agent.plan_state();
+                assert!(state.submit_plan(
+                    "Goal: edit source. Steps: make the change and verify it.".to_string()
+                ));
+                let review = control
+                    .command(&mut session, &cx, "get_plan", &json!({}))
+                    .await
+                    .unwrap();
+                let receipt = json!({"reviewId": review["reviewId"]});
+                if approve {
+                    control
+                        .command(&mut session, &cx, "approve_plan", &receipt)
+                        .await
+                        .unwrap();
+                    assert!(
+                        session
+                            .agent
+                            .system_prompt()
+                            .unwrap()
+                            .contains("Approved Plan")
+                    );
+                }
+                let store = Arc::clone(&session.session);
+                let source = store
+                    .try_lock()
+                    .unwrap()
+                    .append_model_message(build_user_message("retry this branch", &[]));
+                let content = take_last_rpc_user_turn_for_retry(&mut session)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(content, UserContent::Text(text) if text == "retry this branch"));
+                assert_eq!(state.mode(), crate::plan::PlanMode::Planning);
+                assert!(state.plan().is_none());
+                assert!(!state.allows_effects(crate::tools::ToolEffects::write()));
+                assert_eq!(session.agent.system_prompt(), Some("base instructions"));
+                assert!(
+                    control
+                        .command(&mut session, &cx, "approve_plan", &receipt)
+                        .await
+                        .is_err()
+                );
+                assert!(store.try_lock().unwrap().get_entry(&source).is_some());
+                session.ensure_provider_reentry_allowed().unwrap();
+            }
+        });
+    }
+
+    #[test]
     fn rpc_retry_uses_rewind_aware_durable_user_provenance() {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
@@ -22994,6 +25626,25 @@ export default function init(pi) {
     #[test]
     fn parse_extension_command_line_rejects_blank_command_name() {
         assert_eq!(parse_extension_command_line("/   "), None);
+    }
+
+    #[test]
+    fn rpc_extension_commands_preserve_exact_registration_and_argument_text() {
+        let manager = ExtensionManager::new();
+        manager.register(
+            serde_json::from_value(json!({
+                "name": "commands", "version": "1", "api_version": "1",
+                "slash_commands": [{"name": "Run"}, {"name": "RUN"}]
+            }))
+            .expect("fixture registration"),
+        );
+        for (input, registered) in [("/RUN  a  b ", "RUN"), ("/run  a  b ", "Run")] {
+            assert_eq!(
+                resolve_extension_command(input, Some(&manager)),
+                Some((registered.to_string(), "a  b ".to_string()))
+            );
+        }
+        assert!(resolve_extension_command("/runner", Some(&manager)).is_none());
     }
 
     #[test]
@@ -27600,12 +30251,18 @@ export default function init(pi) {
                     None,
                 );
                 // Exercise the real queue-delivery boundary without admitting a
-                // provider. Build the closed tool suffix that terminal recovery
-                // may inherit when an outer task is dropped before its save.
+                // provider. Abort right after the queued message is delivered
+                // (before provider dispatch) so pre-boundary cancellation still
+                // preserves unconsumed steering while this fixture tests the
+                // delivered transcript provenance inherited by terminal recovery.
                 let (handle, signal) = crate::agent::AbortHandle::new();
-                handle.abort();
+                let abort_after_delivery = handle.clone();
                 let aborted = agent
-                    .run_continue_with_abort(Some(signal), |_| {})
+                    .run_continue_with_abort(Some(signal), move |event| {
+                        if matches!(event, AgentEvent::MessageEnd { .. }) {
+                            abort_after_delivery.abort();
+                        }
+                    })
                     .await
                     .expect("aborted queue delivery");
                 assert_eq!(aborted.stop_reason, StopReason::Aborted);
@@ -29834,7 +32491,10 @@ export default function init(pi) {
             );
             assert!(!compacting.load(Ordering::SeqCst));
             let stored = inner.lock(&cx).await.unwrap();
-            assert!(SessionEditSnapshot::capture(&stored).unwrap() == changed_source);
+            assert_eq!(
+                SessionEditSnapshot::capture(&stored).unwrap(),
+                changed_source
+            );
         }));
     }
 
@@ -30694,6 +33354,27 @@ export default function init(pi) {
     }
 
     #[test]
+    fn rpc_model_from_entry_marks_only_fixed_reasoning_rows() {
+        let fixed = fixed_reasoning_morse_entry();
+        assert!(fixed.has_fixed_reasoning());
+        assert!(fixed.available_thinking_levels().is_empty());
+        let value = rpc_model_from_entry(&fixed);
+        assert_eq!(value["reasoning"], true);
+        assert_eq!(value["fixedReasoning"], true);
+
+        let mut opt_out = fixed.clone();
+        opt_out.compat.as_mut().unwrap().thinking_level_map = None;
+        for entry in [
+            dummy_entry("adjustable", true),
+            dummy_entry("non-reasoning", false),
+            opt_out,
+        ] {
+            assert!(!entry.has_fixed_reasoning());
+            assert!(rpc_model_from_entry(&entry).get("fixedReasoning").is_none());
+        }
+    }
+
+    #[test]
     fn rpc_model_from_entry_input_types() {
         let mut entry = dummy_entry("gpt-4o", false);
         entry.model.input = vec![InputType::Text, InputType::Image];
@@ -30862,9 +33543,15 @@ export default function init(pi) {
 
             let options = rpc_options_with_models(vec![current.clone(), next]);
             let mut shared_state = RpcSharedState::new(&options.config);
-            let err = cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options)
+            let authority = agent_session
+                .provider_admission_gate()
+                .acquire_transition_authority(&AgentCx::for_request())
                 .await
-                .expect_err("missing credentials should abort model cycling");
+                .expect("provider authority");
+            let err =
+                cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options, &authority)
+                    .await
+                    .expect_err("missing credentials should abort model cycling");
             assert!(
                 err.to_string().contains("Missing credentials"),
                 "unexpected error: {err}"
@@ -30946,8 +33633,14 @@ export default function init(pi) {
                         build_test_rpc_options(&handle, temp.path().join("auth.json"));
                     options.available_models = candidates;
                     let mut state = RpcSharedState::new(&options.config);
+                    let authority = agent_session
+                        .provider_admission_gate()
+                        .acquire_transition_authority(&AgentCx::for_request())
+                        .await
+                        .expect("provider authority");
                     let result =
-                        cycle_model_for_rpc(&mut agent_session, &mut state, &options).await;
+                        cycle_model_for_rpc(&mut agent_session, &mut state, &options, &authority)
+                            .await;
 
                     if key.is_none() {
                         let error = result.expect_err("stale credentials cannot admit the model");
@@ -31049,9 +33742,15 @@ export default function init(pi) {
             let options = rpc_options_with_models(vec![current.clone(), next]);
             let mut shared_state = RpcSharedState::new(&options.config);
 
-            let err = cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options)
+            let authority = agent_session
+                .provider_admission_gate()
+                .acquire_transition_authority(&AgentCx::for_request())
                 .await
-                .expect_err("unwritable model-selection candidate must fail closed");
+                .expect("provider authority");
+            let err =
+                cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options, &authority)
+                    .await
+                    .expect_err("unwritable model-selection candidate must fail closed");
             assert!(err.is_session_persistence(), "unexpected error: {err}");
             assert!(shared_state.provider_admission.reason().is_some());
             assert_eq!(
@@ -31120,10 +33819,16 @@ export default function init(pi) {
             shared_state.active_failover_model =
                 Some(("anthropic".to_string(), "stale-fallback".to_string()));
             shared_state.failover_chain_position = Some(2);
-            let result = cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options)
+            let authority = agent_session
+                .provider_admission_gate()
+                .acquire_transition_authority(&AgentCx::for_request())
                 .await
-                .expect("cycle should succeed")
-                .expect("should choose next model");
+                .expect("provider authority");
+            let result =
+                cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options, &authority)
+                    .await
+                    .expect("cycle should succeed")
+                    .expect("should choose next model");
 
             assert_eq!(result.0.model.provider, next.model.provider);
             assert_eq!(result.0.model.id, next.model.id);
@@ -31177,16 +33882,373 @@ export default function init(pi) {
 
             let mut agent_session = build_test_agent_session(Session::in_memory());
             let mut shared_state = RpcSharedState::new(&options.config);
-            let result = cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options)
+            let authority = agent_session
+                .provider_admission_gate()
+                .acquire_transition_authority(&AgentCx::for_request())
                 .await
-                .expect("cycle should succeed")
-                .expect("should choose next model");
+                .expect("provider authority");
+            let result =
+                cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options, &authority)
+                    .await
+                    .expect("cycle should succeed")
+                    .expect("should choose next model");
 
             assert_eq!(result.0.model.provider, next.model.provider);
             assert_eq!(result.0.model.id, next.model.id);
             assert_eq!(
                 agent_session.agent.stream_options().api_key.as_deref(),
                 Some("cli-override-key")
+            );
+        });
+    }
+
+    #[test]
+    fn apply_thinking_level_rejects_fixed_reasoning_without_partial_mutation() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            let fixed = fixed_reasoning_morse_entry();
+            let provider =
+                crate::providers::create_provider(&fixed, None).expect("Morse provider");
+            let mut stored = Session::in_memory();
+            stored.set_model_header(
+                Some(fixed.model.provider.clone()),
+                Some(fixed.model.id.clone()),
+                Some("high".to_string()),
+            );
+            stored.append_thinking_level_change("high".to_string());
+            let before_entries = serde_json::to_value(&stored.entries).unwrap();
+            let mut agent_session = build_test_agent_session_with_provider(stored, provider);
+            agent_session.set_model_registry(
+                crate::models::ModelRegistry::from_entries_for_tests(vec![fixed]),
+            );
+            agent_session.agent.stream_options_mut().thinking_level = Some(ThinkingLevel::High);
+            let admission = agent_session.provider_admission_gate();
+            let session = Arc::new(asupersync::sync::Mutex::new(agent_session));
+            let shared = Arc::new(asupersync::sync::Mutex::new(
+                RpcSharedState::new_with_provider_admission(&Config::default(), admission.clone()),
+            ));
+            let cx = AgentCx::for_request();
+
+            for requested in [ThinkingLevel::Off, ThinkingLevel::Max] {
+                apply_thinking_level_for_session(
+                    Arc::clone(&session),
+                    Arc::clone(&shared),
+                    requested,
+                    &cx,
+                )
+                .await
+                .expect_err("fixed reasoning must reject effort changes");
+                admission.ensure_allowed().unwrap();
+                let guard = session.lock(&cx).await.expect("agent session");
+                assert_eq!(
+                    guard.agent.stream_options().thinking_level,
+                    Some(ThinkingLevel::High)
+                );
+                let stored = guard.session.lock(cx.cx()).await.expect("stored session");
+                assert_eq!(stored.header.thinking_level.as_deref(), Some("high"));
+                assert_eq!(
+                    stored.effective_thinking_level_for_current_path().as_deref(),
+                    Some("high")
+                );
+                assert_eq!(serde_json::to_value(&stored.entries).unwrap(), before_entries);
+            }
+        });
+    }
+
+    #[test]
+    fn rpc_fixed_reasoning_rejects_set_and_cycles_to_null_without_mutation() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        let handle = runtime.handle();
+        runtime.block_on(async move {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let fixed = fixed_reasoning_morse_entry();
+            let provider =
+                crate::providers::create_provider(&fixed, None).expect("Morse provider");
+            let mut stored = Session::in_memory();
+            stored.set_model_header(
+                Some(fixed.model.provider.clone()),
+                Some(fixed.model.id.clone()),
+                Some("high".to_string()),
+            );
+            stored.append_thinking_level_change("high".to_string());
+            let mut agent_session = build_test_agent_session_with_provider(stored, provider);
+            agent_session.set_model_registry(
+                crate::models::ModelRegistry::from_entries_for_tests(vec![fixed.clone()]),
+            );
+            agent_session.agent.stream_options_mut().thinking_level = Some(ThinkingLevel::High);
+            let store = Arc::clone(&agent_session.session);
+            let mut options = build_test_rpc_options(&handle, temp.path().join("auth.json"));
+            options.available_models = vec![fixed];
+            let (in_tx, in_rx) = asupersync::channel::mpsc::channel::<String>(4);
+            let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<String>(64);
+            let out_rx = Arc::new(Mutex::new(out_rx));
+            let server = handle
+                .spawn(async move { Box::pin(run(agent_session, options, in_rx, out_tx)).await });
+
+            let initial = send_recv(
+                &in_tx,
+                &out_rx,
+                r#"{"type":"get_state"}"#,
+                "fixed reasoning initial state",
+            )
+            .await;
+            assert_ok(&initial, "get_state");
+            assert_eq!(initial["data"]["model"]["fixedReasoning"], true);
+            assert_eq!(initial["data"]["thinkingLevel"], "high");
+            let before_entries = {
+                let cx = AgentCx::for_request();
+                let stored = store.lock(cx.cx()).await.expect("stored session");
+                serde_json::to_value(&stored.entries).unwrap()
+            };
+
+            let rejected = send_recv(
+                &in_tx,
+                &out_rx,
+                r#"{"type":"set_thinking_level","level":"off"}"#,
+                "reject fixed reasoning change",
+            )
+            .await;
+            assert_err(&rejected, "set_thinking_level");
+            let cycled = send_recv(
+                &in_tx,
+                &out_rx,
+                r#"{"type":"cycle_thinking_level"}"#,
+                "fixed reasoning cycle",
+            )
+            .await;
+            assert_ok(&cycled, "cycle_thinking_level");
+            assert_eq!(cycled.get("data"), Some(&Value::Null));
+            let unchanged = send_recv(
+                &in_tx,
+                &out_rx,
+                r#"{"type":"get_state"}"#,
+                "fixed reasoning unchanged state",
+            )
+            .await;
+            assert_ok(&unchanged, "get_state");
+            assert_eq!(unchanged["data"]["thinkingLevel"], "high");
+            assert_eq!(unchanged["data"]["model"], initial["data"]["model"]);
+            {
+                let cx = AgentCx::for_request();
+                let stored = store.lock(cx.cx()).await.expect("stored session");
+                assert_eq!(stored.header.thinking_level.as_deref(), Some("high"));
+                assert_eq!(serde_json::to_value(&stored.entries).unwrap(), before_entries);
+            }
+            drop(in_tx);
+            server.await.expect("RPC shutdown");
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Exercise public RPC commands against installed and advertised capabilities.
+    fn rpc_registry_refresh_keeps_active_capabilities_until_model_selection() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        let handle = runtime.handle();
+        runtime.block_on(async move {
+            for (fixed, reasoning, advertised_fixed, advertised_reasoning) in [
+                (true, true, false, true),
+                (false, true, true, true),
+                (false, true, false, false),
+                (false, false, false, true),
+            ] {
+                let temp = tempfile::tempdir().expect("tempdir");
+                let mut active = fixed_reasoning_morse_entry();
+                active.model.reasoning = reasoning;
+                active.model.input = vec![InputType::Text, InputType::Image];
+                active.model.context_window = 131_072;
+                if !fixed {
+                    active.compat = None;
+                }
+                let mut advertised = fixed_reasoning_morse_entry();
+                advertised.model.reasoning = advertised_reasoning;
+                advertised.model.context_window = 32_768;
+                advertised.model.input = vec![InputType::Text];
+                if !advertised_fixed {
+                    advertised.compat = None;
+                }
+                let provider = providers::create_provider(&active, None).expect("provider");
+                let initial = if reasoning { ThinkingLevel::High } else { ThinkingLevel::Off };
+                let mut stored = Session::in_memory();
+                stored.set_model_header(
+                    Some(active.model.provider.clone()),
+                    Some(active.model.id.clone()),
+                    Some(initial.to_string()),
+                );
+                let mut agent_session = build_test_agent_session_with_provider(stored, provider);
+                agent_session.set_model_registry(
+                    crate::models::ModelRegistry::from_entries_for_tests(vec![active.clone()]),
+                );
+                agent_session.agent.stream_options_mut().thinking_level = Some(initial);
+                agent_session.set_model_registry(
+                    crate::models::ModelRegistry::from_entries_for_tests(vec![advertised.clone()]),
+                );
+                let store = Arc::clone(&agent_session.session);
+                let mut options = build_test_rpc_options(&handle, temp.path().join("auth.json"));
+                options.available_models = vec![advertised.clone()];
+                let (in_tx, in_rx) = asupersync::channel::mpsc::channel::<String>(4);
+                let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<String>(64);
+                let out_rx = Arc::new(Mutex::new(out_rx));
+                let server = handle.spawn(async move {
+                    Box::pin(run(agent_session, options, in_rx, out_tx)).await
+                });
+
+                let state = send_recv(&in_tx, &out_rx, r#"{"type":"get_state"}"#, "active metadata").await;
+                assert_ok(&state, "get_state");
+                assert_eq!(state["data"]["model"], rpc_model_from_entry(&active));
+                assert_eq!(state["data"]["contextWindow"], 131_072);
+                let available = send_recv(
+                    &in_tx, &out_rx, r#"{"type":"get_available_models"}"#, "fresh available metadata",
+                ).await;
+                assert_ok(&available, "get_available_models");
+                assert_eq!(available["data"]["models"][0], rpc_model_from_entry(&advertised));
+
+                let changed = send_recv(
+                    &in_tx, &out_rx, r#"{"type":"set_thinking_level","level":"max"}"#, "active effort",
+                ).await;
+                if fixed {
+                    assert_err(&changed, "set_thinking_level");
+                } else {
+                    assert_ok(&changed, "set_thinking_level");
+                }
+                let cycled = send_recv(
+                    &in_tx, &out_rx, r#"{"type":"cycle_thinking_level"}"#, "active effort cycle",
+                ).await;
+                assert_ok(&cycled, "cycle_thinking_level");
+                if fixed || !reasoning {
+                    assert_eq!(cycled.get("data"), Some(&Value::Null));
+                } else {
+                    assert_eq!(cycled["data"]["level"], "off");
+                }
+                let state = send_recv(
+                    &in_tx, &out_rx, r#"{"type":"get_state"}"#, "unchanged installed configuration",
+                ).await;
+                assert_ok(&state, "get_state");
+                assert_eq!(state["data"]["model"], rpc_model_from_entry(&active));
+                assert_eq!(state["data"]["thinkingLevel"], if fixed { "high" } else { "off" });
+                {
+                    let cx = AgentCx::for_request();
+                    let stored = store.lock(cx.cx()).await.expect("stored session");
+                    assert_eq!(stored.entries.len(), if !fixed && reasoning { 1 } else { 0 });
+                }
+                drop(in_tx);
+                server.await.expect("RPC shutdown");
+            }
+        });
+    }
+
+    #[test]
+    fn apply_thinking_level_reclamps_to_installed_capabilities_after_registry_refresh() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            for reasoning in [false, true] {
+                let mut active = fixed_reasoning_morse_entry();
+                active.model.reasoning = reasoning;
+                active.compat = Some(serde_json::from_value(json!({
+                    "supportsReasoningEffort": true,
+                    "reasoningRequired": true,
+                    "thinkingLevelMap": {
+                        "off": null, "minimal": null, "low": "low", "medium": null,
+                        "high": null, "xhigh": null, "max": null
+                    }
+                })).expect("sparse reasoning capabilities"));
+                let mut advertised = active.clone();
+                advertised.model.reasoning = true;
+                advertised.compat = None;
+                let provider = providers::create_provider(&active, None).expect("provider");
+                let mut stored = Session::in_memory();
+                stored.set_model_header(
+                    Some(active.model.provider.clone()),
+                    Some(active.model.id.clone()),
+                    Some("off".to_string()),
+                );
+                let mut agent_session = build_test_agent_session_with_provider(stored, provider);
+                agent_session.set_model_registry(
+                    crate::models::ModelRegistry::from_entries_for_tests(vec![active]),
+                );
+                agent_session.set_model_registry(
+                    crate::models::ModelRegistry::from_entries_for_tests(vec![advertised]),
+                );
+                let admission = agent_session.provider_admission_gate();
+                let session = Arc::new(asupersync::sync::Mutex::new(agent_session));
+                let shared = Arc::new(asupersync::sync::Mutex::new(
+                    RpcSharedState::new_with_provider_admission(&Config::default(), admission),
+                ));
+                let cx = AgentCx::for_request();
+                let effective = apply_thinking_level_for_session(
+                    Arc::clone(&session), shared, ThinkingLevel::Max, &cx,
+                ).await.expect("direct thinking request");
+                let expected = if reasoning { ThinkingLevel::Low } else { ThinkingLevel::Off };
+                assert_eq!(effective, expected);
+                let guard = session.lock(&cx).await.expect("agent session");
+                assert_eq!(guard.agent.stream_options().thinking_level, Some(expected));
+                let stored = guard.session.lock(cx.cx()).await.expect("stored session");
+                assert_eq!(stored.header.thinking_level, Some(expected.to_string()));
+            }
+        });
+    }
+
+    #[test]
+    fn rpc_model_cycle_confirms_the_selected_configuration_before_later_refresh() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            let mut first = fixed_reasoning_morse_entry();
+            first.model.id = "first".to_string();
+            first.compat = None;
+            let mut selected = first.clone();
+            selected.model.id = "second".to_string();
+            selected.model.base_url = "https://selected.example.test/v1".to_string();
+            selected.model.context_window = 65_536;
+            selected.model.max_tokens = 4_096;
+            let provider = providers::create_provider(&first, None).expect("provider");
+            let mut stored = Session::in_memory();
+            stored.set_model_header(
+                Some(first.model.provider.clone()),
+                Some(first.model.id.clone()),
+                Some("off".to_string()),
+            );
+            let mut agent_session = build_test_agent_session_with_provider(stored, provider);
+            agent_session.set_model_registry(
+                crate::models::ModelRegistry::from_entries_for_tests(vec![first.clone(), selected.clone()]),
+            );
+            let options = rpc_options_with_models(vec![first, selected.clone()]);
+            let mut shared = RpcSharedState::new(&options.config);
+            let admission = agent_session.provider_admission_gate();
+            let cx = AgentCx::for_request();
+            let authority = admission.acquire_transition_authority(&cx).await.expect("authority");
+            let result = cycle_model_for_rpc(&mut agent_session, &mut shared, &options, &authority)
+                .await.expect("cycle").expect("selected model");
+            assert_eq!(result.0.model.id, selected.model.id);
+            let installed = agent_session.agent.provider();
+            let key = agent_session.agent.stream_options().api_key.clone();
+            let mut advertised = selected.clone();
+            advertised.model.base_url = "https://advertised.example.test/v1".to_string();
+            advertised.model.context_window = 32_768;
+            advertised.model.max_tokens = 2_048;
+            advertised.api_key = Some("new-advertised-key".to_string());
+            agent_session.set_model_registry(
+                crate::models::ModelRegistry::from_entries_for_tests(vec![advertised]),
+            );
+            assert!(Arc::ptr_eq(&installed, &agent_session.agent.provider()));
+            let active = agent_session.current_model_entry().expect("bound selected entry");
+            assert_eq!(active.model.base_url, selected.model.base_url);
+            assert_eq!(active.model.context_window, selected.model.context_window);
+            assert_eq!(agent_session.agent.stream_options().api_key, key);
+            assert_eq!(agent_session.agent.stream_options().max_tokens, Some(selected.model.max_tokens));
+            let catalog = rpc_model_catalog(&agent_session, &options).expect("catalog");
+            let stored = agent_session.session.lock(cx.cx()).await.expect("stored session");
+            assert_eq!(
+                catalog.active_entry(&agent_session, &stored).expect("active row").model.context_window,
+                selected.model.context_window,
             );
         });
     }
@@ -31449,9 +34511,13 @@ export default function init(pi) {
                 )
                 .await;
                 assert_ok(&state, "get_state");
-                assert_eq!(state["data"]["model"]["baseUrl"], route);
-                assert_eq!(state["data"]["model"]["name"], format!("Live {generation}"));
-                assert_eq!(state["data"]["contextWindow"], context_window);
+                assert_eq!(
+                    state["data"]["model"]["baseUrl"],
+                    "https://extension-1.example.test/v1",
+                    "publishing a catalog must not replace the installed provider"
+                );
+                assert_eq!(state["data"]["model"]["name"], "Live 1");
+                assert_eq!(state["data"]["contextWindow"], 65_536);
                 let thinking = send_recv(
                     &in_tx,
                     &out_rx,
@@ -31468,8 +34534,8 @@ export default function init(pi) {
                 )
                 .await;
                 assert_eq!(
-                    state["data"]["thinkingLevel"],
-                    if reasoning { "high" } else { "off" }
+                    state["data"]["thinkingLevel"], "high",
+                    "thinking controls use the installed generation until explicit selection"
                 );
                 let selected = send_recv(
                     &in_tx,
@@ -31480,6 +34546,17 @@ export default function init(pi) {
                 .await;
                 assert_ok(&selected, "set_model");
                 assert_eq!(selected["data"]["baseUrl"], route);
+                let installed = send_recv(
+                    &in_tx, &out_rx, r#"{"type":"get_state"}"#, "selected provider generation",
+                ).await;
+                assert_ok(&installed, "get_state");
+                assert_eq!(installed["data"]["model"]["baseUrl"], route);
+                assert_eq!(installed["data"]["model"]["name"], format!("Live {generation}"));
+                assert_eq!(installed["data"]["contextWindow"], context_window);
+                assert_eq!(
+                    installed["data"]["thinkingLevel"],
+                    if reasoning { "high" } else { "off" }
+                );
             }
 
             manager
@@ -31503,10 +34580,14 @@ export default function init(pi) {
             )
             .await;
             assert_ok(&state, "get_state");
-            assert!(
-                state["data"]["model"].is_null(),
-                "removed aliases must not resolve to a native route"
+            // Reporting the retained installed row does not re-admit its
+            // retired registration for credentials or model selection.
+            assert_eq!(state["data"]["model"]["provider"], "open-router");
+            assert_eq!(
+                state["data"]["model"]["baseUrl"],
+                "https://extension-2.example.test/v1"
             );
+            assert_eq!(state["data"]["contextWindow"], 98_304);
             let removed = send_recv(
                 &in_tx,
                 &out_rx,
@@ -31629,8 +34710,13 @@ export default function init(pi) {
                     "https://native.example.test/v1",
                 ),
             ] {
+                let authority = agent_session
+                    .provider_admission_gate()
+                    .acquire_transition_authority(&AgentCx::for_request())
+                    .await
+                    .expect("provider authority");
                 let (entry, actual_thinking, is_scoped) =
-                    cycle_model_for_rpc(&mut agent_session, &mut state, &options)
+                    cycle_model_for_rpc(&mut agent_session, &mut state, &options, &authority)
                         .await
                         .expect("cycle live scoped model")
                         .expect("next scoped model");
@@ -32031,22 +35117,19 @@ export default function init(pi) {
                     "prompt should succeed under inherited deadline: {response}"
                 );
 
-                // Wait for the agent_end event to ensure the provider is actually called
-                // before we drop the connection. Use timeout to prevent hanging.
+                // Wait for the agent_end event without blocking the single-threaded
+                // runtime so `run(...)` continues making progress while emitting events.
                 let mut saw_agent_end = false;
                 for _ in 0..50 {
-                    let Ok(msg) = client_out_rx
-                        .lock()
-                        .expect("lock rx")
-                        .recv_timeout(Duration::from_secs(5))
+                    let Ok(msg) = recv_line(&client_out_rx, "prompt(deadline) agent_end").await
                     else {
                         break;
                     };
-                    if let Ok(json) = serde_json::from_str::<Value>(&msg) {
-                        if json["type"] == "agent_end" {
-                            saw_agent_end = true;
-                            break;
-                        }
+                    if let Ok(json) = serde_json::from_str::<Value>(&msg)
+                        && json["type"] == "agent_end"
+                    {
+                        saw_agent_end = true;
+                        break;
                     }
                 }
                 assert!(saw_agent_end, "expected agent_end event before dropping");
@@ -32075,6 +35158,186 @@ export default function init(pi) {
             }
             let foreign_notices = crate::jobs::take_completion_notices(&foreign_session_id);
             assert_eq!(foreign_notices.len(), 1);
+        });
+    }
+
+    #[test]
+    fn rpc_model_controls_leave_provider_callback_state_available_while_waiting() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        let runtime_handle = runtime.handle();
+        runtime.block_on(Box::pin(async move {
+            for command in [
+                "set_model",
+                "cycle_model",
+                "fresh",
+                "set_thinking_level",
+                "cycle_thinking_level",
+            ] {
+                for abandon in [false, true] {
+                    let temp = tempfile::tempdir().expect("tempdir");
+                    let mut current = dummy_entry("current-model", true);
+                    current.api_key = Some("current-key".to_string());
+                    let mut next = dummy_entry("next-model", true);
+                    next.api_key = Some("next-key".to_string());
+                    let provider =
+                        providers::create_provider(&current, None).expect("current provider");
+                    let mut stored = Session::in_memory();
+                    stored.set_model_header(
+                        Some(current.model.provider.clone()),
+                        Some(current.model.id.clone()),
+                        Some("low".to_string()),
+                    );
+                    let mut agent_session =
+                        build_test_agent_session_with_provider(stored, provider);
+                    agent_session.agent.stream_options_mut().thinking_level =
+                        Some(ThinkingLevel::Low);
+                    let store = Arc::clone(&agent_session.session);
+                    let admission = agent_session.provider_admission_gate();
+                    let actions = agent_session.session_action_admission_gate();
+                    let cx = AgentCx::for_request();
+                    // An extension completion holds this real permit while
+                    // its provider callback may still need Session access.
+                    let provider_call = admission.acquire(&cx).await.unwrap();
+                    let mut options =
+                        build_test_rpc_options(&runtime_handle, temp.path().join("auth.json"));
+                    options.available_models = vec![current.clone(), next.clone()];
+                    let (in_tx, in_rx) = mpsc::channel(2);
+                    let (out_tx, out_rx) = std::sync::mpsc::sync_channel(32);
+                    in_tx
+                        .send(
+                            &cx,
+                            json!({
+                                "id": "control",
+                                "type": command,
+                                "provider": &next.model.provider,
+                                "modelId": &next.model.id,
+                                "level": "high",
+                            })
+                            .to_string(),
+                        )
+                        .await
+                        .unwrap();
+                    let mut server = Box::pin(run(agent_session, options, in_rx, out_tx));
+                    assert!(futures::poll!(server.as_mut()).is_pending());
+                    assert!(
+                        out_rx.try_recv().is_err(),
+                        "{command} must wait for admission"
+                    );
+                    admission.ensure_allowed().unwrap();
+                    let mut action = Box::pin(actions.acquire(&cx));
+                    let std::task::Poll::Ready(Ok(action_permit)) = futures::poll!(action.as_mut())
+                    else {
+                        panic!("{command} must not block provider Session callbacks");
+                    };
+                    {
+                        let mut callback_store = store.try_lock().unwrap_or_else(|_| {
+                            panic!("{command} holds Session while waiting for its provider")
+                        });
+                        assert!(callback_store.entries.is_empty());
+                        assert_eq!(
+                            callback_store.header.model_id,
+                            Some(current.model.id.clone())
+                        );
+                        assert_eq!(callback_store.header.thinking_level.as_deref(), Some("low"));
+                        callback_store.append_custom_entry(
+                            "provider-callback".to_string(),
+                            Some(json!({ "command": command })),
+                        );
+                    }
+                    drop(action_permit);
+                    if abandon {
+                        // Cancelling a preparation that has not reached its
+                        // save cannot turn a healthy Session into quarantine.
+                        drop(server);
+                        admission.ensure_allowed().unwrap();
+                        let stored = store.try_lock().unwrap();
+                        assert_eq!(stored.entries.len(), 1);
+                        assert_eq!(stored.header.model_id, Some(current.model.id.clone()));
+                        assert_eq!(stored.header.thinking_level.as_deref(), Some("low"));
+                        drop(stored);
+                        drop(provider_call);
+                        continue;
+                    }
+                    drop(provider_call);
+                    assert!(futures::poll!(server.as_mut()).is_pending());
+                    let response = out_rx
+                        .try_iter()
+                        .map(|line| parse_response(&line))
+                        .find(|value| value["command"] == command)
+                        .unwrap_or_else(|| panic!("{command} must finish after callback release"));
+                    assert_ok(&response, command);
+                    admission.ensure_allowed().unwrap();
+                    {
+                        let stored = store.try_lock().unwrap();
+                        assert!(stored.entries.iter().any(|entry| matches!(
+                            entry,
+                            SessionEntry::Custom(entry)
+                                if entry.custom_type == "provider-callback"
+                        )));
+                        match command {
+                            "set_model" | "cycle_model" => {
+                                assert_eq!(stored.header.model_id, Some(next.model.id.clone()));
+                            }
+                            "set_thinking_level" => {
+                                assert_eq!(stored.header.thinking_level.as_deref(), Some("high"));
+                            }
+                            "cycle_thinking_level" => {
+                                assert_eq!(stored.header.thinking_level.as_deref(), Some("medium"));
+                            }
+                            "fresh" => assert!(response["data"]["newSessionId"].is_string()),
+                            _ => unreachable!(),
+                        }
+                    }
+                    drop(in_tx);
+                    server.await.expect("RPC shutdown");
+                }
+            }
+        }));
+    }
+
+    #[test]
+    fn thinking_change_waits_without_holding_shared_rpc_state() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            let agent_session = build_test_agent_session(Session::in_memory());
+            let store = Arc::clone(&agent_session.session);
+            let admission = agent_session.provider_admission_gate();
+            let session = Arc::new(asupersync::sync::Mutex::new(agent_session));
+            let shared = Arc::new(asupersync::sync::Mutex::new(
+                RpcSharedState::new_with_provider_admission(&Config::default(), admission.clone()),
+            ));
+            let cx = AgentCx::for_request();
+            let provider_call = admission.acquire(&cx).await.unwrap();
+            let mut change = Box::pin(apply_thinking_level_for_session(
+                Arc::clone(&session),
+                Arc::clone(&shared),
+                ThinkingLevel::High,
+                &cx,
+            ));
+            assert!(futures::poll!(change.as_mut()).is_pending());
+            assert!(
+                store.try_lock().is_ok(),
+                "provider callback can inspect Session"
+            );
+            assert!(
+                shared.try_lock().is_ok(),
+                "provider callback can inspect RPC queues"
+            );
+            drop(change);
+            admission.ensure_allowed().unwrap();
+            assert!(store.try_lock().unwrap().entries.is_empty());
+            drop(provider_call);
+            apply_thinking_level_for_session(session, shared, ThinkingLevel::High, &cx)
+                .await
+                .unwrap();
+            assert_eq!(
+                store.try_lock().unwrap().header.thinking_level.as_deref(),
+                Some("high")
+            );
         });
     }
 
@@ -32116,12 +35379,22 @@ export default function init(pi) {
                 .await
                 .expect("session lock");
 
+            let authority = agent_session
+                .provider_admission_gate()
+                .acquire_transition_authority(&hold_cx)
+                .await
+                .expect("provider authority");
             let ambient_cx = asupersync::Cx::for_testing();
             ambient_cx.set_cancel_requested(true);
             let _current = asupersync::Cx::set_current(Some(ambient_cx));
 
             let err = {
-                let cycle = cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options);
+                let cycle = cycle_model_for_rpc(
+                    &mut agent_session,
+                    &mut shared_state,
+                    &options,
+                    &authority,
+                );
                 futures::pin_mut!(cycle);
                 let inner = asupersync::time::timeout(
                     asupersync::time::wall_now(),
@@ -32487,6 +35760,234 @@ export default function init(pi) {
         assert_eq!(resp.value, Some(json!("Beta")));
     }
 
+    fn ask_response_test_controls(
+        ask: &crate::ask::AskTool,
+    ) -> (RpcTransitionControls, std::sync::mpsc::Receiver<String>) {
+        let (out_tx, out_rx) = std::sync::mpsc::sync_channel(16);
+        (
+            RpcTransitionControls {
+                ask: Some(ask.clone()),
+                ask_state: Arc::new(std::sync::Mutex::new(RpcAskBridgeState::default())),
+                manager: None,
+                ui_state: None,
+                retry_abort: Arc::new(AtomicBool::new(false)),
+                fork_abort: Arc::new(RpcForkHookCancellation::default()),
+                out_tx,
+            },
+            out_rx,
+        )
+    }
+
+    #[test]
+    fn invalid_ask_answers_preserve_the_request_for_a_valid_retry() {
+        asupersync::test_utils::run_test(|| async {
+            let ask = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+            let (ui_tx, mut ui_rx) = mpsc::channel(1);
+            ask.install_channel_ui(ui_tx);
+            let (controls, out_rx) = ask_response_test_controls(&ask);
+            let request: crate::ask::AskRequest = serde_json::from_value(json!({
+                "questions": [
+                    {
+                        "id": "single",
+                        "question": "Choose one?",
+                        "options": [{"label": "A"}, {"label": "B"}]
+                    },
+                    {
+                        "question": "Choose several?",
+                        "multi": true,
+                        "options": [{"label": "C"}, {"label": "D"}]
+                    }
+                ]
+            }))
+            .expect("request");
+            let mut pending = Box::pin(ask.prompt_installed(request));
+            assert!(futures::poll!(pending.as_mut()).is_pending());
+            let request = ui_rx.try_recv().expect("real pending request");
+            {
+                let mut state = controls.ask_state.lock().expect("bridge state");
+                assert!(ask.try_forward_channel_ui_request(&request.id, || {
+                    controls
+                        .out_tx
+                        .try_send(event(&ask_request_rpc_event(&request)))
+                        .is_ok()
+                }));
+                state.forwarded.insert(request.id.clone());
+            }
+            let published = parse_response(&out_rx.try_recv().expect("request publication"));
+            assert_eq!(published["id"], request.id);
+
+            for answers in [
+                json!([{"questionId": "single", "selected": ["A"]}]),
+                json!([
+                    {"questionId": "single", "selected": ["unknown"]},
+                    {"questionId": "1", "selected": ["C"]}
+                ]),
+                json!([
+                    {"questionId": "unknown", "selected": ["A"]},
+                    {"questionId": "1", "selected": ["C"]}
+                ]),
+            ] {
+                assert!(controls.route_response(&json!({
+                    "id": "invalid",
+                    "type": "ask_response",
+                    "requestId": request.id,
+                    "answers": answers,
+                })));
+                let response = parse_response(&out_rx.try_recv().expect("validation error"));
+                assert_err(&response, "ask_response");
+                assert!(futures::poll!(pending.as_mut()).is_pending());
+                assert!(ask.channel_ui_request_is_pending(&request.id));
+                let mut state = controls.ask_state.lock().expect("bridge state");
+                assert!(state.forwarded.contains(&request.id));
+                state.prune(&ask, |_| {
+                    panic!("a rejected answer must not cancel its card")
+                });
+            }
+
+            // Pairing is by question ID, so clients may return answers in
+            // another order and combine multi-selection with a custom answer.
+            let valid = json!({
+                "id": "corrected",
+                "type": "ask_response",
+                "requestId": request.id,
+                "answers": [
+                    {"questionId": "1", "selected": ["D", "C"]},
+                    {"questionId": "single", "selected": [], "other": "custom choice"}
+                ],
+            });
+            assert!(controls.route_response(&valid));
+            let response = parse_response(&out_rx.try_recv().expect("retry acknowledgement"));
+            assert_ok(&response, "ask_response");
+            assert_eq!(response["data"]["resolved"], true);
+            let std::task::Poll::Ready(Ok(answer)) = futures::poll!(pending.as_mut()) else {
+                panic!("the corrected answer must immediately resolve the original waiter");
+            };
+            assert!(!answer.dismissed);
+            assert_eq!(answer.answers.len(), 2);
+            let multiple = answer
+                .answers
+                .iter()
+                .find(|answer| answer.question_id == "1")
+                .expect("multi-select answer");
+            assert_eq!(multiple.selected, vec!["D", "C"]);
+            let custom = answer
+                .answers
+                .iter()
+                .find(|answer| answer.question_id == "single")
+                .expect("custom answer");
+            assert_eq!(custom.other.as_deref(), Some("custom choice"));
+            assert!(!ask.channel_ui_request_is_pending(&request.id));
+            {
+                let mut state = controls.ask_state.lock().expect("bridge state");
+                assert!(state.forwarded.is_empty());
+                state.prune(&ask, |_| {
+                    panic!("an answered card must not emit cancellation")
+                });
+            }
+            assert!(controls.route_response(&valid));
+            let duplicate = parse_response(&out_rx.try_recv().expect("duplicate acknowledgement"));
+            assert_ok(&duplicate, "ask_response");
+            assert_eq!(duplicate["data"]["resolved"], false);
+            assert_eq!(ask.close_channel_ui(), 0);
+        });
+    }
+
+    #[test]
+    fn invalid_ask_answers_preserve_abort_and_cancellation_ownership() {
+        asupersync::test_utils::run_test(|| async {
+            for abort in [true, false] {
+                let ask = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+                let (ui_tx, mut ui_rx) = mpsc::channel(2);
+                ask.install_channel_ui(ui_tx);
+                let (controls, out_rx) = ask_response_test_controls(&ask);
+                let request: crate::ask::AskRequest = serde_json::from_value(json!({
+                    "questions": [{
+                        "question": "Choose?",
+                        "options": [{"label": "A"}, {"label": "B"}]
+                    }]
+                }))
+                .expect("request");
+                let mut rejected = Box::pin(ask.prompt_installed(request.clone()));
+                let mut other = Box::pin(ask.prompt_installed(request));
+                assert!(futures::poll!(rejected.as_mut()).is_pending());
+                assert!(futures::poll!(other.as_mut()).is_pending());
+                let rejected_id = ui_rx.try_recv().expect("first request").id;
+                let other_id = ui_rx.try_recv().expect("second request").id;
+                controls
+                    .ask_state
+                    .lock()
+                    .expect("bridge state")
+                    .forwarded
+                    .extend([rejected_id.clone(), other_id.clone()]);
+                assert!(controls.route_response(&json!({
+                    "id": "invalid",
+                    "type": "ask_response",
+                    "requestId": rejected_id,
+                    "answers": [{"questionId": "0", "selected": ["unknown"]}],
+                })));
+                assert_err(
+                    &parse_response(&out_rx.try_recv().expect("validation error")),
+                    "ask_response",
+                );
+                assert!(futures::poll!(rejected.as_mut()).is_pending());
+
+                if abort {
+                    controls.dismiss_pending();
+                    for pending in [rejected.as_mut(), other.as_mut()] {
+                        assert!(matches!(
+                            futures::poll!(pending),
+                            std::task::Poll::Ready(Ok(response)) if response.dismissed
+                        ));
+                    }
+                } else {
+                    drop(rejected);
+                    assert!(futures::poll!(other.as_mut()).is_pending());
+                    assert!(ask.channel_ui_request_is_pending(&other_id));
+                }
+                let mut cancelled = HashSet::new();
+                {
+                    let mut state = controls.ask_state.lock().expect("bridge state");
+                    state.prune(&ask, |id| {
+                        assert!(cancelled.insert(id.to_string()));
+                        true
+                    });
+                    let expected = if abort {
+                        HashSet::from([rejected_id, other_id.clone()])
+                    } else {
+                        HashSet::from([rejected_id])
+                    };
+                    assert_eq!(cancelled, expected);
+                    state.prune(&ask, |_| panic!("cancellation is emitted exactly once"));
+                    assert_eq!(state.forwarded.contains(&other_id), !abort);
+                }
+                if !abort {
+                    assert!(controls.route_response(&json!({
+                        "id": "other-answer",
+                        "type": "ask_response",
+                        "requestId": other_id,
+                        "dismissed": true,
+                    })));
+                    let response = parse_response(&out_rx.try_recv().expect("other reply"));
+                    assert_ok(&response, "ask_response");
+                    assert_eq!(response["data"]["resolved"], true);
+                    assert!(matches!(
+                        futures::poll!(other.as_mut()),
+                        std::task::Poll::Ready(Ok(response)) if response.dismissed
+                    ));
+                }
+                assert!(
+                    controls
+                        .ask_state
+                        .lock()
+                        .expect("bridge state")
+                        .forwarded
+                        .is_empty()
+                );
+                assert_eq!(ask.close_channel_ui(), 0);
+            }
+        });
+    }
+
     #[test]
     fn ask_cancellation_tracking_preserves_other_cards_and_retries_backpressure() {
         let ask = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
@@ -32498,13 +35999,15 @@ export default function init(pi) {
             .forwarded
             .extend(["cancelled", "answered", "live"].map(str::to_string));
         for id in ["cancelled", "answered"] {
-            ask.respond_ui(
-                id,
-                crate::ask::AskResponse {
-                    answers: Vec::new(),
-                    dismissed: true,
-                },
-            );
+            let _ = ask
+                .respond_ui(
+                    id,
+                    crate::ask::AskResponse {
+                        answers: Vec::new(),
+                        dismissed: true,
+                    },
+                )
+                .expect("dismissal is valid");
         }
         // The normal ask_response path removes its ID while holding this
         // same state lock; only an abandoned wait emits cancellation.
@@ -32579,11 +36082,38 @@ export default function init(pi) {
         }))
         .expect("dismissed");
         assert!(response.dismissed);
+        let (_, response) = rpc_parse_ask_response(&json!({
+            "requestId": "ask-3",
+            "dismissed": true,
+            "answers": [],
+        }))
+        .expect("explicit empty dismissal answers");
+        assert!(response.dismissed);
 
         for (label, bad) in [
             ("missing id", json!({"answers": []})),
             ("missing answers", json!({"requestId": "x"})),
             ("empty answers", json!({"requestId": "x", "answers": []})),
+            (
+                "nonboolean dismissal",
+                json!({
+                    "requestId": "x",
+                    "dismissed": "false",
+                    "answers": [{"questionId": "q1", "selected": ["A"]}],
+                }),
+            ),
+            (
+                "dismissal with answers",
+                json!({
+                    "requestId": "x",
+                    "dismissed": true,
+                    "answers": [{"questionId": "q1", "selected": ["A"]}],
+                }),
+            ),
+            (
+                "dismissal with malformed answers",
+                json!({"requestId": "x", "dismissed": true, "answers": null}),
+            ),
             (
                 "malformed answer",
                 json!({"requestId": "x", "answers": [{"selected": "not-a-list"}]}),

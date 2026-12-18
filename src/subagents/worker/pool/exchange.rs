@@ -43,10 +43,14 @@ pub(super) async fn execute(
     // Admission, owner resolution and every subsequent wait share this one
     // clock. Neither a slow admission nor a page poll renews the read window.
     let started = Instant::now();
-    let budget = Deadline::for_request(Some(Duration::from_millis(timeout_ms + 30_000)), None)?;
+    let budget = tool.cap_deadline(Deadline::for_request(
+        Some(Duration::from_millis(timeout_ms + 30_000)),
+        None,
+    )?);
     let owner = AgentCx::for_current_or_request();
     check_owner(&owner)?;
-    let owner_id = background::resolve_session(&tool.job_session_scope, &owner, budget).await?;
+    let owner_id =
+        background::resolve_invocation_session(&tool.job_session_scope, &owner, budget).await?;
     let pool = lookup(&owner_id, id)?;
 
     // Parse-time cursor validation alone is insufficient: a future item ID
@@ -321,28 +325,28 @@ mod tests {
             fixture
                 .call(json!({"operation":"pool_wait","poolId":pool,"itemId":1,"timeoutMs":5000}))
                 .await;
-            let rejected = execute(
-                &fixture.tool,
-                json!({"operation":"pool_exchange","poolId":pool,"tasks":["recall"],"seal":true}),
-                private_projection("draining"),
-            )
-            .await;
+            let rejected = fixture
+                .execute_with_privacy(
+                    json!({"operation":"pool_exchange","poolId":pool,"tasks":["recall"],"seal":true}),
+                    private_projection("draining"),
+                )
+                .await;
             assert!(rejected.is_err()); // ubs:ignore[rust.panic.assert-macros] -- An undisclosable sealed acknowledgment cannot commit either mutation.
             let unchanged = fixture
                 .call(json!({"operation":"pool_status","poolId":pool}))
                 .await;
             assert_eq!(unchanged["admittedItems"], 1); // ubs:ignore[rust.panic.assert-macros] -- Privacy refusal must not enqueue the proposed batch.
             assert_eq!(unchanged["sealed"], false); // ubs:ignore[rust.panic.assert-macros] -- Privacy refusal must not seal the existing pool.
-            let output = execute(
-                &fixture.tool,
-                json!({
-                    "operation":"pool_exchange","poolId":pool,"tasks":["recall"],
-                    "seal":true,"maxItems":1,"timeoutMs":5000,
-                }),
-                private_projection("silver"),
-            )
-            .await
-            .expect("privacy-screened exchange"); // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- Only the native admitted operation supplies these identities.
+            let output = fixture
+                .execute_with_privacy(
+                    json!({
+                        "operation":"pool_exchange","poolId":pool,"tasks":["recall"],
+                        "seal":true,"maxItems":1,"timeoutMs":5000,
+                    }),
+                    private_projection("silver"),
+                )
+                .await
+                .expect("privacy-screened exchange"); // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- Only the native admitted operation supplies these identities.
             let encoded = serde_json::to_string(&output).expect("complete exchange JSON"); // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- Inspect both result content and attached manifest summaries.
             assert!(!encoded.contains("silver")); // ubs:ignore[rust.panic.assert-macros] -- Later batch policy protects earlier results in every envelope field.
             assert!(encoded.contains("<pi-secret:redacted>")); // ubs:ignore[rust.panic.assert-macros] -- Privacy projection retains usable completed output.

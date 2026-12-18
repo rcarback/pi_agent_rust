@@ -1218,6 +1218,87 @@ fn e2e_cli_fetch_models_is_a_standalone_stdout_command() {
     );
 }
 
+#[test]
+fn e2e_cli_gemini_catalog_filters_models_and_rejects_partial_replacement() {
+    let harness = CliTestHarness::new("e2e_cli_gemini_catalog");
+    let server = harness.harness.start_mock_http_server();
+    let agent_dir = PathBuf::from(&harness.env["PI_CODING_AGENT_DIR"]);
+    fs::create_dir_all(&agent_dir).expect("create isolated agent directory");
+    let route =
+        json!({"api":"google-generative-ai","baseUrl":format!("{}/v1beta", server.base_url())});
+    let settings = agent_dir.join("models.json");
+    fs::write(&settings, json!({"providers":{"google":route}}).to_string())
+        .expect("configure Gemini route");
+    let first = json!({"models":[
+        {"name":"models/text-embedding","supportedGenerationMethods":["embedContent"]},
+        {"name":"models/unspecified"},
+        {"name":"models/gemini-z","supportedGenerationMethods":["countTokens","generateContent"]}
+    ],"nextPageToken":"next/+&="});
+    server.add_route(
+        "GET",
+        "/v1beta/models?pageSize=1000",
+        MockHttpResponse::json(200, &first),
+    );
+    let last = json!({"models":[{"name":"models/gemini-a","supportedGenerationMethods":["generateContent"]}]});
+    server.add_route_queue(
+        "GET",
+        "/v1beta/models?pageSize=1000&pageToken=next%2F%2B%26%3D",
+        vec![
+            MockHttpResponse::json(200, &last),
+            MockHttpResponse::json(200, &first),
+        ],
+    );
+    let args = [
+        "--fetch-models",
+        "gemini",
+        "--refresh-models",
+        "--persist-models",
+        "--api-key",
+        "fixture-runtime",
+    ];
+    let ok = harness.run(&args);
+    assert_exit_code(&harness.harness, &ok, 0);
+    assert_eq!(ok.stdout, "gemini-a\ngemini-z\n");
+    let saved_path = agent_dir.join("models.fetched.json");
+    let saved = fs::read_to_string(&saved_path).expect("complete generated catalog");
+    assert!(!saved.contains("fixture-runtime"));
+
+    let mut overridden = route;
+    overridden["headers"] = json!({"Authorization":"Bearer route-owned"});
+    fs::write(
+        &settings,
+        json!({"providers":{"google":overridden}}).to_string(),
+    )
+    .expect("configure route auth");
+    let bad = harness.run(&args);
+    assert_ne!(bad.exit_code, 0);
+    assert_contains(
+        &harness.harness,
+        &bad.stderr,
+        "repeated a pagination cursor",
+    );
+    assert!(bad.stdout.is_empty());
+    assert_eq!(fs::read_to_string(saved_path).unwrap(), saved);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4);
+    for (index, request) in requests.iter().enumerate() {
+        let header = |name: &str| {
+            request
+                .headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        };
+        if index < 2 {
+            assert_eq!(header("x-goog-api-key"), Some("fixture-runtime"));
+            assert_eq!(header("Authorization"), None);
+        } else {
+            assert_eq!(header("Authorization"), Some("Bearer route-owned"));
+            assert_eq!(header("x-goog-api-key"), None);
+        }
+    }
+}
+
 /// Drain one HTTP request's headers off a catalog fixture socket, patiently.
 ///
 /// The three catalog fixtures below each had their own copy of this loop with a
@@ -1256,6 +1337,87 @@ fn read_catalog_request_headers(stream: &mut std::net::TcpStream) -> Vec<u8> {
         }
     }
     request
+}
+
+#[test]
+fn e2e_cli_fetch_anthropic_models_paginates_and_preserves_last_complete_catalog() {
+    let harness = CliTestHarness::new("e2e_cli_fetch_anthropic_models");
+    let server = harness.harness.start_mock_http_server();
+    let agent_dir = PathBuf::from(&harness.env["PI_CODING_AGENT_DIR"]);
+    fs::create_dir_all(&agent_dir).expect("create isolated agent directory");
+    fs::write(
+        agent_dir.join("models.json"),
+        json!({"providers": {"anthropic": {"baseUrl": format!("{}/v1/messages", server.base_url())}}}).to_string(),
+    ).expect("configure loopback Anthropic endpoint");
+    let first_page =
+        json!({"data":[{"id":"claude/fixture-z"}],"last_id":"claude/fixture-z","has_more":true});
+    let next_page =
+        json!({"data":[{"id":"claude-fixture-a"}],"last_id":"claude-fixture-a","has_more":false});
+    server.add_route(
+        "GET",
+        "/v1/models?limit=1000",
+        MockHttpResponse::json(200, &first_page),
+    );
+    server.add_route_queue(
+        "GET",
+        "/v1/models?limit=1000&after_id=claude%2Ffixture-z",
+        vec![
+            MockHttpResponse::json(200, &next_page),
+            MockHttpResponse::json(200, &first_page),
+        ],
+    );
+    let fetch = [
+        "--fetch-models",
+        "anthropic",
+        "--refresh-models",
+        "--persist-models",
+        "--api-key",
+    ];
+    let mut args = fetch.to_vec();
+    args.push("sk-ant-api-fixture");
+    let first = harness.run(&args);
+    assert_exit_code(&harness.harness, &first, 0);
+    assert_eq!(first.stdout, "claude-fixture-a\nclaude/fixture-z\n");
+    let catalog_path = agent_dir.join("models.fetched.json");
+    let saved = fs::read_to_string(&catalog_path).expect("read complete persisted catalog");
+    assert!(saved.contains("claude-fixture-a") && saved.contains("claude/fixture-z"));
+    assert!(!saved.contains("sk-ant-api-fixture"));
+
+    let mut args = fetch.to_vec();
+    args.push("sk-ant-oat-fixture");
+    let failed = harness.run(&args);
+    assert_ne!(failed.exit_code, 0);
+    assert!(failed.stdout.is_empty());
+    assert_contains(
+        &harness.harness,
+        &failed.stderr,
+        "repeated a pagination cursor",
+    );
+    assert_eq!(
+        fs::read_to_string(catalog_path).expect("read retained catalog"),
+        saved
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4);
+    for (index, request) in requests.iter().enumerate() {
+        let header = |name: &str| {
+            request
+                .headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(header("anthropic-version"), Some("2023-06-01"));
+        if index < 2 {
+            assert_eq!(header("x-api-key"), Some("sk-ant-api-fixture"));
+            assert_eq!(header("authorization"), None);
+        } else {
+            assert_eq!(header("authorization"), Some("Bearer sk-ant-oat-fixture"));
+            assert_eq!(header("x-api-key"), None);
+            assert!(header("anthropic-beta").is_some());
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -6922,7 +7084,7 @@ fn e2e_cli_native_tasks_collect_background_work_within_their_original_deadline()
                     build_anthropic_tool_use_chunks(
                         "bash",
                         &json!({
-                            "command":"printf '%s' $$ > delegated-job.pid; while [ ! -e release-delegated-job ]; do sleep 0.02; done; printf 'DELEGATED_JOB_FINISHED\\n'",
+                            "command":"printf '%s' $$ > delegated-job.pid.tmp && mv delegated-job.pid.tmp delegated-job.pid; while [ ! -e release-delegated-job ]; do sleep 0.02; done; printf 'DELEGATED_JOB_FINISHED\\n'",
                             "timeout":0
                         }),
                     ),
@@ -6999,7 +7161,20 @@ fn e2e_cli_native_tasks_collect_background_work_within_their_original_deadline()
                     }) {
                         continue;
                     }
-                    let pid = fs::read_to_string(&observed_job_pid).expect("job really started");
+                    let pid_deadline = Instant::now() + Duration::from_secs(2);
+                    let pid = loop {
+                        if let Ok(pid) = fs::read_to_string(&observed_job_pid)
+                            && !pid.trim().is_empty()
+                        {
+                            break pid;
+                        }
+                        assert!(
+                            Instant::now() < pid_deadline,
+                            "job really started: {} not written within 2s",
+                            observed_job_pid.display()
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    };
                     let stat = fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
                         .expect("background command remains alive while child is idle");
                     let fields: Vec<_> = stat

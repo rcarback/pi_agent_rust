@@ -341,6 +341,235 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_queue_fetch_drops_a_stalled_source_and_retains_earlier_deliveries() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for follow_up in [false, true] {
+                for explicit_abort in [false, true] {
+                    let calls = StdArc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let mut agent = Agent::new(
+                        Arc::new(CountingStopProvider { stream_calls: Arc::clone(&calls) }),
+                        ToolRegistry::from_tools(Vec::new()),
+                        AgentConfig::default(),
+                    );
+                    let owner = AgentCx::for_testing();
+                    let (abort, signal) = AbortHandle::new();
+                    let (release, wait) = futures::channel::oneshot::channel::<()>();
+                    let wait = StdTestMutex::new(Some(wait));
+                    let fetch_owner = owner.clone();
+                    let ready: MessageFetcher =
+                        Arc::new(|| Box::pin(async { vec![queued_user_message("accepted")] }));
+                    let stalled: MessageFetcher = Arc::new(move || {
+                        let wait = wait.lock().unwrap().take().expect("only one fetch");
+                        let abort = abort.clone();
+                        let owner = fetch_owner.clone();
+                        Box::pin(async move {
+                            if explicit_abort {
+                                abort.abort();
+                            } else {
+                                owner.set_cancel_requested(true);
+                            }
+                            let _ = wait.await;
+                            Vec::new()
+                        })
+                    });
+                    let later: MessageFetcher =
+                        Arc::new(|| panic!("a cancelled turn started another queue source"));
+                    for source in [ready, stalled, later] {
+                        if follow_up {
+                            agent.register_message_fetchers(None, Some(source));
+                        } else {
+                            agent.register_message_fetchers(Some(source), None);
+                        }
+                    }
+                    let result = asupersync::time::timeout(
+                        asupersync::time::wall_now(),
+                        Duration::from_secs(5),
+                        owner.with_current(agent.run_loop_inner(
+                            Vec::new(), false, None, Arc::new(|_| {}), Some(signal),
+                        )),
+                    )
+                    .await
+                    .expect("source must release the cancelled turn")
+                    .expect("aborted assistant");
+                    assert_eq!(result.stop_reason, StopReason::Aborted);
+                    assert!(release.send(()).is_err(), "source future was dropped");
+                    assert_eq!(calls.load(Ordering::SeqCst), usize::from(follow_up));
+                    assert_eq!(agent.queued_message_count(), 1);
+                    let batch = if follow_up {
+                        agent.take_queued_follow_up_batch().await
+                    } else {
+                        agent.take_queued_steering_batch()
+                    };
+                    assert_eq!(batch.len(), 1);
+                    assert_eq!(batch[0].keyword_scan_source(), Some("accepted"));
+                    assert_eq!(agent.queued_message_count(), 0);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn aborted_terminal_drain_preserves_the_provider_failure_and_ends_the_turn() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let mut partial = assistant_message("partial response");
+            partial.error_message = Some("provider failed".to_string());
+            let provider = Arc::new(TerminalBatchProvider {
+                events: vec![StreamEvent::Error { reason: StopReason::Error, error: partial }],
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let mut agent = Agent::new(
+                provider,
+                ToolRegistry::from_tools(Vec::new()),
+                AgentConfig::default(),
+            );
+            let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let observed = Arc::clone(&fetches);
+            agent.register_message_fetchers(
+                Some(Arc::new(move || {
+                    let initial = observed.fetch_add(1, Ordering::SeqCst) == 0;
+                    Box::pin(async move {
+                        if initial { Vec::new() } else { futures::future::pending().await }
+                    })
+                })),
+                None,
+            );
+            let (abort, signal) = AbortHandle::new();
+            let ended = Arc::new(AtomicBool::new(false));
+            let saw_end = Arc::clone(&ended);
+            let result = asupersync::time::timeout(
+                asupersync::time::wall_now(),
+                Duration::from_secs(5),
+                agent.run_with_message_with_abort(user_message("start"), Some(signal), move |event| {
+                    match event {
+                        AgentEvent::MessageEnd { message: Message::Assistant(_) } => abort.abort(),
+                        AgentEvent::AgentEnd { .. } => saw_end.store(true, Ordering::SeqCst),
+                        _ => {}
+                    }
+                }),
+            )
+            .await
+            .expect("cancelled terminal drain must finish")
+            .unwrap();
+            assert_eq!(result.stop_reason, StopReason::Error);
+            assert_eq!(result.error_message.as_deref(), Some("provider failed"));
+            assert_eq!(fetches.load(Ordering::SeqCst), 1);
+            assert!(ended.load(Ordering::SeqCst));
+        });
+    }
+
+    #[test]
+    fn cancelled_initial_follow_up_does_not_open_a_turn_or_lose_accepted_input() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for completed in [false, true] {
+                let mut agent = Agent::new(
+                    Arc::new(SilentProvider),
+                    ToolRegistry::from_tools(Vec::new()),
+                    AgentConfig::default(),
+                );
+                agent.queue_follow_up(user_message("previously staged"));
+                agent.set_queue_modes(QueueMode::All, QueueMode::All);
+                let (abort, signal) = AbortHandle::new();
+                agent.register_initial_follow_up_fetcher(Arc::new(move || {
+                    let abort = abort.clone();
+                    Box::pin(async move {
+                        abort.abort();
+                        if completed {
+                            vec![queued_user_message("just accepted")]
+                        } else {
+                            futures::future::pending().await
+                        }
+                    })
+                }));
+                let result = asupersync::time::timeout(
+                    asupersync::time::wall_now(),
+                    Duration::from_secs(5),
+                    agent.run_loop_inner(
+                        Vec::new(),
+                        true,
+                        Some(Box::new(|| panic!("cancelled continuation became ready"))),
+                        Arc::new(|_| panic!("cancelled continuation emitted a lifecycle event")),
+                        Some(signal),
+                    ),
+                )
+                .await
+                .expect("owning source must release the cancelled continuation");
+                assert!(matches!(result, Err(Error::Aborted)));
+                assert!(agent.messages().is_empty());
+                let batch = agent.take_queued_follow_up_batch().await;
+                assert_eq!(batch.len(), 1 + usize::from(completed));
+                assert_eq!(batch[0].keyword_scan_source(), Some("previously staged"));
+                if completed {
+                    assert_eq!(batch[1].keyword_scan_source(), Some("just accepted"));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn stalled_job_owner_releases_a_cancelled_or_expired_wake_and_its_notice_can_resume() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for cause in ["explicit", "owner", "deadline"] {
+                let saved = Session::in_memory();
+                let session_id = saved.header.id.clone();
+                let provider = CapturingProvider::new("test-api");
+                let calls = provider.calls();
+                let agent = Agent::new(
+                    Arc::new(provider),
+                    ToolRegistry::from_tools(Vec::new()),
+                    AgentConfig::default(),
+                );
+                let mut session = AgentSession::new(
+                    agent, Arc::new(Mutex::new(saved)), false, ResolvedCompactionSettings::default(),
+                );
+                let scope = session.agent.job_session_scope.clone();
+                let (release, wait) = futures::channel::oneshot::channel::<()>();
+                let wait = StdTestMutex::new(Some(wait));
+                scope.bind(Arc::new(move || {
+                    let wait = wait.lock().unwrap().take().expect("one owner lookup");
+                    Box::pin(async move {
+                        let _ = wait.await;
+                        None
+                    })
+                }));
+                crate::jobs::push_completion_notice(&session_id, "result to resume").unwrap();
+                let owner = AgentCx::for_testing();
+                let (abort, signal) = AbortHandle::new();
+                let budget = (cause == "deadline").then_some(Duration::from_millis(150));
+                let mut wake = Box::pin(owner.with_current(
+                    session.run_pending_job_follow_up_with_abort(budget, Some(signal), |_| {}),
+                ));
+                assert!(futures::poll!(wake.as_mut()).is_pending());
+                match cause {
+                    "explicit" => abort.abort(),
+                    "owner" => owner.set_cancel_requested(true),
+                    _ => {}
+                }
+                let result = asupersync::time::timeout(
+                    asupersync::time::wall_now(),
+                    Duration::from_secs(5),
+                    wake,
+                )
+                .await
+                .expect("stalled lookup must finish");
+                assert!(matches!(result, Err(Error::Aborted)), "{cause}");
+                assert!(release.send(()).is_err(), "resolver was dropped");
+                assert!(!session.agent.message_queue.has_job_follow_up());
+                assert!(calls.lock().unwrap().is_empty());
+                scope.bind(Arc::new(move || Box::pin(futures::future::ready(Some(session_id.clone())))));
+                session.run_pending_job_follow_up_with_abort(None, None, |_| {}).await.unwrap();
+                let captured = calls.lock().unwrap();
+                assert_eq!(captured.len(), 1);
+                assert_eq!(captured[0].messages.len(), 1);
+                assert_user_text(&captured[0].messages[0], "result to resume");
+            }
+        });
+    }
+
+    #[test]
     fn idle_job_wake_refuses_empty_cancelled_and_expired_admission() {
         let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
         runtime.block_on(async {
@@ -554,6 +783,8 @@ mod tests {
             .expect("runtime build");
 
         runtime.block_on(async {
+            let owner = crate::agent_cx::AgentCx::for_current_or_request();
+            let cancellation = TurnCancellation::for_owner(&owner);
             let first_session = Session::in_memory();
             let first_id = first_session.header.id.clone();
             let second_id = format!("session-b-{}", uuid::Uuid::new_v4().simple());
@@ -576,7 +807,7 @@ mod tests {
                 .expect("second notice");
             agent_session
                 .agent
-                .fetch_additive_follow_up_messages()
+                .fetch_additive_follow_up_messages(cancellation)
                 .await;
             assert!(
                 agent_session.agent.has_staged_follow_up(),
@@ -598,7 +829,7 @@ mod tests {
             );
             agent_session
                 .agent
-                .fetch_additive_follow_up_messages()
+                .fetch_additive_follow_up_messages(cancellation)
                 .await;
             let second_delivery = agent_session
                 .agent
@@ -623,7 +854,7 @@ mod tests {
             }
             agent_session
                 .agent
-                .fetch_additive_follow_up_messages()
+                .fetch_additive_follow_up_messages(cancellation)
                 .await;
             let restored_first_delivery = agent_session
                 .agent
@@ -858,6 +1089,8 @@ mod tests {
             .expect("runtime build");
 
         runtime.block_on(async {
+            let owner = crate::agent_cx::AgentCx::for_current_or_request();
+            let cancellation = TurnCancellation::for_owner(&owner);
             let session_state = Session::in_memory();
             let session_id = session_state.header.id.clone();
             let session = Arc::new(Mutex::new(session_state));
@@ -887,7 +1120,7 @@ mod tests {
                 .expect("job notice");
             agent_session
                 .agent
-                .fetch_additive_follow_up_messages()
+                .fetch_additive_follow_up_messages(cancellation)
                 .await;
             let deliveries = agent_session.agent.message_queue.pop_follow_up();
             assert_eq!(deliveries.len(), MAX_FOLLOW_UP_QUEUE_SIZE + 1);
@@ -908,6 +1141,8 @@ mod tests {
             .expect("runtime build");
 
         runtime.block_on(async {
+            let owner = crate::agent_cx::AgentCx::for_current_or_request();
+            let cancellation = TurnCancellation::for_owner(&owner);
             let session_state = Session::in_memory();
             let session_id = session_state.header.id.clone();
             let session = Arc::new(Mutex::new(session_state));
@@ -931,7 +1166,7 @@ mod tests {
 
             crate::jobs::push_completion_notice(&session_id, "non-starved-job-notice")
                 .expect("job notice");
-            assert!(agent_session.agent.stage_follow_up_messages().await);
+            assert!(agent_session.agent.stage_follow_up_messages(cancellation).await);
             let deliveries = agent_session.agent.message_queue.pop_follow_up();
             assert_eq!(deliveries.len(), 2);
             assert_user_text(deliveries[0].message(), "owning-follow-up");
@@ -947,6 +1182,8 @@ mod tests {
             .expect("runtime build");
 
         runtime.block_on(async {
+            let owner = crate::agent_cx::AgentCx::for_current_or_request();
+            let cancellation = TurnCancellation::for_owner(&owner);
             let session_state = Session::in_memory();
             let session_id = session_state.header.id.clone();
             let session = Arc::new(Mutex::new(session_state));
@@ -968,7 +1205,7 @@ mod tests {
                     .expect("job notice");
                 }
 
-                assert!(agent_session.agent.stage_follow_up_messages().await);
+                assert!(agent_session.agent.stage_follow_up_messages(cancellation).await);
                 let staged_jobs = agent_session
                     .agent
                     .message_queue
@@ -1045,14 +1282,26 @@ mod tests {
 
     #[derive(Debug)]
     struct CapturingProvider {
+        provider_name: &'static str,
         api: &'static str,
+        model_id: &'static str,
         calls: StdArc<StdTestMutex<Vec<CapturedProviderContext>>>,
     }
 
     impl CapturingProvider {
         fn new(api: &'static str) -> Self {
+            Self::new_with_identity("capturing-provider", api, "capture-model")
+        }
+
+        fn new_with_identity(
+            provider_name: &'static str,
+            api: &'static str,
+            model_id: &'static str,
+        ) -> Self {
             Self {
+                provider_name,
                 api,
+                model_id,
                 calls: StdArc::new(StdTestMutex::new(Vec::new())),
             }
         }
@@ -1063,10 +1312,9 @@ mod tests {
     }
 
     #[async_trait]
-    #[allow(clippy::unnecessary_literal_bound)]
     impl Provider for CapturingProvider {
         fn name(&self) -> &str {
-            "capturing-provider"
+            self.provider_name
         }
 
         fn api(&self) -> &str {
@@ -1074,7 +1322,7 @@ mod tests {
         }
 
         fn model_id(&self) -> &str {
-            "capture-model"
+            self.model_id
         }
 
         async fn stream(
@@ -1313,6 +1561,379 @@ mod tests {
             arguments: json!({"path": path, "content": content}),
             thought_signature: Some("provider-call-signature".to_string()),
         }
+    }
+
+    struct PendingNativeTool {
+        started: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    #[allow(clippy::unnecessary_literal_bound)]
+    impl crate::tools::Tool for PendingNativeTool {
+        fn name(&self) -> &str {
+            "pending_native_tool"
+        }
+
+        fn label(&self) -> &str {
+            "Pending native tool"
+        }
+
+        fn description(&self) -> &str {
+            "Wait until the owning native turn is cancelled or dropped"
+        }
+
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effects(&self) -> crate::tools::ToolEffects {
+            crate::tools::ToolEffects::read()
+        }
+
+        async fn execute(
+            &self,
+            _id: &str,
+            _input: Value,
+            _update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+        ) -> Result<ToolOutput> {
+            self.started.store(true, Ordering::SeqCst);
+            futures::future::pending().await
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum NativeEffectEntry {
+        Text,
+        Content,
+        Continue,
+        Custom,
+    }
+
+    async fn run_native_effect_turn(
+        session: &mut AgentSession,
+        entry: NativeEffectEntry,
+        abort: Option<AbortSignal>,
+        on_event: AgentEventHandler,
+    ) -> Result<AssistantMessage> {
+        match entry {
+            NativeEffectEntry::Text => {
+                session
+                    .run_text_with_abort("Write the file".to_string(), abort, move |event| {
+                        on_event(event);
+                    })
+                    .await
+            }
+            NativeEffectEntry::Content => {
+                session
+                    .run_with_content_with_abort(
+                        vec![ContentBlock::Text(TextContent::new("Write the file"))],
+                        abort,
+                        move |event| on_event(event),
+                    )
+                    .await
+            }
+            NativeEffectEntry::Continue => {
+                session
+                    .run_continue_with_abort(abort, move |event| on_event(event))
+                    .await
+            }
+            NativeEffectEntry::Custom => {
+                session
+                    .run_custom_message_with_abort(
+                        Message::Custom(CustomMessage {
+                            content: "Write the file".to_string(),
+                            custom_type: "native-drop-test".to_string(),
+                            display: true,
+                            details: None,
+                            timestamp: 0,
+                        }),
+                        abort,
+                        move |event| on_event(event),
+                    )
+                    .await
+            }
+        }
+    }
+
+    fn native_effect_session(
+        cwd: &Path,
+        save_enabled: bool,
+    ) -> (AgentSession, Arc<TerminalBatchProvider>, Arc<AtomicBool>) {
+        let started = Arc::new(AtomicBool::new(false));
+        let mut tools = ToolRegistry::new(&["write"], cwd, None);
+        tools.push(Box::new(PendingNativeTool {
+            started: Arc::clone(&started),
+        }));
+        let provider = prewalk_batch_provider(vec![
+            batch_write_call("completed-write", "native-effect.txt", "kept"),
+            ToolCall {
+                id: "pending-tool".to_string(),
+                name: "pending_native_tool".to_string(),
+                arguments: json!({}),
+                thought_signature: None,
+            },
+        ]);
+        let mut saved = if save_enabled {
+            Session::create_with_dir(Some(cwd.join("sessions")))
+        } else {
+            Session::in_memory()
+        };
+        saved.append_model_message(user_message("Existing request"));
+        let session = AgentSession::new(
+            Agent::new(provider.clone(), tools, AgentConfig::default()),
+            Arc::new(Mutex::new(saved)),
+            save_enabled,
+            ResolvedCompactionSettings {
+                enabled: false,
+                ..ResolvedCompactionSettings::default()
+            },
+        );
+        (session, provider, started)
+    }
+
+    async fn wait_for_pending_native_tool(
+        mut run: Pin<&mut impl std::future::Future<Output = Result<AssistantMessage>>>,
+        started: &AtomicBool,
+    ) {
+        asupersync::time::timeout(
+            asupersync::time::wall_now(),
+            Duration::from_secs(10),
+            futures::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(run.as_mut(), cx).is_pending());
+                if started.load(Ordering::SeqCst) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            }),
+        )
+        .await
+        .expect("the real write must finish before the second tool waits");
+    }
+
+    #[test]
+    fn dropped_native_tool_batches_fence_every_entry_before_history_replacement() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let entries = [
+                NativeEffectEntry::Text,
+                NativeEffectEntry::Content,
+                NativeEffectEntry::Continue,
+                NativeEffectEntry::Custom,
+            ];
+            for save_enabled in [false, true] {
+                for entry in entries {
+                    let temp = tempfile::tempdir().expect("workspace");
+                    let (mut session, provider, started) =
+                        native_effect_session(temp.path(), save_enabled);
+                    let mut run = Box::pin(run_native_effect_turn(
+                        &mut session,
+                        entry,
+                        None,
+                        Arc::new(|_| {}),
+                    ));
+                    wait_for_pending_native_tool(run.as_mut(), &started).await;
+                    assert_eq!(
+                        std::fs::read_to_string(temp.path().join("native-effect.txt")).unwrap(),
+                        "kept"
+                    );
+                    drop(run);
+                    assert!(session.agent.messages().iter().any(|message| matches!(
+                        message,
+                        Message::ToolResult(result) if result.tool_call_id == "completed-write"
+                    )));
+                    {
+                        let cx = AgentCx::for_current_or_request();
+                        let saved = session.session.lock(cx.cx()).await.unwrap();
+                        assert!(
+                            saved
+                                .to_messages_for_current_path()
+                                .iter()
+                                .all(|message| !matches!(message, Message::ToolResult(_)))
+                        );
+                    }
+                    let live = serde_json::to_value(session.agent.messages()).unwrap();
+                    for next in entries {
+                        let error =
+                            run_native_effect_turn(&mut session, next, None, Arc::new(|_| {}))
+                                .await
+                                .expect_err("an abandoned effect must fence native re-entry");
+                        assert!(
+                            error.is_session_persistence(),
+                            "{entry:?} -> {next:?}: {error}"
+                        );
+                        assert!(
+                            error
+                                .to_string()
+                                .contains("PI_NATIVE_TOOL_TURN_INTERRUPTED")
+                        );
+                        assert_eq!(
+                            serde_json::to_value(session.agent.messages()).unwrap(),
+                            live
+                        );
+                    }
+                    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+                }
+            }
+        });
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)] // Exact quarters verify settlement after admission is fenced.
+    fn dropped_native_tool_turn_fences_retained_accounts_but_settles_owned_bills() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for separate_failure in [false, true] {
+                let temp = tempfile::tempdir().expect("workspace");
+                let (mut session, _, started) = native_effect_session(temp.path(), false);
+                let retained = crate::cost::CostBudget::new(None, Some(5.0), 0.0).unwrap();
+                let mut inflight = retained.start_attempt().unwrap();
+                session.agent.set_cost_budget(Some(retained.clone()));
+                let admission = session.provider_admission_gate();
+                let mut run = Box::pin(run_native_effect_turn(
+                    &mut session,
+                    NativeEffectEntry::Text,
+                    None,
+                    Arc::new(|_| {}),
+                ));
+                wait_for_pending_native_tool(run.as_mut(), &started).await;
+                retained
+                    .admit()
+                    .expect("active tools must not quarantine their account");
+                if separate_failure {
+                    admission.block("a separate transition failed".to_string());
+                }
+                drop(run);
+                assert!(
+                    admission
+                        .ensure_allowed()
+                        .unwrap_err()
+                        .is_session_persistence()
+                );
+                if separate_failure {
+                    assert_eq!(
+                        admission.reason().as_deref(),
+                        Some("a separate transition failed")
+                    );
+                }
+                assert!(matches!(retained.start_attempt(), Err(Error::Session(_))));
+                inflight
+                    .finish(0.75)
+                    .expect("an owned bill must still settle");
+                assert_eq!(retained.spent(), 0.75);
+                assert_eq!(
+                    std::fs::read_to_string(temp.path().join("native-effect.txt")).unwrap(),
+                    "kept"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn awaited_native_tool_abort_persists_results_and_allows_reentry() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for (save_enabled, coalesced_budget) in [(false, false), (true, false), (true, true)] {
+                let temp = tempfile::tempdir().expect("workspace");
+                let (mut session, provider, started) =
+                    native_effect_session(temp.path(), save_enabled);
+                if coalesced_budget {
+                    session.agent.set_cost_budget(Some(
+                        crate::cost::CostBudget::new(None, Some(10.0), 0.0).expect("cost budget"),
+                    ));
+                    session
+                        .session
+                        .try_lock()
+                        .unwrap()
+                        .set_autosave_durability_mode(
+                            crate::session::AutosaveDurabilityMode::Throughput,
+                        );
+                }
+                let (handle, signal) = AbortHandle::new();
+                let mut run = Box::pin(run_native_effect_turn(
+                    &mut session,
+                    if coalesced_budget {
+                        NativeEffectEntry::Continue
+                    } else {
+                        NativeEffectEntry::Text
+                    },
+                    Some(signal),
+                    Arc::new(|_| {}),
+                ));
+                wait_for_pending_native_tool(run.as_mut(), &started).await;
+                handle.abort();
+                assert_eq!(run.await.unwrap().stop_reason, StopReason::Aborted);
+                session.ensure_provider_reentry_allowed().unwrap();
+                {
+                    let cx = AgentCx::for_current_or_request();
+                    let saved = session.session.lock(cx.cx()).await.unwrap();
+                    let messages = saved.to_messages_for_current_path();
+                    assert!(messages.iter().any(|message| matches!(
+                        message,
+                        Message::ToolResult(result)
+                            if result.tool_call_id == "completed-write" && !result.is_error
+                    )));
+                    assert!(messages.iter().any(|message| matches!(
+                        message,
+                        Message::ToolResult(result)
+                            if result.tool_call_id == "pending-tool" && result.is_error
+                    )));
+                    if coalesced_budget {
+                        let path = saved.path.clone().expect("saved cost-bearing session");
+                        drop(saved);
+                        let reopened = Session::open(path.to_string_lossy().as_ref())
+                            .await
+                            .expect("reopen immediately after abort");
+                        assert_eq!(
+                            serde_json::to_value(reopened.to_messages_for_current_path()).unwrap(),
+                            serde_json::to_value(messages).unwrap(),
+                            "an admitted aborted continuation still needs its final manual flush"
+                        );
+                    }
+                }
+                session
+                    .run_text("Continue".to_string(), |_| {})
+                    .await
+                    .unwrap();
+                assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+                assert_eq!(
+                    std::fs::read_to_string(temp.path().join("native-effect.txt")).unwrap(),
+                    "kept"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn panicking_native_tool_start_callback_cannot_leave_admission_open() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let temp = tempfile::tempdir().expect("workspace");
+            let (mut session, provider, _) = native_effect_session(temp.path(), false);
+            let result = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
+                run_native_effect_turn(
+                    &mut session,
+                    NativeEffectEntry::Text,
+                    None,
+                    Arc::new(|event| {
+                        if matches!(event, AgentEvent::ToolExecutionStart { .. }) {
+                            panic!("host callback failed before tool dispatch");
+                        }
+                    }),
+                ),
+            ))
+            .await;
+            assert!(result.is_err());
+            let error = session.ensure_provider_reentry_allowed().unwrap_err();
+            assert!(error.is_session_persistence());
+            assert!(
+                error
+                    .to_string()
+                    .contains("PI_NATIVE_TOOL_TURN_INTERRUPTED")
+            );
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+            assert!(!temp.path().join("native-effect.txt").exists());
+        });
     }
 
     struct RuleScriptProvider {
@@ -1656,6 +2277,205 @@ mod tests {
                 ),
                 "{history:?}"
             ); // ubs:ignore[rust.panic.assert-macros] -- test assertion
+            session
+                .ensure_provider_reentry_allowed()
+                .expect("a completed checkpoint leaves no unpersisted tool effects");
+            let provider =
+                CapturingProvider::new_with_identity("stall-fixture", "test-api", "test-model");
+            let captured = provider.calls();
+            session.agent.set_provider(Arc::new(provider));
+            session
+                .run_continue_with_abort(None, |_| {})
+                .await
+                .expect("dropping a later provider request must preserve native reuse");
+            let captured = captured.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            assert!(captured[0].messages.iter().any(|message| matches!(
+                message,
+                Message::ToolResult(result) if result.tool_call_id == "checkpointed"
+            )));
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn failed_mid_run_checkpoint_stops_new_work_without_duplicating_retained_results() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for mode in [
+                crate::session::AutosaveDurabilityMode::Strict,
+                crate::session::AutosaveDurabilityMode::Balanced,
+            ] {
+                for repair_before_final_save in [false, true] {
+                    let temp = tempfile::tempdir().expect("workspace");
+                    let blocked = temp.path().join("directory-not-session.jsonl");
+                    std::fs::create_dir(&blocked).expect("persistence fault target");
+                    let mut first = assistant_message("Write the first file.");
+                    first.content.push(ContentBlock::ToolCall(batch_write_call(
+                        "checkpointed",
+                        "first.txt",
+                        "kept",
+                    )));
+                    let mut second = assistant_message("Write another file.");
+                    second.content.push(ContentBlock::ToolCall(batch_write_call(
+                        "must-not-run",
+                        "later.txt",
+                        "must not be written",
+                    )));
+                    let provider = Arc::new(RuleScriptProvider::new(vec![
+                        vec![StreamEvent::Done {
+                            reason: StopReason::ToolUse,
+                            message: first,
+                        }],
+                        vec![StreamEvent::Done {
+                            reason: StopReason::ToolUse,
+                            message: second,
+                        }],
+                        rule_done("Finished."),
+                    ]));
+                    // No cost account: persistence itself must stop the loop,
+                    // independently of the optional billing-admission fence.
+                    let mut agent = Agent::new(
+                        provider.clone(),
+                        ToolRegistry::new(&["write"], temp.path(), None),
+                        AgentConfig::default(),
+                    );
+                    let steering_ready = Arc::new(AtomicBool::new(false));
+                    let fetch_ready = Arc::clone(&steering_ready);
+                    agent.register_message_fetchers(
+                        Some(Arc::new(move || {
+                            let ready = fetch_ready.swap(false, Ordering::SeqCst);
+                            Box::pin(async move {
+                                if ready {
+                                    vec![queued_user_message("Accepted steering")]
+                                } else {
+                                    Vec::new()
+                                }
+                            })
+                        })),
+                        None,
+                    );
+                    let mut saved_session =
+                        Session::create_with_dir(Some(temp.path().join("sessions")));
+                    saved_session.set_autosave_durability_mode(mode);
+                    let saved = Arc::new(Mutex::new(saved_session));
+                    let mut session = AgentSession::new(
+                        agent,
+                        Arc::clone(&saved),
+                        true,
+                        ResolvedCompactionSettings {
+                            enabled: false,
+                            ..ResolvedCompactionSettings::default()
+                        },
+                    );
+                    let original = Arc::new(StdMutex::new(None::<std::path::PathBuf>));
+                    let captured_original = Arc::clone(&original);
+                    let captured_saved = Arc::clone(&saved);
+                    let events = Arc::new(StdMutex::new(Vec::new()));
+                    let captured_events = Arc::clone(&events);
+                    let result = session
+                        .run_text_with_abort("Write the files".to_string(), None, move |event| {
+                            if matches!(&event, AgentEvent::TurnEnd { .. }) {
+                                let mut original = captured_original.lock().unwrap();
+                                if original.is_none() {
+                                    let mut saved = captured_saved.try_lock().unwrap();
+                                    *original = Some(saved.path.clone().expect("saved prompt"));
+                                    saved.path = Some(blocked.clone());
+                                    steering_ready.store(true, Ordering::SeqCst);
+                                }
+                            }
+                            if repair_before_final_save
+                                && matches!(&event, AgentEvent::AgentEnd { .. })
+                            {
+                                captured_saved.try_lock().unwrap().path =
+                                    captured_original.lock().unwrap().clone();
+                            }
+                            captured_events.lock().unwrap().push(event);
+                        })
+                        .await;
+                    assert!(
+                        result.as_ref().is_err_and(Error::is_session_persistence),
+                        "{mode:?}, repaired={repair_before_final_save}: {result:?}"
+                    );
+                    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+                    assert_eq!(provider.active_streams.load(Ordering::SeqCst), 0);
+                    assert_eq!(
+                        std::fs::read_to_string(temp.path().join("first.txt")).unwrap(),
+                        "kept"
+                    );
+                    assert!(!temp.path().join("later.txt").exists());
+                    let steering = session.agent.take_queued_steering_batch();
+                    assert_eq!(steering.len(), 1);
+                    let delivery = steering.into_iter().next().unwrap();
+                    assert_eq!(delivery.keyword_scan_source(), Some("Accepted steering"));
+                    assert_user_text(&delivery.into_message(), "Accepted steering");
+                    {
+                        let events = events.lock().unwrap();
+                        let ends = events
+                            .iter()
+                            .filter_map(|event| match event {
+                                AgentEvent::AgentEnd { error, .. } => Some(error),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        assert_eq!(ends.len(), 1);
+                        assert!(
+                            ends[0]
+                                .as_ref()
+                                .unwrap()
+                                .contains(Error::SESSION_PERSISTENCE_PREFIX)
+                        );
+                        assert_eq!(
+                            events
+                                .iter()
+                                .filter(|event| matches!(event, AgentEvent::TurnStart { .. }))
+                                .count(),
+                            1
+                        );
+                    }
+                    let path = original.lock().unwrap().clone().expect("fault injected");
+                    {
+                        let cx = AgentCx::for_request();
+                        let mut saved = saved.lock(cx.cx()).await.unwrap();
+                        saved.path = Some(path.clone());
+                        saved.save().await.expect("recover retained rows on disk");
+                    }
+                    let reopened = Session::open(path.to_string_lossy().as_ref())
+                        .await
+                        .unwrap();
+                    let history = reopened.to_messages_for_current_path();
+                    assert_eq!(
+                        history
+                            .iter()
+                            .filter(|message| matches!(message,
+                                Message::ToolResult(result) if result.tool_call_id == "checkpointed"
+                            ))
+                            .count(),
+                        1,
+                        "a failed checkpoint and final save must not duplicate a tool result"
+                    );
+                    assert_eq!(
+                        history
+                            .iter()
+                            .filter(|message| matches!(message, Message::Assistant(_)))
+                            .count(),
+                        1
+                    );
+                    for entry in [
+                        NativeEffectEntry::Text,
+                        NativeEffectEntry::Content,
+                        NativeEffectEntry::Continue,
+                        NativeEffectEntry::Custom,
+                    ] {
+                        let error =
+                            run_native_effect_turn(&mut session, entry, None, Arc::new(|_| {}))
+                                .await
+                                .expect_err("repairing the path must not clear admission");
+                        assert!(error.is_session_persistence());
+                    }
+                    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+                }
+            }
         });
     }
 
@@ -1797,6 +2617,154 @@ mod tests {
             std::fs::write(&file, "{ broken").expect("invalid replacement");
             assert!(agent.run("after invalid edit", |_| {}).await.is_err());
             assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn native_stream_rule_reload_errors_preserve_input_and_allow_continuation() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for save_enabled in [false, true] {
+                for entry in [
+                    NativeEffectEntry::Text,
+                    NativeEffectEntry::Content,
+                    NativeEffectEntry::Custom,
+                ] {
+                    let directory = tempfile::tempdir().expect("session directory");
+                    let (mut session, provider, _) = public_recovery_fixture(directory.path());
+                    session.save_enabled = save_enabled;
+                    session
+                        .session
+                        .try_lock()
+                        .expect("session")
+                        .set_autosave_durability_mode(
+                            crate::session::AutosaveDurabilityMode::Strict,
+                        );
+                    let global = directory.path().join("global");
+                    std::fs::create_dir_all(&global).expect("global directory");
+                    session
+                        .agent
+                        .set_stream_rule_source(crate::stream_rules::StreamRuleSource::new(
+                            directory.path().to_path_buf(),
+                            global.clone(),
+                            false,
+                        ))
+                        .expect("valid initial rule source");
+                    let before = session.agent.messages().to_vec();
+                    let file = global.join("stream-rules.json");
+                    std::fs::write(&file, "{ broken").expect("invalid rule replacement");
+                    let original_error = session
+                        .agent
+                        .stream_rule_source
+                        .as_ref()
+                        .expect("configured rule source")
+                        .load()
+                        .expect_err("malformed replacement must be refused")
+                        .to_string();
+
+                    let error =
+                        run_native_effect_turn(&mut session, entry, None, Arc::new(|_| {}))
+                            .await
+                            .expect_err("native finalization must return the rule error");
+                    assert_eq!(
+                        error.to_string(),
+                        original_error,
+                        "{entry:?}, {save_enabled}"
+                    );
+                    assert!(provider.calls().lock().expect("calls").is_empty());
+                    session
+                        .ensure_provider_reentry_allowed()
+                        .expect("configuration refusal is not uncertain persistence");
+                    assert!(session.agent.turn_checkpoint.is_none());
+                    assert_eq!(
+                        serde_json::to_value(session.agent.messages()).expect("live history"),
+                        serde_json::to_value(&before).expect("original history")
+                    );
+                    let (accepted, path) = {
+                        let stored = session.session.try_lock().expect("saved input");
+                        (stored.to_messages_for_current_path(), stored.path.clone())
+                    };
+                    assert_eq!(accepted.len(), before.len() + 1);
+                    assert_eq!(
+                        serde_json::to_value(&accepted[..before.len()]).expect("retained history"),
+                        serde_json::to_value(&before).expect("original history")
+                    );
+                    let prompt = accepted.last().expect("admitted prompt");
+                    match entry {
+                        NativeEffectEntry::Text => assert_user_text(prompt, "Write the file"),
+                        NativeEffectEntry::Content => assert!(matches!(
+                            prompt,
+                            Message::User(UserMessage {
+                                content: UserContent::Blocks(blocks),
+                                ..
+                            }) if matches!(blocks.as_slice(), [ContentBlock::Text(text)]
+                                if text.text == "Write the file")
+                        )),
+                        NativeEffectEntry::Custom => assert!(matches!(
+                            prompt,
+                            Message::Custom(custom) if custom.content == "Write the file"
+                        )),
+                        NativeEffectEntry::Continue => unreachable!("only initial entries"),
+                    }
+                    let prompt = serde_json::to_value(prompt).expect("admitted prompt");
+                    if save_enabled {
+                        let path = path.as_ref().expect("saved session path");
+                        let reopened = Session::open(path.to_string_lossy().as_ref())
+                            .await
+                            .expect("reopen after rule refusal");
+                        assert_eq!(
+                            serde_json::to_value(reopened.to_messages_for_current_path()).unwrap(),
+                            serde_json::to_value(&accepted).unwrap()
+                        );
+                    }
+
+                    std::fs::write(&file, r#"{"version":1,"rules":[]}"#)
+                        .expect("repair the configuration");
+                    session
+                        .run_continue_with_abort(None, |_| {})
+                        .await
+                        .expect("continue the already-admitted input after repairing rules");
+                    {
+                        let calls = provider.calls();
+                        let calls = calls.lock().expect("calls");
+                        assert_eq!(calls.len(), 1);
+                        assert_eq!(
+                            calls[0]
+                                .messages
+                                .iter()
+                                .filter(|message| serde_json::to_value(message).unwrap() == prompt)
+                                .count(),
+                            1,
+                            "recovery must send the admitted input exactly once"
+                        );
+                    }
+                    let completed = session
+                        .session
+                        .try_lock()
+                        .expect("completed session")
+                        .to_messages_for_current_path();
+                    assert_eq!(completed.len(), accepted.len() + 1);
+                    assert_eq!(
+                        serde_json::to_value(&completed[..accepted.len()]).unwrap(),
+                        serde_json::to_value(&accepted).unwrap()
+                    );
+                    assert_eq!(
+                        serde_json::to_value(session.agent.messages()).unwrap(),
+                        serde_json::to_value(&completed).unwrap()
+                    );
+                    if save_enabled {
+                        let path = path.as_ref().expect("saved session path");
+                        let reopened = Session::open(path.to_string_lossy().as_ref())
+                            .await
+                            .expect("reopen after successful continuation");
+                        assert_eq!(
+                            serde_json::to_value(reopened.to_messages_for_current_path()).unwrap(),
+                            serde_json::to_value(&completed).unwrap()
+                        );
+                    }
+                }
+            }
         });
     }
 
@@ -3339,6 +4307,238 @@ mod tests {
                 expected.to_vec(),
                 "each accepted follow-up must reach the provider exactly once"
             );
+        });
+    }
+
+    #[test]
+    fn a_stop_during_a_successful_checkpoint_preserves_the_next_steering_turn() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for cancel in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let prompt = user_message("first turn");
+                let mut saved = Session::create_with_dir(Some(temp.path().join("sessions")));
+                saved.set_autosave_durability_mode(crate::session::AutosaveDurabilityMode::Strict);
+                saved.append_model_message(prompt.clone());
+                saved.save().await.unwrap();
+                let path = saved.path.clone().expect("saved prompt");
+                let saved = Arc::new(Mutex::new(saved));
+                let cap = Duration::from_secs(1);
+                let provider = CapturingProvider::new("openai-responses");
+                let calls = provider.calls();
+                let mut agent = Agent::new(
+                    Arc::new(provider),
+                    ToolRegistry::from_tools(Vec::new()),
+                    AgentConfig {
+                        max_time: (!cancel).then_some(cap),
+                        ..AgentConfig::default()
+                    },
+                );
+                let observed_calls = Arc::clone(&calls);
+                let offered = StdTestMutex::new(Some(queued_user_message("accepted steering")));
+                agent.register_message_fetchers(
+                    Some(Arc::new(move || {
+                        let batch = if observed_calls.lock().unwrap().is_empty() {
+                            Vec::new()
+                        } else {
+                            offered.lock().unwrap().take().into_iter().collect()
+                        };
+                        Box::pin(futures::future::ready(batch))
+                    })),
+                    None,
+                );
+
+                let mut session = AgentSession::new(
+                    agent,
+                    Arc::clone(&saved),
+                    true,
+                    ResolvedCompactionSettings::default(),
+                );
+                // The prompt is already durable. Hold the real session lock
+                // while the completed assistant is waiting to checkpoint.
+                session.arm_turn_checkpoint(1);
+                let durable = session.agent.turn_checkpoint.take().unwrap();
+                let (abort, signal) = AbortHandle::new();
+                session.agent.turn_checkpoint = Some(Arc::new(move |messages| {
+                    let mut save = durable(messages);
+                    let saved = Arc::clone(&saved);
+                    let abort = abort.clone();
+                    Box::pin(async move {
+                        let cx = AgentCx::for_request();
+                        let guard = OwnedMutexGuard::lock(saved, cx.cx()).await.unwrap();
+                        assert!(futures::poll!(save.as_mut()).is_pending());
+                        if cancel {
+                            abort.abort();
+                        } else {
+                            asupersync::time::sleep(asupersync::time::wall_now(), cap).await;
+                        }
+                        drop(guard);
+                        save.await
+                    })
+                }));
+                let stopped = session
+                    .agent
+                    .run_with_message_with_abort(prompt, Some(signal), |_| {})
+                    .await
+                    .unwrap();
+                if cancel {
+                    assert_eq!(stopped.stop_reason, StopReason::Aborted);
+                } else {
+                    assert!(time_cap_marker(&stopped).is_some());
+                }
+                assert_eq!(session.agent.disarm_turn_checkpoint(), Some(2));
+                assert_eq!(calls.lock().unwrap().len(), 1);
+                assert_eq!(session.agent.queued_message_count(), 1);
+                let reopened = Session::open(path.to_string_lossy().as_ref()).await.unwrap();
+                let history = reopened.to_messages_for_current_path();
+                assert_eq!(history.len(), 2);
+                assert_user_text(&history[0], "first turn");
+                assert!(matches!(&history[1], Message::Assistant(message)
+                    if assistant_text_content(&message.content) == "captured"));
+
+                session.agent.config.max_time = None;
+                session.agent.run("resume", |_| {}).await.unwrap();
+                assert_eq!(session.agent.queued_message_count(), 0);
+                let calls = calls.lock().unwrap();
+                assert_eq!(calls.len(), 2);
+                let delivered = calls[1].messages.iter().filter(|message| matches!(
+                    message, Message::User(UserMessage { content: UserContent::Text(text), .. })
+                        if text == "accepted steering"
+                ));
+                assert_eq!(delivered.count(), 1);
+            }
+        });
+    }
+
+    #[test]
+    fn max_time_releases_stalled_queue_sources_and_resumes_both_delivery_owners() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for follow_up in [false, true] {
+                let provider = CapturingProvider::new("openai-responses");
+                let calls = provider.calls();
+                let mut agent = Agent::new(
+                    Arc::new(provider),
+                    ToolRegistry::from_tools(Vec::new()),
+                    AgentConfig {
+                        max_time: Some(Duration::from_millis(400)),
+                        ..AgentConfig::default()
+                    },
+                );
+                agent.set_queue_modes(QueueMode::All, QueueMode::All);
+                let accepted = StdTestMutex::new(Some(queued_user_message("already accepted")));
+                let ready: MessageFetcher = Arc::new(move || {
+                    let batch = accepted.lock().unwrap().take().into_iter().collect();
+                    Box::pin(futures::future::ready(batch))
+                });
+                let (release, wait) = futures::channel::oneshot::channel::<()>();
+                let wait = StdTestMutex::new(Some(wait));
+                let pending = Arc::new(StdTestMutex::new(Some(queued_user_message("still owned"))));
+                let to_fetch = Arc::clone(&pending);
+                let stalled: MessageFetcher = Arc::new(move || {
+                    let wait = wait.lock().unwrap().take();
+                    let pending = Arc::clone(&to_fetch);
+                    Box::pin(async move {
+                        if let Some(wait) = wait {
+                            let _ = wait.await;
+                        }
+                        pending.lock().unwrap().take().into_iter().collect()
+                    })
+                });
+                for source in [ready, stalled] {
+                    if follow_up {
+                        agent.register_message_fetchers(None, Some(source));
+                    } else {
+                        agent.register_message_fetchers(Some(source), None);
+                    }
+                }
+                let capped = asupersync::time::timeout(
+                    asupersync::time::wall_now(),
+                    Duration::from_secs(5),
+                    agent.run("initial prompt", |_| {}),
+                )
+                .await
+                .expect("a pending queue source must respect the turn cap")
+                .unwrap();
+                assert!(time_cap_marker(&capped).is_some());
+                assert_eq!(calls.lock().unwrap().len(), usize::from(follow_up));
+                assert!(release.send(()).is_err());
+                assert_eq!(agent.queued_message_count(), 1);
+                assert!(pending.lock().unwrap().is_some());
+
+                agent.config.max_time = None;
+                agent.run("resume", |_| {}).await.unwrap();
+                let captured = calls.lock().unwrap();
+                let delivered: Vec<_> = captured.last().unwrap().messages.iter().filter_map(|m| {
+                    if let Message::User(UserMessage { content: UserContent::Text(text), .. }) = m
+                        && matches!(text.as_str(), "already accepted" | "still owned")
+                    {
+                        Some(text.as_str())
+                    } else {
+                        None
+                    }
+                }).collect();
+                assert_eq!(delivered, ["already accepted", "still owned"]);
+                assert_eq!(agent.queued_message_count(), 0);
+                assert!(pending.lock().unwrap().is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn max_time_during_a_tool_tail_queue_wait_keeps_the_completed_effect_and_result() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let target = temp.path().join("finished.txt");
+            let mut message = assistant_message("Applying the edit");
+            message.content.push(ContentBlock::ToolCall(batch_write_call(
+                "finished", "finished.txt", "kept",
+            )));
+            let provider = Arc::new(TerminalBatchProvider {
+                events: vec![StreamEvent::Done { reason: StopReason::ToolUse, message }],
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let mut agent = Agent::new(
+                provider.clone(),
+                ToolRegistry::new(&["write"], temp.path(), None),
+                AgentConfig {
+                    max_time: Some(Duration::from_millis(500)),
+                    ..AgentConfig::default()
+                },
+            );
+            let (release, wait) = futures::channel::oneshot::channel::<()>();
+            let wait = StdTestMutex::new(Some(wait));
+            let effect = target.clone();
+            agent.register_message_fetchers(
+                Some(Arc::new(move || {
+                    let wait = if effect.exists() { wait.lock().unwrap().take() } else { None };
+                    Box::pin(async move {
+                        if let Some(wait) = wait {
+                            let _ = wait.await;
+                        }
+                        Vec::new()
+                    })
+                })),
+                None,
+            );
+            let capped = asupersync::time::timeout(
+                asupersync::time::wall_now(),
+                Duration::from_secs(5),
+                agent.run("apply edit", |_| {}),
+            )
+            .await
+            .expect("tool tail must respect the cap")
+            .unwrap();
+            assert!(time_cap_marker(&capped).is_some());
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+            assert!(release.send(()).is_err(), "pending post-effect fetch was dropped");
+            assert_eq!(std::fs::read_to_string(target).unwrap(), "kept");
+            let results: Vec<_> = agent.messages().iter().filter_map(|message| match message {
+                Message::ToolResult(result) => Some((result.tool_call_id.as_str(), result.is_error)),
+                _ => None,
+            }).collect();
+            assert_eq!(results, [("finished", false)]);
         });
     }
 
@@ -4946,9 +6146,12 @@ mod tests {
 
     async fn observe_dispatched_context_usage(agent: &Agent, messages: &[Message]) -> Value {
         let observed = agent
-            .dispatch_context_event(messages, None)
+            .dispatch_context_event(messages, &[], None, None)
             .await
             .expect("context hook observation");
+        let std::ops::ControlFlow::Continue(observed) = observed else {
+            panic!("context usage observer must not abort the turn");
+        };
         observed_context_usage(&observed)
     }
 
@@ -6709,6 +7912,8 @@ mod tests {
     #[derive(Clone, Copy, Debug)]
     enum PublicRecovery {
         Retry,
+        RevertUser,
+        RevertIncomplete,
         CommitFailover,
         WalkFailover,
         RestorePrimary,
@@ -6728,6 +7933,10 @@ mod tests {
         );
         match operation {
             PublicRecovery::Retry => session.restore_retry_tail(&cx, true).await,
+            PublicRecovery::RevertUser => session.revert_last_user_message().await.map(|_| ()),
+            PublicRecovery::RevertIncomplete => {
+                session.revert_incomplete_response().await.map(|_| ())
+            }
             PublicRecovery::CommitFailover => {
                 let request = FailoverSwapRequest {
                     entry: target,
@@ -6831,6 +8040,8 @@ mod tests {
         runtime.block_on(async {
             for operation in [
                 PublicRecovery::Retry,
+                PublicRecovery::RevertUser,
+                PublicRecovery::RevertIncomplete,
                 PublicRecovery::CommitFailover,
                 PublicRecovery::WalkFailover,
                 PublicRecovery::RestorePrimary,
@@ -6887,6 +8098,8 @@ mod tests {
         runtime.block_on(async {
             for operation in [
                 PublicRecovery::Retry,
+                PublicRecovery::RevertUser,
+                PublicRecovery::RevertIncomplete,
                 PublicRecovery::CommitFailover,
                 PublicRecovery::WalkFailover,
                 PublicRecovery::RestorePrimary,
@@ -6966,6 +8179,8 @@ mod tests {
         runtime.block_on(async {
             for operation in [
                 PublicRecovery::Retry,
+                PublicRecovery::RevertUser,
+                PublicRecovery::RevertIncomplete,
                 PublicRecovery::CommitFailover,
                 PublicRecovery::WalkFailover,
                 PublicRecovery::RestorePrimary,
@@ -7001,10 +8216,10 @@ mod tests {
                     gate.ensure_allowed()
                         .is_err_and(|error| error.is_session_persistence())
                 );
-                assert!(
+                assert_eq!(
                     SessionEditSnapshot::capture(&store.try_lock().expect("session"))
-                        .expect("live snapshot")
-                        == before
+                        .expect("live snapshot"),
+                    before
                 );
                 assert_eq!(session.agent.provider().name(), provider.name());
                 assert!(
@@ -7019,6 +8234,104 @@ mod tests {
                 // away; cancellation may leave its earlier write in flight.
                 asupersync::runtime::spawn_blocking(|| {}).await;
             }
+        });
+    }
+
+    #[test]
+    fn native_rewinds_persist_the_selected_path_and_retire_prepared_compaction() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        let runtime_handle = runtime.handle();
+        runtime.block_on(async {
+            for incomplete_only in [false, true] {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let (mut session, provider, _) = public_recovery_fixture(dir.path());
+                let store = Arc::clone(&session.session);
+                let cx = AgentCx::for_current_or_request();
+                let (path, entry_ids) = {
+                    let mut stored = store.lock(cx.cx()).await.expect("session");
+                    stored.save().await.expect("save original history");
+                    (
+                        stored.path.clone().expect("saved path"),
+                        stored
+                            .entries
+                            .iter()
+                            .map(|entry| entry.base().id.clone().expect("saved entry id"))
+                            .collect::<Vec<_>>(),
+                    )
+                };
+                session.park_pending_compaction_for_test(&runtime_handle, None);
+                assert!(session.has_pending_background_compaction());
+                let changed = if incomplete_only {
+                    session.revert_incomplete_response().await
+                } else {
+                    session.revert_last_user_message().await
+                }
+                .expect("durable rewind");
+                assert!(changed);
+                assert!(!session.has_pending_background_compaction());
+                let expected_messages = if incomplete_only {
+                    vec![user_message("accepted input")]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(
+                    serde_json::to_value(session.agent.messages()).expect("live messages"),
+                    serde_json::to_value(&expected_messages).expect("expected messages"),
+                );
+                let reopened = Session::open(path.to_string_lossy().as_ref())
+                    .await
+                    .expect("reopen accepted rewind");
+                assert_eq!(
+                    serde_json::to_value(reopened.to_messages_for_current_path())
+                        .expect("durable messages"),
+                    serde_json::to_value(expected_messages).expect("expected messages"),
+                );
+                assert_eq!(
+                    reopened.leaf_id(),
+                    store.try_lock().expect("live session").leaf_id(),
+                );
+                for id in entry_ids {
+                    assert!(
+                        reopened.get_entry(&id).is_some(),
+                        "rewinding must retain abandoned history for branch navigation",
+                    );
+                }
+                assert!(provider.calls().lock().expect("calls").is_empty());
+                session
+                    .ensure_provider_reentry_allowed()
+                    .expect("accepted rewind remains usable");
+            }
+        });
+    }
+
+    #[test]
+    fn native_incomplete_rewind_reports_no_change_but_checks_persistence() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (mut session, provider, _) = public_recovery_fixture(dir.path());
+            assert!(
+                session
+                    .revert_incomplete_response()
+                    .await
+                    .expect("first rewind")
+            );
+            assert!(
+                !session
+                    .revert_incomplete_response()
+                    .await
+                    .expect("no incomplete tail")
+            );
+            let blocked = dir.path().join("blocked.jsonl");
+            std::fs::create_dir(&blocked).expect("unwritable session target");
+            session.session.try_lock().expect("session").path = Some(blocked);
+            let error = session
+                .revert_incomplete_response()
+                .await
+                .expect_err("a no-tail recovery cannot skip durable verification");
+            assert!(error.is_session_persistence());
+            assert!(session.ensure_provider_reentry_allowed().is_err());
+            assert!(provider.calls().lock().expect("calls").is_empty());
         });
     }
 
@@ -7096,6 +8409,283 @@ mod tests {
         Model,
         Thinking,
         Synchronize,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum NativePreparationWait {
+        Provider,
+        SessionAction,
+        Store,
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn native_turn_preparation_abort_releases_every_admission_wait_without_mutation() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for entry in [
+                NativeEffectEntry::Text,
+                NativeEffectEntry::Content,
+                NativeEffectEntry::Continue,
+                NativeEffectEntry::Custom,
+            ] {
+                for with_budget in [false, true] {
+                    for boundary in [
+                        NativePreparationWait::Provider,
+                        NativePreparationWait::SessionAction,
+                        NativePreparationWait::Store,
+                    ] {
+                        let directory = tempfile::tempdir().expect("session directory");
+                        let (mut session, provider, _) = public_recovery_fixture(directory.path());
+                        if with_budget {
+                            session.agent.set_cost_budget(Some(
+                                crate::cost::CostBudget::new(None, Some(10.0), 0.0)
+                                    .expect("cost budget"),
+                            ));
+                        }
+                        session
+                            .save_and_index()
+                            .await
+                            .expect("save original session");
+                        let store = Arc::clone(&session.session);
+                        let (before, path) = {
+                            let stored = store.try_lock().expect("original session");
+                            (
+                                SessionEditSnapshot::capture(&stored).expect("snapshot"),
+                                stored.path.clone().expect("saved path"),
+                            )
+                        };
+                        let disk_before = std::fs::read(&path).expect("original transcript");
+                        let messages_before = serde_json::to_value(session.agent.messages())
+                            .expect("original live messages");
+                        let gate = session.provider_admission_gate();
+                        let actions = session.session_action_admission_gate();
+                        let cx = AgentCx::for_current_or_request();
+                        let held_permit = match boundary {
+                            NativePreparationWait::Provider => {
+                                Some(gate.acquire(cx.cx()).await.expect("active provider"))
+                            }
+                            NativePreparationWait::SessionAction => {
+                                Some(actions.acquire(cx.cx()).await.expect("active callback"))
+                            }
+                            NativePreparationWait::Store => None,
+                        };
+                        let held_store = if matches!(boundary, NativePreparationWait::Store) {
+                            Some(
+                                OwnedMutexGuard::lock(Arc::clone(&store), cx.cx())
+                                    .await
+                                    .expect("active session owner"),
+                            )
+                        } else {
+                            None
+                        };
+                        let (abort, signal) = AbortHandle::new();
+                        let mut pending = Box::pin(run_native_effect_turn(
+                            &mut session,
+                            entry,
+                            Some(signal),
+                            Arc::new(|_| {}),
+                        ));
+                        assert!(futures::poll!(pending.as_mut()).is_pending());
+                        abort.abort();
+                        let result = asupersync::time::timeout(
+                            asupersync::time::wall_now(),
+                            Duration::from_secs(5),
+                            pending.as_mut(),
+                        )
+                        .await
+                        .expect("abort must settle while the other owner still holds its lock");
+                        assert!(
+                            matches!(result, Err(Error::Aborted)),
+                            "{entry:?}, {boundary:?}, budget={with_budget}: {result:?}"
+                        );
+                        drop(pending);
+                        gate.ensure_allowed().expect("no uncertain persistence");
+                        assert!(provider.calls().lock().expect("calls").is_empty());
+                        drop(held_store);
+                        drop(held_permit);
+                        assert_eq!(
+                            SessionEditSnapshot::capture(&store.try_lock().expect("released store"))
+                                .expect("unchanged session"),
+                            before
+                        );
+                        assert_eq!(
+                            std::fs::read(&path).expect("unchanged transcript"),
+                            disk_before
+                        );
+                        assert_eq!(
+                            serde_json::to_value(session.agent.messages()).expect("live messages"),
+                            messages_before
+                        );
+                        session
+                            .run_text("resume after cancelled preparation".to_string(), |_| {})
+                            .await
+                            .expect("cancelled admission leaves the native session reusable");
+                        assert_eq!(provider.calls().lock().expect("calls").len(), 1);
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn cancelled_initial_cost_journal_wait_does_not_register_or_quarantine_the_account() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for entry in [
+                NativeEffectEntry::Text,
+                NativeEffectEntry::Content,
+                NativeEffectEntry::Continue,
+            ] {
+                let directory = tempfile::tempdir().expect("session directory");
+                let (mut session, provider, _) = public_recovery_fixture(directory.path());
+                session
+                    .save_and_index()
+                    .await
+                    .expect("save before adding budget");
+                let budget = crate::cost::CostBudget::new(None, Some(10.0), 0.0)
+                    .expect("unregistered cost budget");
+                session.agent.set_cost_budget(Some(budget.clone()));
+                let cx = AgentCx::for_current_or_request();
+                let store = Arc::clone(&session.session);
+                let held = OwnedMutexGuard::lock(Arc::clone(&store), cx.cx())
+                    .await
+                    .expect("hold store before registration");
+                let before = SessionEditSnapshot::capture(&held).expect("original snapshot");
+                let (abort, signal) = AbortHandle::new();
+                let mut pending = Box::pin(run_native_effect_turn(
+                    &mut session,
+                    entry,
+                    Some(signal),
+                    Arc::new(|_| {}),
+                ));
+                assert!(futures::poll!(pending.as_mut()).is_pending());
+                abort.abort();
+                let result = asupersync::time::timeout(
+                    asupersync::time::wall_now(),
+                    Duration::from_secs(5),
+                    pending.as_mut(),
+                )
+                .await
+                .expect("initial account admission must observe abort");
+                assert!(matches!(result, Err(Error::Aborted)), "{entry:?}: {result:?}");
+                drop(pending);
+                assert_eq!(
+                    SessionEditSnapshot::capture(&held).expect("held snapshot"),
+                    before
+                );
+                assert!(session.initialized_cost_journal.is_none());
+                session
+                    .ensure_provider_reentry_allowed()
+                    .expect("no save started");
+                budget
+                    .admit()
+                    .expect("unstarted registration must not quarantine the budget");
+                assert!(provider.calls().lock().expect("calls").is_empty());
+                drop(held);
+            }
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn late_preparation_abort_drains_admitted_model_and_cost_journal_saves() {
+        let runtime = RuntimeBuilder::current_thread()
+            .blocking_threads(1, 1)
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            for entry in [
+                NativeEffectEntry::Text,
+                NativeEffectEntry::Content,
+                NativeEffectEntry::Continue,
+            ] {
+                for with_budget in [false, true] {
+                    let directory = tempfile::tempdir().expect("session directory");
+                    let (mut session, provider, _) = public_recovery_fixture(directory.path());
+                    session
+                        .save_and_index()
+                        .await
+                        .expect("save original session");
+                    let store = Arc::clone(&session.session);
+                    let (path, original_messages) = {
+                        let mut stored = store.try_lock().expect("session");
+                        stored.set_autosave_durability_mode(
+                            crate::session::AutosaveDurabilityMode::Strict,
+                        );
+                        (
+                            stored.path.clone().expect("saved path"),
+                            serde_json::to_value(stored.to_messages_for_current_path())
+                                .expect("original messages"),
+                        )
+                    };
+                    let disk_before = std::fs::read(&path).expect("original transcript");
+                    let budget = with_budget.then(|| {
+                        crate::cost::CostBudget::new(None, Some(10.0), 0.0).expect("cost budget")
+                    });
+                    session.agent.set_cost_budget(budget.clone());
+                    // Hold the real persistence lock, not a timer. The native
+                    // save cannot settle until this test explicitly releases it.
+                    let disk_lock = crate::session::lock_session_persistence(&path)
+                        .expect("hold actual writer");
+                    let (abort, signal) = AbortHandle::new();
+                    let mut pending = Box::pin(run_native_effect_turn(
+                        &mut session,
+                        entry,
+                        Some(signal),
+                        Arc::new(|_| {}),
+                    ));
+                    assert!(futures::poll!(pending.as_mut()).is_pending());
+                    assert!(store.try_lock().is_err(), "the save owns the session");
+                    abort.abort();
+                    assert!(
+                        futures::poll!(pending.as_mut()).is_pending(),
+                        "{entry:?}, budget={with_budget}: abort cannot abandon an admitted save"
+                    );
+                    assert!(provider.calls().lock().expect("calls").is_empty());
+                    drop(disk_lock);
+                    let result = asupersync::time::timeout(
+                        asupersync::time::wall_now(),
+                        Duration::from_secs(5),
+                        pending.as_mut(),
+                    )
+                    .await
+                    .expect("admitted persistence must drain after the writer is released");
+                    assert!(matches!(result, Err(Error::Aborted)), "{result:?}");
+                    drop(pending);
+                    session
+                        .ensure_provider_reentry_allowed()
+                        .expect("acknowledged save");
+                    if let Some(budget) = &budget {
+                        budget.admit().expect("acknowledged account registration");
+                        assert!(session.initialized_cost_journal.is_some());
+                    }
+                    let reopened = Session::open(path.to_string_lossy().as_ref())
+                        .await
+                        .expect("reopen acknowledged save");
+                    assert_eq!(
+                        serde_json::to_value(reopened.to_messages_for_current_path())
+                            .expect("reopened messages"),
+                        original_messages,
+                        "aborted preparation must not admit the pending user message"
+                    );
+                    assert_ne!(std::fs::read(&path).expect("saved transcript"), disk_before);
+                    assert_eq!(
+                        reopened.effective_model_for_current_path(),
+                        store
+                            .try_lock()
+                            .expect("installed selection")
+                            .effective_model_for_current_path()
+                    );
+                    assert!(provider.calls().lock().expect("calls").is_empty());
+                    session
+                        .run_text("resume after drained preparation".to_string(), |_| {})
+                        .await
+                        .expect("successful save keeps the session reusable");
+                    assert_eq!(provider.calls().lock().expect("calls").len(), 1);
+                }
+            }
+        });
     }
 
     async fn invoke_native_selection(
@@ -7177,10 +8767,10 @@ mod tests {
                     drop(selection);
                     drop(blocker);
                     gate.ensure_allowed().expect("cancelled before persistence");
-                    assert!(
+                    assert_eq!(
                         SessionEditSnapshot::capture(&store.try_lock().expect("store"))
-                            .expect("unchanged snapshot")
-                            == before
+                            .expect("unchanged snapshot"),
+                        before
                     );
                     assert_eq!(session.agent.provider().name(), provider.name());
                     assert_eq!(session.agent.provider().model_id(), provider.model_id());
@@ -9635,6 +11225,7 @@ mod tests {
                         Some(CompactionInstallGuard {
                             origin: Some(origin),
                             require_policy_fit: true,
+                            abort: None,
                         }),
                     )
                     .await;
@@ -9747,6 +11338,7 @@ mod tests {
                 Some(CompactionInstallGuard {
                     origin: Some(origin),
                     require_policy_fit: false,
+                    abort: None,
                 }),
             );
             futures::pin_mut!(install);
@@ -9764,7 +11356,221 @@ mod tests {
             );
             assert!(agent_session.ensure_provider_reentry_allowed().is_ok());
             let live = session.lock(cx.cx()).await.expect("unchanged branch");
-            assert!(SessionEditSnapshot::capture(&live).expect("live snapshot") == selected);
+            assert_eq!(
+                SessionEditSnapshot::capture(&live).expect("live snapshot"),
+                selected
+            );
+        });
+    }
+
+    #[test]
+    fn automatic_compaction_cancels_provider_admission_without_starting_work() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for force_local in [false, true] {
+                let mut original = Session::in_memory();
+                for index in 0..6 {
+                    original.append_message(
+                        user_message(&format!("archived turn {index}: {}", "x".repeat(300))).into(),
+                    );
+                }
+                let source = SessionEditSnapshot::capture(&original).expect("source snapshot");
+                let store = Arc::new(Mutex::new(original));
+                let mut session = AgentSession::new(
+                    Agent::new(
+                        Arc::new(SilentProvider),
+                        ToolRegistry::new(&[], Path::new("."), None),
+                        AgentConfig::default(),
+                    ),
+                    Arc::clone(&store),
+                    false,
+                    ResolvedCompactionSettings {
+                        enabled: true,
+                        context_window_tokens: 100,
+                        reserve_tokens: 10,
+                        keep_recent_tokens: 30,
+                        ..ResolvedCompactionSettings::default()
+                    },
+                );
+                if force_local {
+                    session
+                        .compaction_worker
+                        .set_attempt_count_for_test(u32::MAX);
+                }
+                let cx = AgentCx::for_request();
+                let admission = session.provider_admission.clone();
+                let held = admission
+                    .acquire(cx.cx())
+                    .await
+                    .expect("hold provider admission");
+                let (abort, signal) = AbortHandle::new();
+                let events = Arc::new(StdTestMutex::new(Vec::new()));
+                let captured = Arc::clone(&events);
+                let on_event: AgentEventHandler = Arc::new(move |event| {
+                    captured.lock().expect("events").push(event);
+                });
+                {
+                    let prepare = session.maybe_compact(on_event, Some(&signal));
+                    futures::pin_mut!(prepare);
+                    assert!(futures::poll!(prepare.as_mut()).is_pending());
+                    assert!(matches!(
+                        events.lock().expect("started compaction").as_slice(),
+                        [AgentEvent::AutoCompactionStart { .. }]
+                    ));
+                    abort.abort();
+                    let result = asupersync::time::timeout(
+                        asupersync::time::wall_now(),
+                        Duration::from_secs(5),
+                        prepare,
+                    )
+                    .await
+                    .expect("cancellation must release the provider admission wait");
+                    assert!(matches!(result, Err(Error::Aborted)));
+                }
+                assert!(!session.compaction_worker.has_pending());
+                assert!(!session.extensions_is_compacting.load(Ordering::SeqCst));
+                assert!(session.ensure_provider_reentry_allowed().is_ok());
+                let live = store.lock(cx.cx()).await.expect("unchanged source");
+                assert_eq!(
+                    SessionEditSnapshot::capture(&live).expect("live snapshot"),
+                    source
+                );
+                drop(live);
+                assert!(matches!(
+                    events.lock().expect("completed progress").as_slice(),
+                    [
+                        AgentEvent::AutoCompactionStart { .. },
+                        AgentEvent::AutoCompactionEnd {
+                            result: None,
+                            aborted: true,
+                            will_retry: false,
+                            ..
+                        }
+                    ]
+                ));
+                drop(held);
+                let resumed = asupersync::time::timeout(
+                    asupersync::time::wall_now(),
+                    Duration::from_secs(5),
+                    admission.acquire(cx.cx()),
+                )
+                .await
+                .expect("cancelled admission waiter must not retain the queue")
+                .expect("provider admission remains available");
+                drop(resumed);
+            }
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::significant_drop_tightening)] // hold admission boundaries
+    fn automatic_compaction_cancels_installation_waits_without_mutating_or_fencing_source() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for block_session_actions in [false, true] {
+                let directory = tempfile::tempdir().expect("session directory");
+                let mut original = Session::create_with_dir(Some(directory.path().to_path_buf()));
+                original.append_message(user_message("older request").into());
+                original.append_message(user_message("older work").into());
+                let kept = original.append_message(user_message("retained request").into());
+                original.save().await.expect("save source");
+                let path = original.path.clone().expect("source path");
+                let saved = std::fs::read(&path).expect("saved source");
+                let store = Arc::new(Mutex::new(original));
+                let session = AgentSession::new(
+                    Agent::new(
+                        Arc::new(SilentProvider),
+                        ToolRegistry::new(&[], directory.path(), None),
+                        AgentConfig::default(),
+                    ),
+                    Arc::clone(&store),
+                    true,
+                    ResolvedCompactionSettings::default(),
+                );
+                let origin = session.current_compaction_origin().await.expect("origin");
+                let cx = AgentCx::for_request();
+                let action = if block_session_actions {
+                    Some(
+                        session
+                            .session_action_admission
+                            .acquire(cx.cx())
+                            .await
+                            .expect("hold session-action authority"),
+                    )
+                } else {
+                    None
+                };
+                let live = store.lock(cx.cx()).await.expect("hold session lock");
+                let source = SessionEditSnapshot::capture(&live).expect("source snapshot");
+                let provider = session
+                    .provider_admission
+                    .acquire(cx.cx())
+                    .await
+                    .expect("provider permit");
+                let (abort, signal) = AbortHandle::new();
+                let events = Arc::new(StdTestMutex::new(Vec::new()));
+                let captured = Arc::clone(&events);
+                let install = session.apply_compaction_result(
+                    compaction::CompactionResult {
+                        summary: "cancelled summary".to_string(),
+                        first_kept_entry_id: kept,
+                        tokens_before: 10_000,
+                        details: compaction::CompactionDetails {
+                            read_files: Vec::new(),
+                            modified_files: Vec::new(),
+                            mode: None,
+                        },
+                        snap_payload: None,
+                    },
+                    Arc::new(move |event| captured.lock().expect("events").push(event)),
+                    provider,
+                    None,
+                    None,
+                    None,
+                    Some(CompactionInstallGuard {
+                        origin: Some(origin),
+                        require_policy_fit: false,
+                        abort: Some(signal),
+                    }),
+                );
+                futures::pin_mut!(install);
+                assert!(futures::poll!(install.as_mut()).is_pending());
+                abort.abort();
+                let result = asupersync::time::timeout(
+                    asupersync::time::wall_now(),
+                    Duration::from_secs(5),
+                    install,
+                )
+                .await
+                .expect("cancellation must release both installation admission waits");
+                assert!(matches!(result, Err(Error::Aborted)));
+                assert_eq!(
+                    SessionEditSnapshot::capture(&live).expect("unchanged live source"),
+                    source
+                );
+                drop(live);
+                drop(action);
+                assert_eq!(std::fs::read(&path).expect("unchanged saved source"), saved);
+                assert!(session.ensure_provider_reentry_allowed().is_ok());
+                assert!(matches!(
+                    events.lock().expect("aborted installation").as_slice(),
+                    [AgentEvent::AutoCompactionEnd {
+                        result: None,
+                        aborted: true,
+                        will_retry: false,
+                        ..
+                    }]
+                ));
+                let permit = asupersync::time::timeout(
+                    asupersync::time::wall_now(),
+                    Duration::from_secs(5),
+                    session.provider_admission.acquire(cx.cx()),
+                )
+                .await
+                .expect("cancelled installation must release its provider permit")
+                .expect("provider admission");
+                drop(permit);
+            }
         });
     }
 
@@ -9824,7 +11630,7 @@ mod tests {
             });
 
             agent_session
-                .maybe_compact(on_event)
+                .maybe_compact(on_event, None)
                 .await
                 .expect("maybe_compact");
 
@@ -9924,7 +11730,7 @@ mod tests {
             });
 
             agent_session
-                .maybe_compact(on_event)
+                .maybe_compact(on_event, None)
                 .await
                 .expect("maybe_compact");
 
@@ -11421,26 +13227,36 @@ assert denied["isError"] and "denied by eval test" in denied["content"][0]["text
                 } else {
                     crate::tools::ToolOrigin::BuiltIn
                 };
-                let mut tools = xdev_policy_tools(root.path(), "github", origin, &executions);
-                if revoked == "xdev" {
-                    tools.push(Box::new(XdevPolicyProbeTool {
-                        name: "xdev",
-                        origin: crate::tools::ToolOrigin::Extension,
-                        executions: Arc::clone(&executions),
-                    }));
-                }
+                let tools = xdev_policy_tools(root.path(), "github", origin, &executions);
+                assert!(tools.has_generated_dispatcher());
                 let mut agent = Agent::new(Arc::new(SilentProvider), tools, AgentConfig::default());
                 let shared = agent.shared_tools();
                 let updates = shared.clone();
                 let requests = Arc::new(StdMutex::new(Vec::<String>::new()));
                 let observed = Arc::clone(&requests);
+                let tool_executions = Arc::clone(&executions);
                 agent.set_tool_approval(Some(Arc::new(move |request| {
                     let updates = updates.clone();
                     let observed = Arc::clone(&observed);
+                    let tool_executions = Arc::clone(&tool_executions);
                     Box::pin(async move {
                         observed.lock().unwrap().push(request.tool_name.clone());
                         if request.tool_name == "github" {
-                            updates.update(|registry| registry.set_active_extension_tools(&[]));
+                            updates.update(|registry| {
+                                if revoked == "xdev" {
+                                    // Revoke the actual generated dispatcher while retaining
+                                    // the target in the replacement host catalog.
+                                    *registry = ToolRegistry::from_tools(vec![Box::new(
+                                        XdevPolicyProbeTool {
+                                            name: "github",
+                                            origin: crate::tools::ToolOrigin::BuiltIn,
+                                            executions: tool_executions,
+                                        },
+                                    )]);
+                                } else {
+                                    registry.set_active_extension_tools(&[]);
+                                }
+                            });
                         }
                         ToolApprovalDecision::Allow
                     })
@@ -11454,6 +13270,9 @@ assert denied["isError"] and "denied by eval test" in denied["content"][0]["text
                     vec!["xdev".to_string(), "github".to_string()]
                 );
                 assert!(shared.snapshot().get(revoked).is_none());
+                if revoked == "xdev" {
+                    assert!(shared.snapshot().get("github").is_some());
+                }
             }
         });
     }
@@ -11984,6 +13803,187 @@ assert denied["isError"] and "denied by eval test" in denied["content"][0]["text
                         assert_eq!(details["dispatchedVia"], "xdev");
                         assert_eq!(details["tool"], "recall");
                     }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn jobs_effects_distinguish_observation_from_process_control() {
+        let jobs = crate::tools::JobsTool::new();
+        assert!(jobs.effects().processes());
+        for input in [json!({"action": "list"}), json!({"action": " LIST "})] {
+            let effects = jobs.effects_for_input(&input);
+            assert!(effects.reads() && effects.parallel_safe());
+            assert!(!effects.processes() && !effects.writes());
+        }
+        let wait = jobs.effects_for_input(&json!({
+            "action": " WaIt ", "jobId": "retained-task", "timeoutMs": 0,
+        }));
+        assert!(wait.reads() && wait.requires_ordered_execution());
+        assert!(!wait.parallel_safe() && !wait.processes() && !wait.writes());
+        for input in [
+            json!({"action": "cancel", "jobId": "retained-task"}),
+            json!({"action": "unknown"}),
+            json!({"action": 7}),
+            json!({"action": "wait", "timeoutMs": "unbounded"}),
+            json!({}),
+            Value::Null,
+        ] {
+            assert!(jobs.effects_for_input(&input).processes(), "{input}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn planning_observes_owned_background_results_without_cancelling_or_consuming_them() {
+        let _serial = crate::jobs::process_test_guard();
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for through_xdev in [false, true] {
+                for pending_review in [false, true] {
+                    let root = tempfile::tempdir().expect("job workspace");
+                    let config: crate::config::Config = serde_json::from_value(json!({
+                        "tools": {"loadMode": {"jobs": "discoverable"}},
+                    }))
+                    .expect("discovery config");
+                    let tools = ToolRegistry::new(&["jobs"], root.path(), Some(&config));
+                    assert!(tools.is_discoverable("jobs"));
+                    let approvals = Arc::new(StdMutex::new(Vec::new()));
+                    let requested = Arc::clone(&approvals);
+                    let agent = Agent::new(
+                        Arc::new(SilentProvider),
+                        tools,
+                        AgentConfig {
+                            tool_approval: Some(Arc::new(move |request| {
+                                requested.lock().expect("approvals").push(request.tool_name);
+                                Box::pin(async { ToolApprovalDecision::Allow })
+                            })),
+                            ..AgentConfig::default()
+                        },
+                    );
+                    let owner = agent.job_session_scope.session_id().await.expect("owner");
+                    let hub = agent
+                        .job_session_scope
+                        .agent_hub_for_session(&owner)
+                        .expect("owner hub");
+                    let (release, ready) = futures::channel::oneshot::channel::<()>();
+                    let task = {
+                        let _hub_scope = crate::agent_hub::enter_registry(Arc::clone(&hub));
+                        crate::jobs::spawn_owned_task(
+                            crate::jobs::admit_owned_task(&owner).expect("task admission"),
+                            "planning background result",
+                            AgentCx::for_request(),
+                            Duration::from_secs(30),
+                            Some(root.path()),
+                            crate::text_completion::AuxiliaryPrivacySnapshot::from_privacy(
+                                crate::text_completion::AuxiliaryPrivacy::default(),
+                            ),
+                            async move {
+                                ready.await.expect("release retained work");
+                                Ok(ToolOutput {
+                                    content: vec![ContentBlock::Text(TextContent::new(
+                                        "retained analysis result",
+                                    ))],
+                                    details: Some(json!({"analysis": "complete"})),
+                                    is_error: false,
+                                })
+                            },
+                        )
+                        .expect("publish owned task")
+                    };
+                    agent.plan_state().enter_planning();
+                    if pending_review {
+                        agent
+                            .plan_state()
+                            .submit_plan("Review this proposal".to_string());
+                    }
+                    let call = |arguments| {
+                        if through_xdev {
+                            xdev_call("run", Some("jobs"), Some(arguments))
+                        } else {
+                            ToolCall {
+                                id: "planning-jobs".to_string(),
+                                name: "jobs".to_string(),
+                                arguments,
+                                thought_signature: None,
+                            }
+                        }
+                    };
+                    let (listed, failed) =
+                        execute_xdev_policy_call(&agent, call(json!({"action": "list"}))).await;
+                    assert!(!failed, "{listed:?}");
+                    assert_eq!(listed.details.as_ref().unwrap()["jobs"][0]["id"], task.id);
+                    let (polled, failed) = execute_xdev_policy_call(
+                        &agent,
+                        call(json!({"action": "wait", "jobId": task.id, "timeoutMs": 0})),
+                    )
+                    .await;
+                    assert!(!failed, "{polled:?}");
+                    assert_eq!(polled.details.as_ref().unwrap()["status"], "running");
+                    let admitted = approvals.lock().expect("approvals").len();
+                    assert_eq!(admitted, if through_xdev { 4 } else { 2 });
+                    let (blocked, failed) = execute_xdev_policy_call(
+                        &agent,
+                        call(json!({"action": "cancel", "jobId": task.id})),
+                    )
+                    .await;
+                    assert!(failed && blocked.is_error);
+                    assert!(assistant_text_content(&blocked.content).contains("PLAN_MODE_BLOCKED"));
+                    assert_eq!(approvals.lock().expect("approvals").len(), admitted);
+
+                    let foreign = Agent::new(
+                        Arc::new(SilentProvider),
+                        ToolRegistry::new(&["jobs"], root.path(), Some(&config)),
+                        AgentConfig::default(),
+                    );
+                    let shared_session_id = owner.clone();
+                    foreign.job_session_scope.bind(Arc::new(move || {
+                        let id = shared_session_id.clone();
+                        Box::pin(async move { Some(id) })
+                    }));
+                    foreign.plan_state().enter_planning();
+                    let (hidden, failed) =
+                        execute_xdev_policy_call(&foreign, call(json!({"action": "list"}))).await;
+                    assert!(!failed, "{hidden:?}");
+                    assert_eq!(hidden.details.as_ref().unwrap()["jobs"], json!([]));
+                    let (hidden, failed) = execute_xdev_policy_call(
+                        &foreign,
+                        call(json!({"action": "wait", "jobId": task.id, "timeoutMs": 0})),
+                    )
+                    .await;
+                    assert!(failed && hidden.is_error);
+                    assert!(assistant_text_content(&hidden.content).contains("PI_JOBS_UNKNOWN_ID"));
+
+                    release
+                        .send(())
+                        .expect("planning did not cancel owned work");
+                    let (settled, failed) = execute_xdev_policy_call(
+                        &agent,
+                        call(json!({"action": "wait", "jobId": task.id, "timeoutMs": 10_000})),
+                    )
+                    .await;
+                    assert!(!failed, "{settled:?}");
+                    let details = settled.details.as_ref().expect("settled descriptor");
+                    assert_eq!(details["status"], "exited");
+                    assert_eq!(details["result"]["details"]["analysis"], "complete");
+                    {
+                        let _hub_scope = crate::agent_hub::enter_registry(Arc::clone(&hub));
+                        assert_eq!(crate::jobs::take_completion_notices(&owner).len(), 1);
+                        assert!(crate::jobs::take_completion_notices(&owner).is_empty());
+                        assert_eq!(
+                            crate::jobs::list(&owner).expect("retained job")[0].id,
+                            task.id
+                        );
+                    }
+                    assert_eq!(
+                        agent.plan_state().mode(),
+                        if pending_review {
+                            crate::plan::PlanMode::PendingApproval
+                        } else {
+                            crate::plan::PlanMode::Planning
+                        },
+                    );
                 }
             }
         });
@@ -13356,6 +15356,114 @@ assert denied["isError"] and "denied by eval test" in denied["content"][0]["text
                     !session.extensions_turn_active.load(Ordering::SeqCst),
                     "{entrypoint}"
                 ); // ubs:ignore[rust.panic.assert-macros] -- Completion releases turn ownership on every path.
+            }
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn advisor_callback_unwind_does_not_reenter_observers_or_lose_durable_work() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for panic_during_continuation in [false, true] {
+                let temp = tempfile::tempdir().expect("tempdir");
+                let (mut session, doer, advisor) = advisor_lifecycle_session(
+                    temp.path(),
+                    vec![
+                        Ok(advisor_lifecycle_tool_call()),
+                        Ok(advisor_lifecycle_reply(StopReason::Stop)),
+                        Ok(advisor_lifecycle_tool_call()),
+                    ],
+                    None,
+                );
+                *advisor.verdict.lock().expect("advisor script") =
+                    Some("BLOCKER: the completed change still needs a correction");
+                let saw_note = Arc::new(AtomicBool::new(false));
+                let note_observed = Arc::clone(&saw_note);
+                let terminals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let terminal_observed = Arc::clone(&terminals);
+                let outcome = std::panic::AssertUnwindSafe(session.run_text(
+                    "check the fixture".to_string(),
+                    move |event| {
+                        if matches!(event, AgentEvent::AgentEnd { .. }) {
+                            // Deliberately do not panic here: on the broken
+                            // path the assertion below reports re-entry
+                            // instead of aborting the entire test process.
+                            terminal_observed.fetch_add(1, Ordering::SeqCst);
+                        }
+                        if matches!(event, AgentEvent::AdvisorNote { .. }) {
+                            note_observed.store(true, Ordering::SeqCst);
+                            assert!(
+                                panic_during_continuation,
+                                "host callback failed while displaying advisor note"
+                            );
+                        }
+                        assert!(
+                            !(panic_during_continuation
+                                && note_observed.load(Ordering::SeqCst)
+                                && matches!(event, AgentEvent::ToolExecutionStart { .. })),
+                            "host callback failed during advisor continuation"
+                        );
+                    },
+                ))
+                .catch_unwind()
+                .await;
+                assert!(outcome.is_err(), "the host must receive its original panic");
+                assert!(saw_note.load(Ordering::SeqCst));
+                assert_eq!(
+                    terminals.load(Ordering::SeqCst),
+                    0,
+                    "unwinding must never invoke a potentially failing observer again"
+                );
+                assert_eq!(
+                    doer.calls.load(Ordering::SeqCst),
+                    2 + usize::from(panic_during_continuation)
+                );
+                assert_eq!(advisor.calls.load(Ordering::SeqCst), 1);
+                assert!(!session.extensions_turn_active.load(Ordering::SeqCst));
+                if panic_during_continuation {
+                    let error = session
+                        .ensure_provider_reentry_allowed()
+                        .expect_err("unwinding must still fence an admitted tool batch");
+                    assert!(error.is_session_persistence());
+                    assert!(error.to_string().contains("PI_NATIVE_TOOL_TURN_INTERRUPTED"));
+                } else {
+                    session
+                        .ensure_provider_reentry_allowed()
+                        .expect("the completed saved turn has no unresolved tool effects");
+                }
+
+                let path = {
+                    let cx = crate::agent_cx::AgentCx::for_request();
+                    session
+                        .session
+                        .lock(cx.cx())
+                        .await
+                        .unwrap()
+                        .path
+                        .clone()
+                        .unwrap()
+                };
+                let reopened = Session::open(path.to_string_lossy().as_ref()).await.unwrap();
+                let durable = reopened.to_messages_for_current_path();
+                assert_eq!(
+                    durable
+                        .iter()
+                        .filter(|message| matches!(
+                            message,
+                            Message::ToolResult(result)
+                                if result.tool_call_id == "advisor-read" && !result.is_error
+                        ))
+                        .count(),
+                    1,
+                    "the completed real read remains saved exactly once"
+                );
+                assert!(durable.iter().any(|message| matches!(
+                    message,
+                    Message::Assistant(assistant)
+                        if assistant.stop_reason == StopReason::Stop
+                            && assistant_text_content(&assistant.content) == "durable doer completion"
+                )));
             }
         });
     }

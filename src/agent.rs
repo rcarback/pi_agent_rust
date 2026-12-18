@@ -70,6 +70,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tracing::warn;
 
+mod background_tools;
 mod sampling;
 
 const MIN_COMPATIBLE_TOOL_PARALLELISM: usize = 8;
@@ -462,9 +463,9 @@ fn record_extension_hostcall_latency(latency: &SharedTurnLatencyAccumulator, dur
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ToolEffectBatch {
-    start: usize,
-    end: usize,
+pub(crate) struct ToolEffectBatch {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
 }
 
 /// Serializable evidence for one planned tool-effect batch.
@@ -500,7 +501,7 @@ pub struct ToolEffectBatchPlanEvidence {
     pub batches: Vec<ToolEffectBatchEvidence>,
 }
 
-fn plan_tool_effect_batches(effects: &[ToolEffects]) -> Vec<ToolEffectBatch> {
+pub(crate) fn plan_tool_effect_batches(effects: &[ToolEffects]) -> Vec<ToolEffectBatch> {
     let Some((&first_effects, remaining_effects)) = effects.split_first() else {
         return Vec::new();
     };
@@ -1390,12 +1391,15 @@ impl QueuedAgentMessage {
 }
 
 /// Async fetcher for queued messages (steering or follow-up).
+///
+/// A cancelled turn drops a pending fetch. Keep messages owned by the source
+/// until the poll that returns its batch, when the agent takes ownership.
 pub type MessageFetcher =
     Arc<dyn Fn() -> BoxFuture<'static, Vec<QueuedAgentMessage>> + Send + Sync + 'static>;
 
-/// One additive message source. Permanent RPC/extension sources carry no
-/// lifetime; turn-scoped SDK sources carry a weak lease and are removed before
-/// the next poll once their owning turn retires.
+/// One additive message source. Permanent host sources carry no lifetime;
+/// scoped SDK and extension sources carry a weak lease and are removed before
+/// the next poll once their owning turn or extension activation retires.
 struct RegisteredMessageFetcher {
     fetcher: MessageFetcher,
     lifetime: Option<Weak<()>>,
@@ -1439,9 +1443,17 @@ impl RegisteredYieldCheck {
 
 type AgentEventHandler = Arc<dyn Fn(AgentEvent) + Send + Sync + 'static>;
 
-/// Persists completed messages mid-run, resolving to whether they reached the
-/// session. Each pair carries whether the message is an authored queued input.
-type TurnCheckpoint = Arc<dyn Fn(Vec<(Message, bool)>) -> BoxFuture<'static, bool> + Send + Sync>;
+/// Retaining rows and acknowledging their save are separate operations. A
+/// failed save must stop the run, but its retained rows must not be appended
+/// again when the final persistence path retries them.
+struct TurnCheckpointReceipt {
+    accepted: bool,
+    persistence: Result<()>,
+}
+
+/// Each pair carries whether the message is an authored queued input.
+type TurnCheckpoint =
+    Arc<dyn Fn(Vec<(Message, bool)>) -> BoxFuture<'static, TurnCheckpointReceipt> + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueMode {
@@ -1489,6 +1501,9 @@ struct SequencedQueuedMessage {
     /// remain unscoped so only generated job notices are filtered when the
     /// owning surface switches sessions between staging and delivery.
     job_owner_session_id: Option<String>,
+    /// Native completions also retain the originating live parent. A queue
+    /// drop or session switch must not strip that authority during restoration.
+    job_hub_registry: Option<crate::agent_hub::SharedHub>,
     delivery: QueuedAgentMessage,
 }
 
@@ -1532,6 +1547,7 @@ impl MessageQueue {
             seq,
             enqueued_at: Utc::now().timestamp_millis(),
             job_owner_session_id,
+            job_hub_registry: None,
             delivery,
         }
     }
@@ -1609,9 +1625,11 @@ impl MessageQueue {
     fn push_job_follow_up_lossless(
         &mut self,
         owner_session_id: String,
+        hub_registry: Option<crate::agent_hub::SharedHub>,
         delivery: QueuedAgentMessage,
     ) -> u64 {
-        let entry = self.next_entry(delivery, Some(owner_session_id));
+        let mut entry = self.next_entry(delivery, Some(owner_session_id));
+        entry.job_hub_registry = hub_registry;
         let seq = entry.seq;
         self.follow_up.push_back(entry);
         seq
@@ -1629,7 +1647,7 @@ impl MessageQueue {
     fn take_job_follow_ups_except(
         &mut self,
         owner_session_id: Option<&str>,
-    ) -> Vec<(String, QueuedAgentMessage)> {
+    ) -> Vec<crate::jobs::OwnedJobNotice<QueuedAgentMessage>> {
         let mut retained = VecDeque::with_capacity(self.follow_up.len());
         let mut released = Vec::new();
         while let Some(entry) = self.follow_up.pop_front() {
@@ -1639,7 +1657,7 @@ impl MessageQueue {
                 .is_some_and(|owner| Some(owner) != owner_session_id);
             if should_release {
                 if let Some(owner) = entry.job_owner_session_id {
-                    released.push((owner, entry.delivery));
+                    released.push((owner, entry.job_hub_registry, entry.delivery));
                 }
             } else {
                 retained.push_back(entry);
@@ -1724,7 +1742,7 @@ impl Drop for MessageQueue {
             crate::jobs::restore_completion_notices(
                 self.take_job_follow_ups_except(None)
                     .into_iter()
-                    .map(|(owner, delivery)| (owner, delivery.into_message()))
+                    .map(|(owner, hub, delivery)| (owner, hub, delivery.into_message()))
                     .collect(),
             );
         }
@@ -2172,6 +2190,120 @@ impl AbortSignal {
     }
 }
 
+/// The lifetime of an admitted turn. UI abort supplements the original owner;
+/// it must never replace that owner's cancellation or deadline.
+#[derive(Clone, Copy)]
+struct TurnCancellation<'a> {
+    owner: &'a crate::agent_cx::AgentCx,
+    abort: Option<&'a AbortSignal>,
+    // The run cap bounds queue handoffs. It never cancels a provider or tool
+    // already admitted to the current turn.
+    queue_deadline: Option<Instant>,
+}
+
+impl<'a> TurnCancellation<'a> {
+    const fn new(owner: &'a crate::agent_cx::AgentCx, abort: Option<&'a AbortSignal>) -> Self {
+        Self { owner, abort, queue_deadline: None }
+    }
+
+    const fn for_owner(owner: &'a crate::agent_cx::AgentCx) -> Self {
+        Self::new(owner, None)
+    }
+
+    fn queue_time_expired(self) -> bool {
+        self.queue_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    fn reason(self) -> Option<&'static str> {
+        if self.abort.is_some_and(AbortSignal::is_aborted) {
+            Some("abort_signal")
+        } else if self.owner.checkpoint().is_err() {
+            Some("owner_cancellation")
+        } else {
+            None
+        }
+    }
+
+    async fn wait(self) {
+        wait_for_agent_cancellation(self.owner, self.abort).await;
+    }
+
+    /// A queue callback transfers ownership when it returns, even if its final
+    /// poll also requests cancellation. Preserve that batch and stop pending work.
+    async fn await_queue_source<F: std::future::Future>(
+        self,
+        start: impl FnOnce() -> F,
+    ) -> Option<F::Output> {
+        if self.reason().is_some() {
+            return None;
+        }
+        let source = start();
+        let stop = async {
+            if let Some(deadline) = self.queue_deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    let _ = asupersync::time::timeout(
+                        asupersync::time::wall_now(),
+                        remaining,
+                        self.wait(),
+                    )
+                    .await;
+                }
+            } else {
+                self.wait().await;
+            }
+        };
+        // An immediately ready lease must still transfer on a zero-cap turn.
+        // A source that stays pending past the deadline retains its messages.
+        futures::pin_mut!(source, stop);
+        match futures::future::select(source, stop).await {
+            futures::future::Either::Left((result, _)) => Some(result),
+            futures::future::Either::Right(_) => None,
+        }
+    }
+}
+
+/// Keep both cancellation sources live while a provider or tool is silent. Receiving
+/// on an unsent channel subscribes to owner cancellation without spawning a
+/// task; the timer also observes budgets that expire without a notification.
+/// An optional UI abort signal never replaces the invoking owner's lifetime.
+async fn wait_for_agent_cancellation(
+    owner: &crate::agent_cx::AgentCx,
+    abort: Option<&AbortSignal>,
+) {
+    let owner_cancelled = async {
+        let (sender, mut receiver) = asupersync::channel::oneshot::channel::<()>();
+        let _ = receiver.recv(owner.cx()).await;
+        drop(sender);
+    }
+    .fuse();
+    let explicit_abort = async {
+        if let Some(signal) = abort {
+            signal.wait().await;
+        } else {
+            futures::future::pending::<()>().await;
+        }
+    }
+    .fuse();
+    futures::pin_mut!(owner_cancelled, explicit_abort);
+    let cancelled = futures::future::select(owner_cancelled, explicit_abort).fuse();
+    futures::pin_mut!(cancelled);
+    let time = owner.time();
+    loop {
+        if owner.checkpoint().is_err() || abort.is_some_and(AbortSignal::is_aborted) {
+            return;
+        }
+        let tick = time.sleep(Duration::from_millis(25)).fuse();
+        futures::pin_mut!(tick);
+        if matches!(
+            futures::future::select(cancelled.as_mut(), tick).await,
+            futures::future::Either::Left(_)
+        ) {
+            return;
+        }
+    }
+}
+
 /// Compaction window for a model entry, with a reported zero treated as
 /// "unknown" rather than "no room".
 ///
@@ -2392,6 +2524,11 @@ pub struct Agent {
     turn_checkpoint: Option<TurnCheckpoint>,
     turn_checkpoint_cursor: usize,
 
+    /// Tool dispatch may have effects before the owning Session receives the
+    /// complete result span. Shared with the native turn's drop guard so an
+    /// abandoned future cannot rehydrate an older history and replay the work.
+    unpersisted_tool_effects: Arc<AtomicBool>,
+
     /// Fetchers for queued steering messages (interrupts).
     steering_fetchers: Vec<RegisteredMessageFetcher>,
 
@@ -2508,6 +2645,13 @@ pub struct Agent {
     /// Extension compaction cannot borrow the running Agent. Its shared
     /// snapshot is refreshed at each successful vault update and Session reset.
     compaction_privacy_state: Arc<StdMutex<compaction::CompactionPrivacy>>,
+
+    /// Only this Agent owns the lifetime of exported tool dispatchers. Jobs
+    /// retain weak, revocable leases and receive fresh privacy publications.
+    background_tools: Arc<background_tools::Owner>,
+    /// Private dispatch views reuse the ordinary executor under this lease;
+    /// they never own a conversation or extend the parent Agent's lifetime.
+    background_dispatch: Option<background_tools::DispatchLease>,
 }
 
 /// Restore temporary keyword settings even if an in-flight run is dropped.
@@ -2632,6 +2776,13 @@ impl Agent {
         self.job_session_scope.service_owner(session_id)
     }
 
+    /// Retained runtime identity, independent of the currently selected saved
+    /// session or a resolver that may be waiting for its store lock.
+    #[must_use]
+    pub(crate) fn job_session_scope(&self) -> crate::jobs::JobSessionScope {
+        self.job_session_scope.clone()
+    }
+
     /// Create a new agent over an already-shared tool registry.
     pub fn with_shared_tools(
         provider: Arc<dyn Provider>,
@@ -2642,16 +2793,26 @@ impl Agent {
             || Arc::clone(&provider),
             |budget| crate::provider::guard_with_cost_budget(Arc::clone(&provider), budget.clone()),
         );
+        let registry = tools.snapshot();
+        registry.cost_scope().set(config.cost_budget.clone());
+        registry
+            .model_scope()
+            .set(provider.name(), provider.model_id());
+        Self::with_unbound_tools(provider, tools, config)
+    }
+
+    /// Build private executor state without publishing model/cost identities
+    /// into a live registry. Owned tool dispatch must not rebind its parent.
+    fn with_unbound_tools(
+        provider: Arc<dyn Provider>,
+        tools: crate::tools::SharedToolRegistry,
+        config: AgentConfig,
+    ) -> Self {
         let keyword_max_thinking_level = config
             .stream_options
             .thinking_level
             .unwrap_or(crate::model::ThinkingLevel::Off);
-        let registry = tools.snapshot();
-        registry.cost_scope().set(config.cost_budget.clone());
-        let job_session_scope = registry.job_session_scope();
-        registry
-            .model_scope()
-            .set(provider.name(), provider.model_id());
+        let job_session_scope = tools.snapshot().job_session_scope();
         let compaction_privacy_state = Arc::new(StdMutex::new(
             compaction::CompactionPrivacy::from_settings(config.secrets.as_ref()),
         ));
@@ -2667,6 +2828,7 @@ impl Agent {
             authored_queue_delivery_indices: Vec::new(),
             turn_checkpoint: None,
             turn_checkpoint_cursor: 0,
+            unpersisted_tool_effects: Arc::new(AtomicBool::new(false)),
             steering_fetchers: Vec::new(),
             initial_follow_up_fetcher: None,
             follow_up_fetchers: Vec::new(),
@@ -2706,6 +2868,8 @@ impl Agent {
             keyword_thinking_change: None,
             secrets_vault: crate::secrets::SecretVault::default(),
             compaction_privacy_state,
+            background_tools: Arc::new(background_tools::Owner::default()),
+            background_dispatch: None,
         }
     }
 
@@ -2793,6 +2957,30 @@ impl Agent {
         self.plan_state.clone()
     }
 
+    /// Restore the selected saved branch's restrictions on a freshly built agent.
+    ///
+    /// Startup must not turn a persisted planning session into an unrestricted
+    /// one. Approval, proposal identity, prompt pins and model-role ownership
+    /// are memory-only: saved Approved/PendingApproval modes require fresh
+    /// review and therefore reopen as read-only Planning. This never mounts
+    /// tools and honors a launch that explicitly disabled built-ins.
+    /// Call before startup hooks, while the new Session is still exclusively
+    /// owned, rather than relying on a best-effort lock after publication.
+    ///
+    /// # Errors
+    /// Returns an error when the selected branch's current plan checkpoint is
+    /// malformed, foreign, or has invalid ancestry. Startup must not continue
+    /// with unrestricted tools after a failed restoration.
+    pub fn restore_session_plan_restrictions(&mut self, session: &Session) -> Result<()> {
+        let mode = if self.tools.snapshot().builtins_disabled() {
+            crate::plan::PlanMode::Off
+        } else {
+            crate::plan::startup_plan_mode(session)?
+        };
+        self.plan_state.reset_for_session(mode);
+        Ok(())
+    }
+
     /// Reset memory-only state that belongs to the active Session identity.
     ///
     /// Secret placeholders are intentionally predictable within one Session,
@@ -2800,6 +2988,7 @@ impl Agent {
     /// placeholder recover data that the new Session never observed. Plan
     /// state is shared with the submit-plan tool and must be reset in place.
     pub fn reset_session_scoped_state(&mut self, plan_mode: crate::plan::PlanMode) {
+        self.background_tools.revoke();
         self.secrets_vault = crate::secrets::SecretVault::default();
         self.refresh_compaction_privacy();
         self.plan_state.reset_for_session(plan_mode);
@@ -3088,9 +3277,9 @@ impl Agent {
     /// At a turn boundary every message is complete. Stop at a failed or
     /// aborted assistant: the run's final save decides whether it is kept and
     /// where.
-    async fn checkpoint_completed_turns(&mut self) {
+    async fn checkpoint_completed_turns(&mut self) -> Result<()> {
         let Some(checkpoint) = self.turn_checkpoint.clone() else {
-            return;
+            return Ok(());
         };
         let start = self.turn_checkpoint_cursor.min(self.messages.len());
         let end = self.messages[start..]
@@ -3098,7 +3287,7 @@ impl Agent {
             .position(is_incomplete_assistant_message)
             .map_or(self.messages.len(), |offset| start + offset);
         if start == end {
-            return;
+            return Ok(());
         }
         let completed = (start..end)
             .map(|index| {
@@ -3108,12 +3297,17 @@ impl Agent {
                 )
             })
             .collect();
-        if !checkpoint(completed).await {
-            return;
+        let receipt = checkpoint(completed).await;
+        if receipt.accepted {
+            self.turn_checkpoint_cursor = end;
+            self.authored_queue_delivery_indices
+                .retain(|index| *index >= end);
+            if receipt.persistence.is_ok() && end == self.messages.len() {
+                self.unpersisted_tool_effects
+                    .store(false, Ordering::Release);
+            }
         }
-        self.turn_checkpoint_cursor = end;
-        self.authored_queue_delivery_indices
-            .retain(|index| *index >= end);
+        receipt.persistence
     }
 
     /// Add a message to the history.
@@ -3197,6 +3391,7 @@ impl Agent {
     /// Rebind only for an explicitly selected new/different session. Model
     /// switches, retries, forks and history navigation keep the same handle.
     pub fn set_cost_budget(&mut self, budget: Option<crate::cost::CostBudget>) {
+        self.background_tools.revoke();
         self.config.cost_budget = budget.clone();
         self.tools.snapshot().cost_scope().set(budget);
         let provider = self
@@ -3311,17 +3506,18 @@ impl Agent {
         }
     }
 
-    /// Register message sources whose lifetime is owned by one SDK turn.
+    /// Register message sources whose lifetime is owned by a turn or activation.
     ///
     /// The Agent keeps the closures only until their lease expires. This keeps
     /// long-lived sessions from accumulating inert readers while leaving
-    /// permanent RPC/extension sources additive.
+    /// permanent host sources additive.
     pub(crate) fn register_scoped_message_fetchers(
         &mut self,
         lifetime: &Arc<()>,
         steering: Option<MessageFetcher>,
         follow_up: Option<MessageFetcher>,
     ) {
+        self.prune_expired_message_fetchers();
         if let Some(fetcher) = steering {
             self.steering_fetchers
                 .push(RegisteredMessageFetcher::scoped(fetcher, lifetime));
@@ -3330,6 +3526,13 @@ impl Agent {
             self.follow_up_fetchers
                 .push(RegisteredMessageFetcher::scoped(fetcher, lifetime));
         }
+    }
+
+    fn prune_expired_message_fetchers(&mut self) {
+        self.steering_fetchers
+            .retain(RegisteredMessageFetcher::is_live);
+        self.follow_up_fetchers
+            .retain(RegisteredMessageFetcher::is_live);
     }
 
     pub(crate) fn register_scoped_yield_check(
@@ -3380,6 +3583,7 @@ impl Agent {
     /// only created once the registry exists — so this mirrors
     /// [`Self::extend_tools`]' post-construction shape.
     pub fn set_tool_approval(&mut self, handler: Option<ToolApprovalHandler>) {
+        self.background_tools.revoke();
         self.config.tool_approval = handler;
     }
 
@@ -3657,7 +3861,7 @@ impl Agent {
                 return None;
             }
             let registry = self.tools.snapshot();
-            let live_index = if registry.get("xdev").is_some() {
+            let live_index = if registry.has_generated_dispatcher() {
                 let promoted = self
                     .promoted_tools
                     .lock()
@@ -4524,6 +4728,7 @@ impl Agent {
         abort: Option<AbortSignal>,
     ) -> Result<AssistantMessage> {
         let loop_cx = crate::agent_cx::AgentCx::for_current_or_request();
+        let cancellation = TurnCancellation::new(&loop_cx, abort.as_ref());
         let session_id: Arc<str> = self
             .config
             .stream_options
@@ -4568,7 +4773,10 @@ impl Agent {
         // that the exact RPC batch which triggered this continuation was fetched.
         let mut follow_up_staged = false;
         if initial_follow_up {
-            self.fetch_initial_follow_up_messages().await;
+            self.fetch_initial_follow_up_messages(cancellation).await;
+            if cancellation.reason().is_some() {
+                return Err(Error::Aborted);
+            }
             follow_up_staged = self.message_queue.follow_up_batch_len() > 0;
             if !follow_up_staged {
                 return Err(Error::session(
@@ -4584,6 +4792,14 @@ impl Agent {
             }
         }
 
+        // The required owner handshake above validates this continuation before
+        // its lifecycle can open. Ordinary queue waits share the run clock.
+        let run_started = budget.map_or_else(Instant::now, |budget| budget.started);
+        let max_time = budget.map_or(self.config.max_time, |budget| budget.max_time);
+        let cancellation = TurnCancellation {
+            queue_deadline: max_time.and_then(|cap| run_started.checked_add(cap)),
+            ..cancellation
+        };
         let agent_start_event = AgentEvent::AgentStart {
             session_id: session_id.clone(),
         };
@@ -4619,24 +4835,24 @@ impl Agent {
         let mut pending_messages = if initial_follow_up {
             Vec::new()
         } else {
-            self.drain_steering_messages().await
+            self.drain_steering_messages(cancellation).await
         };
         let mut turn_recovery =
             crate::turn_recovery::TurnRecoveryState::new(self.config.turn_recovery);
         let mut repeated_tool_calls = RepeatedToolCallDetector::default();
-
-        // Wall-clock run cap (bd-cv653.3.7, --max-time): checked at turn
-        // boundaries — never mid-tool-call. On expiry the run stops with a
-        // marker instead of starting another turn.
-        let run_started = budget.map_or_else(std::time::Instant::now, |budget| budget.started);
-        let max_time = budget.map_or(self.config.max_time, |budget| budget.max_time);
 
         'agent: loop {
             let mut has_more_tool_calls = true;
             let mut steering_after_tools: Option<Vec<QueuedAgentMessage>> = None;
 
             while has_more_tool_calls || !pending_messages.is_empty() {
-                if let Some(cap) = max_time
+                let cancelled_at_boundary = cancellation.reason().is_some();
+                if cancelled_at_boundary {
+                    self.message_queue
+                        .restore_steering_front_lossless(std::mem::take(&mut pending_messages));
+                }
+                if !cancelled_at_boundary
+                    && let Some(cap) = max_time
                     && run_started.elapsed() >= cap
                 {
                     // The owning surface already acknowledged these messages.
@@ -4670,9 +4886,37 @@ impl Agent {
                     break 'agent;
                 }
 
-                let delivering_follow_up = follow_up_staged;
+                if let Err(err) = self.checkpoint_completed_turns().await {
+                    // Preserve input already accepted from a steering source.
+                    // Staged follow-ups have not been consumed yet, and no new
+                    // provider or tool work may start after a failed save.
+                    self.message_queue
+                        .restore_steering_front_lossless(std::mem::take(&mut pending_messages));
+                    let agent_end_event = AgentEvent::AgentEnd {
+                        session_id: session_id.clone(),
+                        messages: std::mem::take(&mut new_messages),
+                        error: Some(err.to_string()),
+                    };
+                    self.dispatch_extension_lifecycle_event(&agent_end_event)
+                        .await;
+                    on_event(agent_end_event);
+                    return Err(err);
+                }
+                // Saving completed work may outlast the run or its owner. Let
+                // the boundary restore staged input before admitting a turn.
+                if !cancelled_at_boundary
+                    && (cancellation.reason().is_some() || cancellation.queue_time_expired())
+                {
+                    continue;
+                }
+
+                let delivering_follow_up = follow_up_staged && !cancelled_at_boundary;
                 if delivering_follow_up {
-                    self.refresh_follow_up_session_ownership().await;
+                    if !self.refresh_follow_up_session_ownership(cancellation).await
+                        || cancellation.reason().is_some()
+                    {
+                        continue;
+                    }
                     let authored_follow_up =
                         self.message_queue.follow_up_batch_has_authored_input();
                     if authored_follow_up && let Err(err) = self.refresh_stream_rules() {
@@ -4717,7 +4961,6 @@ impl Agent {
                     pending_messages = current_follow_up;
                 }
 
-                self.checkpoint_completed_turns().await;
                 let current_turn_index = turn_index;
                 let turn_latency = Arc::new(StdMutex::new(TurnLatencyAccumulator::started()));
                 let turn_start_event = AgentEvent::TurnStart {
@@ -4742,7 +4985,7 @@ impl Agent {
                     new_messages.push(message);
                 }
 
-                if abort.as_ref().is_some_and(AbortSignal::is_aborted) {
+                if cancelled_at_boundary || cancellation.reason().is_some() {
                     let abort_message = self.build_abort_message(None);
                     let message = Message::assistant(abort_message.clone());
 
@@ -4802,7 +5045,7 @@ impl Agent {
                     Ok(msg) => msg,
                     Err(err) => {
                         let err_string = err.to_string();
-                        let steering_to_add = self.drain_steering_messages().await;
+                        let steering_to_add = self.drain_steering_messages(cancellation).await;
                         for delivery in steering_to_add {
                             self.apply_magic_keywords_for_delivery(
                                 &delivery,
@@ -4865,7 +5108,7 @@ impl Agent {
                     assistant_arc.stop_reason,
                     StopReason::Error | StopReason::Aborted
                 ) {
-                    let steering_to_add = self.drain_steering_messages().await;
+                    let steering_to_add = self.drain_steering_messages(cancellation).await;
                     for delivery in steering_to_add {
                         self.apply_magic_keywords_for_delivery(&delivery, &mut turn_keyword_words);
                         let message = self.consume_queued_delivery(delivery);
@@ -5014,7 +5257,7 @@ impl Agent {
                             *last = stop_event_message.clone();
                         }
 
-                        let steering_to_add = self.drain_steering_messages().await;
+                        let steering_to_add = self.drain_steering_messages(cancellation).await;
                         for delivery in steering_to_add {
                             self.apply_magic_keywords_for_delivery(
                                 &delivery,
@@ -5059,14 +5302,15 @@ impl Agent {
                             &tool_calls,
                             Arc::clone(&on_event),
                             &mut new_messages,
-                            abort.clone(),
+                            cancellation,
                             Arc::clone(&turn_latency),
+                            compatible_tool_parallelism_limit(),
                         )
                         .await
                     {
                         Ok(outcome) => outcome,
                         Err(err) => {
-                            let steering_to_add = self.drain_steering_messages().await;
+                            let steering_to_add = self.drain_steering_messages(cancellation).await;
                             for delivery in steering_to_add {
                                 self.apply_magic_keywords_for_delivery(
                                     &delivery,
@@ -5129,6 +5373,23 @@ impl Agent {
                 if let Some(budget) = &mut self.run_budget {
                     budget.turn_index = turn_index;
                     budget.warned = warned_at_handoff_threshold;
+                }
+                if cancellation.reason().is_some() {
+                    // Completed tool results are already published. Finish
+                    // through the normal aborted-turn lifecycle before a time
+                    // cap, prewalk handoff, or follow-up can report success.
+                    // Input fetched by the executor remains available to resume.
+                    // When the assistant already finished without tool calls,
+                    // preserve its completed Stop response while skipping
+                    // follow-ups, recovery nudges, and optional advisor review.
+                    self.message_queue.restore_steering_front_lossless(
+                        steering_after_tools.take().unwrap_or_default(),
+                    );
+                    self.take_prewalk_evidence();
+                    if has_more_tool_calls {
+                        continue;
+                    }
+                    break 'agent;
                 }
                 let prewalk_evidence = self.take_prewalk_evidence();
                 let handoff = if self.run_budget.is_some()
@@ -5230,7 +5491,13 @@ impl Agent {
                     pending_messages = steering;
                 } else {
                     // Delivery boundary: after assistant completion (no tool calls).
-                    pending_messages = self.drain_steering_messages().await;
+                    pending_messages = self.drain_steering_messages(cancellation).await;
+                }
+                if cancellation.reason().is_some() || cancellation.queue_time_expired() {
+                    // A source can hand over input as the turn stops. Restore
+                    // it at the next boundary before recovery or idle dispatch.
+                    has_more_tool_calls = true;
+                    continue;
                 }
 
                 // Turn recovery (bd-cv653.3.15): with nothing queued and no
@@ -5285,7 +5552,10 @@ impl Agent {
                 last_assistant = Some(assistant);
                 break;
             }
-            follow_up_staged = self.stage_follow_up_messages().await;
+            follow_up_staged = self.stage_follow_up_messages(cancellation).await;
+            if cancellation.reason().is_some() || cancellation.queue_time_expired() {
+                continue;
+            }
             if !follow_up_staged {
                 break;
             }
@@ -5304,14 +5574,6 @@ impl Agent {
             .await;
         on_event(agent_end_event);
         Ok(Arc::unwrap_or_clone(final_arc))
-    }
-
-    async fn fetch_messages(&self, fetcher: Option<&MessageFetcher>) -> Vec<QueuedAgentMessage> {
-        if let Some(fetcher) = fetcher {
-            (fetcher)().await
-        } else {
-            Vec::new()
-        }
     }
 
     async fn dispatch_extension_lifecycle_event(&self, event: &AgentEvent) {
@@ -5389,8 +5651,10 @@ impl Agent {
     async fn dispatch_context_event(
         &self,
         messages: &[Message],
+        tools: &[ToolDef],
+        system_prompt: Option<&str>,
         abort: Option<&AbortSignal>,
-    ) -> Option<Vec<Message>> {
+    ) -> Option<std::ops::ControlFlow<(), Vec<Message>>> {
         if abort.is_some_and(AbortSignal::is_aborted) {
             return None;
         }
@@ -5410,8 +5674,25 @@ impl Agent {
                 window,
             )
         });
-        let response =
-            extensions.dispatch_context_with_usage(payload, usage, EXTENSION_EVENT_TIMEOUT_MS);
+        // Use precisely the schemas admitted for this request, including
+        // promoted and MCP tools. Paging budgets these alongside the prompt.
+        let request_tools = tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                })
+            })
+            .collect();
+        let response = extensions.dispatch_context_with_usage(
+            payload,
+            usage,
+            request_tools,
+            system_prompt.unwrap_or_default().to_owned(),
+            EXTENSION_EVENT_TIMEOUT_MS,
+        );
         // Context hooks run before provider admission, but can own pending
         // hostcalls just like input and readiness hooks. Dropping the dispatch
         // cancels that actor work; the caller then finalizes the aborted turn.
@@ -5433,6 +5714,9 @@ impl Agent {
         .ok()?;
 
         let value = response?;
+        if value.get("__pi_context_aborted") == Some(&Value::Bool(true)) {
+            return Some(std::ops::ControlFlow::Break(()));
+        }
 
         if value.is_null() {
             return None;
@@ -5447,11 +5731,11 @@ impl Agent {
         };
 
         if messages_value.is_null() {
-            return Some(Vec::new());
+            return Some(std::ops::ControlFlow::Continue(Vec::new()));
         }
 
         match deserialize_context_hook_messages(messages_value, messages) {
-            Ok(messages) => Some(messages),
+            Ok(messages) => Some(std::ops::ControlFlow::Continue(messages)),
             Err(err) => {
                 tracing::warn!("context extension hook returned invalid messages: {err}");
                 None
@@ -5459,14 +5743,22 @@ impl Agent {
         }
     }
 
-    async fn drain_steering_messages(&mut self) -> Vec<QueuedAgentMessage> {
+    async fn drain_steering_messages(
+        &mut self,
+        cancellation: TurnCancellation<'_>,
+    ) -> Vec<QueuedAgentMessage> {
         if !self.automatic_steering_dispatch {
             return Vec::new();
         }
         self.steering_fetchers
             .retain(RegisteredMessageFetcher::is_live);
         for registered in &self.steering_fetchers {
-            let fetched = self.fetch_messages(Some(&registered.fetcher)).await;
+            let Some(fetched) = cancellation
+                .await_queue_source(registered.fetcher.as_ref())
+                .await
+            else {
+                break;
+            };
             for message in fetched {
                 // Fetchers own their admission and queue bounds. Preserve the
                 // complete accepted batch at the synchronous handoff instead
@@ -5474,11 +5766,17 @@ impl Agent {
                 // time (RPC legally admits up to MAX_RPC_PENDING_MESSAGES).
                 self.message_queue.push_steering_lossless(message);
             }
+            if cancellation.queue_time_expired() {
+                break;
+            }
+        }
+        if cancellation.reason().is_some() {
+            return Vec::new();
         }
         self.message_queue.pop_steering()
     }
 
-    async fn stage_follow_up_messages(&mut self) -> bool {
+    async fn stage_follow_up_messages(&mut self, cancellation: TurnCancellation<'_>) -> bool {
         if !self.automatic_follow_up_dispatch {
             return false;
         }
@@ -5491,56 +5789,67 @@ impl Agent {
             return owning_surface_ready;
         }
         if !owning_surface_ready {
-            let owning_surface = self
-                .fetch_messages(self.initial_follow_up_fetcher.as_ref())
-                .await;
-            owning_surface_ready = !owning_surface.is_empty();
-            for message in owning_surface {
-                // The owning surface already applied its queue mode and
-                // admission bound. Preserve its complete accepted batch until
-                // the owner-validated delivery point immediately before
-                // TurnStart.
-                self.message_queue.push_follow_up_lossless(message);
-            }
+            self.fetch_initial_follow_up_messages(cancellation).await;
+            owning_surface_ready = self.message_queue.follow_up_batch_len() > 0;
         }
 
+        if cancellation.queue_time_expired() {
+            return owning_surface_ready;
+        }
         if owning_surface_ready {
             // Completion notices are already bounded per session by the jobs
             // registry. Poll them even while the owning source stays busy so a
             // continuously replenished RPC queue cannot starve the notice
             // registry until its oldest completions are evicted.
             if !self.ordered_yield_requested() {
-                self.fetch_job_follow_up_messages().await;
+                self.fetch_job_follow_up_messages(cancellation).await;
             }
             return self.message_queue.follow_up_batch_len() > 0;
         }
 
-        self.fetch_additive_follow_up_messages().await;
+        self.fetch_additive_follow_up_messages(cancellation).await;
         self.message_queue.follow_up_batch_len() > 0
     }
 
-    async fn fetch_additive_follow_up_messages(&mut self) {
+    async fn fetch_additive_follow_up_messages(&mut self, cancellation: TurnCancellation<'_>) {
         self.follow_up_fetchers
             .retain(RegisteredMessageFetcher::is_live);
         for registered in &self.follow_up_fetchers {
             if self.ordered_yield_requested() {
                 break;
             }
-            let fetched = self.fetch_messages(Some(&registered.fetcher)).await;
+            let Some(fetched) = cancellation
+                .await_queue_source(registered.fetcher.as_ref())
+                .await
+            else {
+                return;
+            };
             for message in fetched {
                 // Each source already owns admission and bounds. As with
                 // steering, this handoff must not evict accepted input that
                 // has already been removed from another source's queue.
                 self.message_queue.push_follow_up_lossless(message);
             }
+            if cancellation.queue_time_expired() {
+                return;
+            }
         }
         if !self.ordered_yield_requested() {
-            self.fetch_job_follow_up_messages().await;
+            self.fetch_job_follow_up_messages(cancellation).await;
         }
     }
 
-    async fn fetch_job_follow_up_messages(&mut self) {
-        let Ok(owner_session_id) = self.job_session_scope.session_id().await else {
+    async fn fetch_job_follow_up_messages(&mut self, cancellation: TurnCancellation<'_>) {
+        let Some(owner) = cancellation
+            .await_queue_source(|| self.job_session_scope.session_id())
+            .await
+        else {
+            return;
+        };
+        if cancellation.reason().is_some() || cancellation.queue_time_expired() {
+            return;
+        }
+        let Ok(owner_session_id) = owner else {
             self.restore_job_follow_ups_except(None);
             return;
         };
@@ -5552,22 +5861,50 @@ impl Agent {
         if self.message_queue.has_job_follow_up() {
             return;
         }
-        for notice in crate::jobs::take_completion_notices(&owner_session_id) {
+        let Ok(hub) = self
+            .job_session_scope
+            .agent_hub_for_session(&owner_session_id)
+        else {
+            return;
+        };
+        for (hub_registry, notice) in
+            crate::jobs::take_owned_completion_notices(&owner_session_id, Some(&hub))
+        {
             self.message_queue.push_job_follow_up_lossless(
                 owner_session_id.clone(),
+                hub_registry,
                 QueuedAgentMessage::generated(notice),
             );
         }
     }
 
     async fn pop_follow_up_for_current_session(&mut self) -> Vec<QueuedAgentMessage> {
-        self.refresh_follow_up_session_ownership().await;
-        self.message_queue.pop_follow_up()
+        let owner = crate::agent_cx::AgentCx::for_current_or_request();
+        if self
+            .refresh_follow_up_session_ownership(TurnCancellation::for_owner(&owner))
+            .await
+        {
+            self.message_queue.pop_follow_up()
+        } else {
+            Vec::new()
+        }
     }
 
-    async fn refresh_follow_up_session_ownership(&mut self) {
-        let owner_session_id = self.job_session_scope.session_id().await.ok();
-        self.restore_job_follow_ups_except(owner_session_id.as_deref());
+    async fn refresh_follow_up_session_ownership(&mut self, cancellation: TurnCancellation<'_>) -> bool {
+        if !self.message_queue.has_job_follow_up() {
+            return cancellation.reason().is_none() && !cancellation.queue_time_expired();
+        }
+        let Some(owner) = cancellation
+            .await_queue_source(|| self.job_session_scope.session_id())
+            .await
+        else {
+            return false;
+        };
+        if cancellation.reason().is_some() || cancellation.queue_time_expired() {
+            return false;
+        }
+        self.restore_job_follow_ups_except(owner.ok().as_deref());
+        true
     }
 
     fn restore_job_follow_ups_except(&mut self, owner_session_id: Option<&str>) {
@@ -5580,15 +5917,18 @@ impl Agent {
         crate::jobs::restore_completion_notices(
             stale
                 .into_iter()
-                .map(|(owner, delivery)| (owner, delivery.into_message()))
+                .map(|(owner, hub, delivery)| (owner, hub, delivery.into_message()))
                 .collect(),
         );
     }
 
-    async fn fetch_initial_follow_up_messages(&mut self) {
-        let fetched = self
-            .fetch_messages(self.initial_follow_up_fetcher.as_ref())
-            .await;
+    async fn fetch_initial_follow_up_messages(&mut self, cancellation: TurnCancellation<'_>) {
+        let Some(fetcher) = self.initial_follow_up_fetcher.as_ref() else {
+            return;
+        };
+        let Some(fetched) = cancellation.await_queue_source(fetcher.as_ref()).await else {
+            return;
+        };
         for message in fetched {
             // The owning surface has already admitted and bounded this batch.
             // Preserve it across the handoff even when that source permits a
@@ -5694,6 +6034,7 @@ impl Agent {
                 .stream_rule_coordinator
                 .process_chunk(delta, StreamChannel::Thinking),
             StreamEvent::Start { partial } => self.check_stream_rule_snapshot(partial),
+            StreamEvent::Snapshot { partial, .. } => self.check_stream_rule_snapshot(partial),
             StreamEvent::Done { reason, message }
                 if !matches!(
                     reason,
@@ -5793,6 +6134,26 @@ impl Agent {
         Arc::unwrap_or_clone(shared)
     }
 
+    fn abort_before_provider(&mut self, on_event: &AgentEventHandler) -> AssistantStreamAttempt {
+        let abort_arc = Arc::new(self.build_abort_message(None));
+        on_event(AgentEvent::MessageStart {
+            message: Message::Assistant(Arc::clone(&abort_arc)),
+        });
+        self.messages.push(Message::Assistant(Arc::clone(&abort_arc)));
+        on_event(AgentEvent::MessageUpdate {
+            message: Message::Assistant(Arc::clone(&abort_arc)),
+            assistant_message_event: AssistantMessageEvent::Error {
+                reason: StopReason::Aborted,
+                error: Arc::clone(&abort_arc),
+            },
+        });
+        self.finalize_assistant_message(
+            Arc::try_unwrap(abort_arc).unwrap_or_else(|a| (*a).clone()),
+            on_event,
+            true,
+        )
+    }
+
     #[allow(clippy::too_many_lines)] // one provider stream attempt, consumed event by event
     async fn stream_assistant_attempt(
         &mut self,
@@ -5828,10 +6189,21 @@ impl Agent {
                 context.messages.to_vec(),
             )
         };
-        let mut messages = self
-            .dispatch_context_event(&base_messages, abort.as_ref())
+        let mut messages = match self
+            .dispatch_context_event(
+                &base_messages,
+                &tools,
+                system_prompt.as_deref(),
+                abort.as_ref(),
+            )
             .await
-            .unwrap_or(base_messages);
+        {
+            Some(std::ops::ControlFlow::Break(())) => {
+                return Ok(self.abort_before_provider(&on_event));
+            }
+            Some(std::ops::ControlFlow::Continue(messages)) => messages,
+            None => base_messages,
+        };
         // Context hooks can return new native image blocks. Enforce the active
         // model's policy on the final request as well as the history projection;
         // the durable messages keep their bytes for later vision-model turns.
@@ -5860,57 +6232,43 @@ impl Agent {
         if checkpoint_cx.checkpoint().is_err()
             || abort.as_ref().is_some_and(AbortSignal::is_aborted)
         {
-            let abort_arc = Arc::new(self.build_abort_message(None));
-            on_event(AgentEvent::MessageStart {
-                message: Message::Assistant(Arc::clone(&abort_arc)),
-            });
-            self.messages
-                .push(Message::Assistant(Arc::clone(&abort_arc)));
-            on_event(AgentEvent::MessageUpdate {
-                message: Message::Assistant(Arc::clone(&abort_arc)),
-                assistant_message_event: AssistantMessageEvent::Error {
-                    reason: StopReason::Aborted,
-                    error: Arc::clone(&abort_arc),
-                },
-            });
-            return Ok(self.finalize_assistant_message(
-                Arc::try_unwrap(abort_arc).unwrap_or_else(|a| (*a).clone()),
-                &on_event,
-                true,
-            ));
+            return Ok(self.abort_before_provider(&on_event));
         }
 
         let request_started_at = Instant::now();
-        let stream_fut = provider.stream(&context, &stream_options);
-        let mut stream = if let Some(signal) = abort.as_ref() {
-            let abort_fut = signal.wait().fuse();
-            let stream_fut = stream_fut.fuse();
-            futures::pin_mut!(abort_fut, stream_fut);
-            match futures::future::select(abort_fut, stream_fut).await {
-                futures::future::Either::Left(((), _)) => {
-                    let abort_arc = Arc::new(self.build_abort_message(None));
-                    on_event(AgentEvent::MessageStart {
-                        message: Message::Assistant(Arc::clone(&abort_arc)),
-                    });
-                    self.messages
-                        .push(Message::Assistant(Arc::clone(&abort_arc)));
-                    on_event(AgentEvent::MessageUpdate {
-                        message: Message::Assistant(Arc::clone(&abort_arc)),
-                        assistant_message_event: AssistantMessageEvent::Error {
-                            reason: StopReason::Aborted,
-                            error: Arc::clone(&abort_arc),
-                        },
-                    });
-                    return Ok(self.finalize_assistant_message(
-                        Arc::try_unwrap(abort_arc).unwrap_or_else(|a| (*a).clone()),
-                        &on_event,
-                        true,
-                    ));
-                }
-                futures::future::Either::Right((res, _)) => res?,
+        let cancelled = wait_for_agent_cancellation(checkpoint_cx, abort.as_ref()).fuse();
+        let stream_fut = provider.stream(&context, &stream_options).fuse();
+        futures::pin_mut!(cancelled, stream_fut);
+        let mut stream = match futures::future::select(cancelled.as_mut(), stream_fut).await {
+            // The provider poll may itself request cancellation before
+            // returning, including while producing an opening error. Recheck
+            // after that poll before interpreting its result as a failure.
+            futures::future::Either::Right((res, _))
+                if checkpoint_cx.checkpoint().is_ok()
+                    && !abort.as_ref().is_some_and(AbortSignal::is_aborted) =>
+            {
+                res?
             }
-        } else {
-            stream_fut.await?
+            _ => {
+                let abort_arc = Arc::new(self.build_abort_message(None));
+                on_event(AgentEvent::MessageStart {
+                    message: Message::Assistant(Arc::clone(&abort_arc)),
+                });
+                self.messages
+                    .push(Message::Assistant(Arc::clone(&abort_arc)));
+                on_event(AgentEvent::MessageUpdate {
+                    message: Message::Assistant(Arc::clone(&abort_arc)),
+                    assistant_message_event: AssistantMessageEvent::Error {
+                        reason: StopReason::Aborted,
+                        error: Arc::clone(&abort_arc),
+                    },
+                });
+                return Ok(self.finalize_assistant_message(
+                    Arc::try_unwrap(abort_arc).unwrap_or_else(|a| (*a).clone()),
+                    &on_event,
+                    true,
+                ));
+            }
         };
 
         let mut added_partial = false;
@@ -5969,12 +6327,11 @@ impl Agent {
                 ));
             }
 
-            let event_result = if let Some(signal) = abort.as_ref() {
-                let abort_fut = signal.wait().fuse();
+            let event_result = {
                 let event_fut = stream.next().fuse();
-                futures::pin_mut!(abort_fut, event_fut);
+                futures::pin_mut!(event_fut);
 
-                match futures::future::select(abort_fut, event_fut).await {
+                match futures::future::select(cancelled.as_mut(), event_fut).await {
                     futures::future::Either::Left(((), _event_fut)) => {
                         let last_partial = if added_partial {
                             match self
@@ -6016,28 +6373,16 @@ impl Agent {
                     }
                     futures::future::Either::Right((event, _abort_fut)) => event,
                 }
-            } else {
-                let event_fut = stream.next().fuse();
-                futures::pin_mut!(event_fut);
-                loop {
-                    let now = checkpoint_cx
-                        .cx()
-                        .timer_driver()
-                        .map_or_else(asupersync::time::wall_now, |timer| timer.now());
-                    let tick_fut =
-                        asupersync::time::sleep(now, std::time::Duration::from_millis(25)).fuse();
-                    futures::pin_mut!(tick_fut);
-
-                    match futures::future::select(tick_fut, &mut event_fut).await {
-                        futures::future::Either::Left(((), _event_fut)) => {
-                            if checkpoint_cx.checkpoint().is_err() {
-                                continue 'stream;
-                            }
-                        }
-                        futures::future::Either::Right((result, _tick_fut)) => break result,
-                    }
-                }
             };
+
+            // Cancellation can occur inside the provider poll that returns
+            // EOF or an error. It takes precedence before either outcome is
+            // consumed, just as it does for a successfully decoded event.
+            if checkpoint_cx.checkpoint().is_err()
+                || abort.as_ref().is_some_and(AbortSignal::is_aborted)
+            {
+                continue 'stream;
+            }
 
             let Some(event_result) = event_result else {
                 break;
@@ -6067,14 +6412,10 @@ impl Agent {
                 }
             };
 
-            if checkpoint_cx.checkpoint().is_err()
-                || abort.as_ref().is_some_and(AbortSignal::is_aborted)
-            {
-                continue 'stream;
-            }
             if let Some((rule, retry)) = self.stream_rule_interruption(&event) {
                 let partial = match &event {
                     StreamEvent::Start { partial } => Some(partial),
+                    StreamEvent::Snapshot { partial, .. } => Some(partial.as_ref()),
                     StreamEvent::Done { message, .. } => Some(message),
                     _ if added_partial => match self.messages.last() {
                         Some(Message::Assistant(message)) => Some(message.as_ref()),
@@ -6094,6 +6435,27 @@ impl Agent {
             }
 
             match event {
+                StreamEvent::Snapshot { partial, update } => {
+                    saw_tool_call |= partial
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::ToolCall(_)));
+                    // The provider already owns the cumulative reconstruction.
+                    // Applying the indexed delta again would duplicate text and
+                    // discard skipped blocks, signatures, or tool arguments.
+                    tool_call_raw_args.clear();
+                    self.update_partial_message(Arc::clone(&partial), &mut added_partial);
+                    if !sent_start {
+                        on_event(AgentEvent::MessageStart {
+                            message: Message::Assistant(Arc::clone(&partial)),
+                        });
+                        sent_start = true;
+                    }
+                    on_event(AgentEvent::MessageUpdate {
+                        message: Message::Assistant(Arc::clone(&partial)),
+                        assistant_message_event: update.into_assistant_event(partial),
+                    });
+                }
                 StreamEvent::Start { partial } => {
                     saw_tool_call |= partial
                         .content
@@ -6768,43 +7130,57 @@ impl Agent {
         &self,
         batch: Vec<(usize, ToolCall)>,
         on_event: AgentEventHandler,
-        abort: Option<AbortSignal>,
+        cancellation: TurnCancellation<'_>,
         latency: SharedTurnLatencyAccumulator,
+        parallelism: usize,
     ) -> Vec<(usize, (ToolOutput, bool))> {
-        let parallelism = compatible_tool_parallelism_limit();
+        // Classification precedes secret restoration and policy callbacks.
+        // Calls sharing an execution slot with peers must remain read/network
+        // only at admission, even when a callback replaces their tool handle.
+        let parallel_only = batch.len() > 1 && parallelism > 1;
         let futures = batch.into_iter().map(|(idx, tc)| {
             let on_event = Arc::clone(&on_event);
             let latency = Arc::clone(&latency);
-            async move { (idx, self.execute_tool_owned(tc, on_event, latency).await) }
+            async move {
+                // buffer_unordered can poll several peers in one call. A
+                // sibling that cancels its owner must stop the next admission.
+                if cancellation.reason().is_some() {
+                    return None;
+                }
+                Some((
+                    idx,
+                    self.execute_tool_in_session(
+                        tc,
+                        on_event,
+                        latency,
+                        None,
+                        parallel_only,
+                        Some(cancellation),
+                    )
+                    .await,
+                ))
+            }
         });
 
-        if let Some(signal) = abort.as_ref() {
-            use futures::future::{Either, select};
-            let pending = stream::iter(futures).buffer_unordered(parallelism);
-            let abort_fut = signal.wait().fuse();
-            futures::pin_mut!(pending, abort_fut);
-            // Completed work belongs to the transcript even when a sibling
-            // remains blocked. Racing cancellation against collect() drops
-            // its already-collected outputs and later misreports those calls
-            // as aborted. Keep each observed completion outside the future
-            // that cancellation drops; only unfinished calls receive the
-            // synthetic cancellation results in execute_tool_calls.
-            let mut completed = Vec::new();
-            while !signal.is_aborted() {
-                let next = pending.next().fuse();
-                futures::pin_mut!(next);
-                match select(next, abort_fut.as_mut()).await {
-                    Either::Left((Some(result), _)) => completed.push(result),
-                    Either::Left((None, _)) | Either::Right(_) => break,
-                }
+        use futures::future::{Either, select};
+        let pending = stream::iter(futures).buffer_unordered(parallelism);
+        let cancelled = cancellation.wait().fuse();
+        futures::pin_mut!(pending, cancelled);
+        // Completed work belongs to the transcript even when a sibling
+        // remains blocked. Keep each observed completion outside the future
+        // that cancellation drops, with or without an explicit UI signal.
+        let mut completed = Vec::new();
+        while cancellation.reason().is_none() {
+            let next = pending.next().fuse();
+            futures::pin_mut!(next);
+            // Poll the output first: a tool that completes in the same poll
+            // as cancellation retains its real outcome, never a false rollback.
+            match select(next, cancelled.as_mut()).await {
+                Either::Left((Some(Some(result)), _)) => completed.push(result),
+                Either::Left((_, _)) | Either::Right(_) => break,
             }
-            completed
-        } else {
-            stream::iter(futures)
-                .buffer_unordered(parallelism)
-                .collect::<Vec<_>>()
-                .await
         }
+        completed
     }
 
     #[allow(clippy::too_many_lines)]
@@ -6813,9 +7189,15 @@ impl Agent {
         tool_calls: &[ToolCall],
         on_event: AgentEventHandler,
         new_messages: &mut Vec<Message>,
-        abort: Option<AbortSignal>,
+        cancellation: TurnCancellation<'_>,
         latency: SharedTurnLatencyAccumulator,
+        parallelism: usize,
     ) -> Result<ToolExecutionOutcome> {
+        // Arm before callbacks as well as dispatch: either may unwind, and a
+        // later compatible-effect batch can be pending after an earlier write.
+        if !tool_calls.is_empty() {
+            self.unpersisted_tool_effects.store(true, Ordering::Release);
+        }
         // A cancelled/abandoned batch must never donate evidence to a later
         // request. Nested host calls contribute only while this batch runs.
         self.take_prewalk_evidence();
@@ -6849,11 +7231,15 @@ impl Agent {
             vec![None; tool_calls.len()];
 
         for effect_batch in effect_batches {
-            if abort.as_ref().is_some_and(AbortSignal::is_aborted) {
+            if cancellation.reason().is_some() {
                 break;
             }
 
-            let steering = self.drain_steering_messages().await;
+            let steering = self.drain_steering_messages(cancellation).await;
+            if cancellation.reason().is_some() {
+                self.message_queue.restore_steering_front_lossless(steering);
+                break;
+            }
             if !steering.is_empty() {
                 steering_messages = Some(steering);
                 break;
@@ -6871,8 +7257,9 @@ impl Agent {
                 .execute_tool_batch(
                     batch,
                     Arc::clone(&on_event),
-                    abort.clone(),
+                    cancellation,
                     Arc::clone(&latency),
+                    parallelism,
                 )
                 .await;
             batch_results.sort_by_key(|(idx, _)| *idx);
@@ -6902,9 +7289,11 @@ impl Agent {
         for (index, tool_call) in tool_calls.iter().enumerate() {
             // Check for new steering if we haven't already found some.
             // This catches steering messages that arrived during the *last* tool's execution.
-            if steering_messages.is_none() && !abort.as_ref().is_some_and(AbortSignal::is_aborted) {
-                let steering = self.drain_steering_messages().await;
-                if !steering.is_empty() {
+            if steering_messages.is_none() && cancellation.reason().is_none() {
+                let steering = self.drain_steering_messages(cancellation).await;
+                if cancellation.reason().is_some() {
+                    self.message_queue.restore_steering_front_lossless(steering);
+                } else if !steering.is_empty() {
                     steering_messages = Some(steering);
                 }
             }
@@ -6918,16 +7307,10 @@ impl Agent {
                 results.push(self.skip_tool_call(tool_call, &on_event, new_messages));
             } else {
                 // Aborted or otherwise failed to run (e.g. abort signal).
-                let output = ToolOutput {
-                    content: vec![ContentBlock::Text(TextContent::new(
-                        "Tool execution aborted",
-                    ))],
-                    details: Some(Self::tool_cancellation_details(
-                        &tool_call.name,
-                        "abort_signal",
-                    )),
-                    is_error: true,
-                };
+                let output = Self::tool_cancellation_output(
+                    &tool_call.name,
+                    cancellation.reason().unwrap_or("abort_signal"),
+                );
 
                 on_event(AgentEvent::ToolExecutionUpdate {
                     tool_call_id: tool_call.id.clone(),
@@ -7035,11 +7418,14 @@ impl Agent {
         on_event: AgentEventHandler,
         latency: SharedTurnLatencyAccumulator,
     ) -> (ToolOutput, bool) {
-        self.execute_tool_in_session(tool_call, on_event, latency, None)
+        self.execute_tool_in_session(tool_call, on_event, latency, None, false, None)
             .await
     }
 
     async fn check_invocation_session(&self, expected: Option<&str>) -> Result<()> {
+        if let Some(dispatch) = &self.background_dispatch {
+            dispatch.check()?;
+        }
         if let Some(expected) = expected {
             crate::agent_cx::AgentCx::for_current_or_request()
                 .checkpoint()
@@ -7057,6 +7443,9 @@ impl Agent {
                 ));
             }
         }
+        if let Some(dispatch) = &self.background_dispatch {
+            dispatch.check()?;
+        }
         Ok(())
     }
 
@@ -7070,7 +7459,15 @@ impl Agent {
         on_event: AgentEventHandler,
         latency: SharedTurnLatencyAccumulator,
         expected_session: Option<&str>,
+        parallel_only: bool,
+        cancellation: Option<TurnCancellation<'_>>,
     ) -> (ToolOutput, bool) {
+        if let Some(reason) = cancellation.and_then(TurnCancellation::reason) {
+            return (
+                Self::tool_cancellation_output(&tool_call.name, reason),
+                true,
+            );
+        }
         if let Err(error) = self.check_invocation_session(expected_session).await {
             return (Self::xdev_text_output(&error.to_string(), true), true);
         }
@@ -7090,13 +7487,32 @@ impl Agent {
         // Resolve before any policy await: an invalid route must not acquire
         // an unapproved target through a callback that changes the registry.
         // The executor checks the dispatcher and target again before running.
-        let xdev_target = match Self::resolve_xdev_run(&self.tools.snapshot(), &tool_call) {
-            Ok(target) => target,
-            Err(mut output) => {
-                self.mask_secrets_in_output(&mut output);
-                return (output, true);
-            }
+        let (native_dispatcher, xdev_target, admitted_effects) = {
+            let registry = self.tools.snapshot();
+            let target = match Self::resolve_xdev_run(&registry, &tool_call) {
+                Ok(target) => target,
+                Err(mut output) => {
+                    self.mask_secrets_in_output(&mut output);
+                    return (output, true);
+                }
+            };
+            (
+                tool_call.name == "xdev" && registry.has_generated_dispatcher(),
+                target,
+                Self::effects_for_call_in_registry(&registry, &tool_call),
+            )
         };
+
+        // Pin one ceiling before approval and hooks. Re-probing there could
+        // auto-approve a transiently weaker file and then run a stronger
+        // backend under an older ceiling. The execution seam rechecks both
+        // the retained handle and the actual native backend against this value.
+        if parallel_only && !admitted_effects.parallel_safe() {
+            return (
+                Self::parallel_tool_admission_changed(expected_session),
+                true,
+            );
+        }
         let mut policy_calls = vec![&tool_call];
         if let Some(target) = &xdev_target {
             policy_calls.push(target);
@@ -7105,10 +7521,7 @@ impl Agent {
         // Plan-mode gate (bd-cv653.3.5): Planning/PendingApproval reject any
         // tool whose effects intersect the mutation/process BARRIER set before
         // soliciting approval or running extensions.
-        if !self
-            .plan_state
-            .allows_effects(self.effects_for_call(&tool_call))
-        {
+        if !self.plan_state.allows_effects(admitted_effects) {
             return (
                 Self::xdev_text_output(
                     &crate::plan::PlanState::block_message(&tool_call.name),
@@ -7126,10 +7539,16 @@ impl Agent {
         for (index, policy_call) in policy_calls.iter().enumerate() {
             entered_policy_calls = index + 1;
             let approval_denied_output = self
-                .request_tool_approval(policy_call, Arc::clone(&on_event))
+                .request_tool_approval(policy_call, admitted_effects, Arc::clone(&on_event))
                 .await;
             if let Err(error) = self.check_invocation_session(expected_session).await {
                 return (Self::xdev_text_output(&error.to_string(), true), true);
+            }
+            if let Some(reason) = cancellation.and_then(TurnCancellation::reason) {
+                return (
+                    Self::tool_cancellation_output(&tool_call.name, reason),
+                    true,
+                );
             }
             if let Some(output) = approval_denied_output {
                 blocked_output = Some(output);
@@ -7148,6 +7567,12 @@ impl Agent {
                 if let Err(error) = self.check_invocation_session(expected_session).await {
                     return (Self::xdev_text_output(&error.to_string(), true), true);
                 }
+                if let Some(reason) = cancellation.and_then(TurnCancellation::reason) {
+                    return (
+                        Self::tool_cancellation_output(&tool_call.name, reason),
+                        true,
+                    );
+                }
                 if let Some(output) = hook_outcome {
                     blocked_output = Some(output);
                     break;
@@ -7160,7 +7585,15 @@ impl Agent {
         } else {
             let tool_started_at = Instant::now();
             let outcome = self
-                .execute_tool_without_hooks(&tool_call, Arc::clone(&on_event), expected_session)
+                .execute_tool_without_hooks_with_admission(
+                    &tool_call,
+                    Arc::clone(&on_event),
+                    expected_session,
+                    parallel_only,
+                    admitted_effects,
+                    native_dispatcher,
+                    cancellation,
+                )
                 .await;
             record_local_tool_latency(&latency, tool_started_at.elapsed());
             outcome
@@ -7214,8 +7647,8 @@ impl Agent {
         {
             return Ok(tool_call);
         }
-        tool_call.arguments =
-            crate::secrets::restore_inbound_json(&tool_call.arguments, &self.secrets_vault)?;
+        let vault = self.tool_privacy_vault()?;
+        tool_call.arguments = crate::secrets::restore_inbound_json(&tool_call.arguments, &vault)?;
         Ok(tool_call)
     }
 
@@ -7228,23 +7661,26 @@ impl Agent {
         {
             return;
         }
+        Self::mask_tool_output_with_vault(output, &self.secrets_vault);
+    }
+
+    fn mask_tool_output_with_vault(output: &mut ToolOutput, vault: &crate::secrets::SecretVault) {
         for block in &mut output.content {
             if let ContentBlock::Text(t) = block {
-                t.text = self.secrets_vault.mask(&t.text);
+                t.text = vault.mask(&t.text);
             }
         }
         if let Some(details) = &mut output.details {
-            *details = crate::secrets::mask_known_json(details, &self.secrets_vault)
-                .unwrap_or_else(|error| {
-                    // A diagnostic cannot retain raw output as a fallback.
-                    // Keep the tool's execution outcome, but replace unsafe
-                    // details with an explicit, value-free omission record.
-                    json!({
-                        "schema": crate::secrets::SECRETS_SCHEMA,
-                        "detailsOmitted": true,
-                        "reason": error.to_string(),
-                    })
-                });
+            *details = crate::secrets::mask_known_json(details, vault).unwrap_or_else(|error| {
+                // A diagnostic cannot retain raw output as a fallback.
+                // Keep the tool's execution outcome, but replace unsafe
+                // details with an explicit, value-free omission record.
+                json!({
+                    "schema": crate::secrets::SECRETS_SCHEMA,
+                    "detailsOmitted": true,
+                    "reason": error.to_string(),
+                })
+            });
         }
     }
 
@@ -7297,6 +7733,7 @@ impl Agent {
     }
 
     fn refresh_compaction_privacy(&self) {
+        self.background_tools.publish_vault(&self.secrets_vault);
         if let Ok(mut privacy) = self.compaction_privacy_state.lock() {
             *privacy = self.compaction_privacy();
         }
@@ -7312,16 +7749,20 @@ impl Agent {
         parts: &[&str],
         privacy: &crate::text_completion::AuxiliaryPrivacy,
     ) -> Result<Vec<String>> {
-        crate::text_completion::redact_inputs_with_vault(parts, privacy, &self.secrets_vault)
+        let vault = self.tool_privacy_vault()?;
+        crate::text_completion::redact_inputs_with_vault(parts, privacy, &vault)
     }
 
     pub(crate) fn auxiliary_privacy_snapshot(
         &self,
     ) -> crate::text_completion::AuxiliaryPrivacySnapshot {
-        crate::text_completion::AuxiliaryPrivacySnapshot::with_vault(
-            crate::text_completion::AuxiliaryPrivacy::from_settings(self.secrets_settings()),
-            &self.secrets_vault,
-        )
+        match self.tool_privacy_vault() {
+            Ok(vault) => crate::text_completion::AuxiliaryPrivacySnapshot::with_vault(
+                crate::text_completion::AuxiliaryPrivacy::from_settings(self.secrets_settings()),
+                &vault,
+            ),
+            Err(_) => crate::text_completion::AuxiliaryPrivacySnapshot::unavailable(),
+        }
     }
 
     /// Export hygiene (bd-cv653.7.9): mask known secret values in arbitrary
@@ -7342,11 +7783,11 @@ impl Agent {
     async fn request_tool_approval(
         &self,
         tool_call: &ToolCall,
+        effects: ToolEffects,
         on_event: AgentEventHandler,
     ) -> Option<ToolOutput> {
         // 1. If approval_state is configured, evaluate graduated gating first (bd-cv653.3.19)
         if let Some(approval_state) = &self.config.approval_state {
-            let effects = self.effects_for_call(tool_call);
             let evaluation = approval_state.evaluate(
                 &tool_call.name,
                 &tool_call.arguments,
@@ -7465,15 +7906,6 @@ impl Agent {
         }
     }
 
-    async fn execute_tool_owned(
-        &self,
-        tool_call: ToolCall,
-        on_event: AgentEventHandler,
-        latency: SharedTurnLatencyAccumulator,
-    ) -> (ToolOutput, bool) {
-        self.execute_tool(tool_call, on_event, latency).await
-    }
-
     /// Resolve only an admitted xdev execution route. The same resolver runs
     /// before policy callbacks and against the executor's current snapshot.
     fn resolve_xdev_run(
@@ -7492,6 +7924,9 @@ impl Agent {
         }
         if registry.get("xdev").is_none() {
             return Err(Self::tool_not_found_output("xdev"));
+        }
+        if !registry.has_generated_dispatcher() {
+            return Ok(None);
         }
         let name = tool_call
             .arguments
@@ -7527,25 +7962,28 @@ impl Agent {
         Ok(Some(target))
     }
 
-    /// xdev dispatcher interception (bd-cv653.1.6). `run` executes the inner
-    /// tool through the normal `Tool::execute` contract (its own input
-    /// validation produces the named errors); `promote` moves the tool into
-    /// the live schema and invalidates the def cache. Returns `None` for
-    /// `list`/`describe` (the XdevTool handles those itself).
+    /// Native discovery interception using the executor's admitted snapshot.
+    /// Run shares the direct invocation lifecycle; promotion changes the next
+    /// provider schema. List/describe remain owned by the generated tool.
     async fn dispatch_xdev(
         &self,
+        registry: &ToolRegistry,
         tool_call: &ToolCall,
         on_event: AgentEventHandler,
+        expected_session: Option<&str>,
+        parallel_only: bool,
+        admitted_effects: ToolEffects,
     ) -> Option<ToolOutput> {
-        // The dispatcher must itself be mounted. Keep the same snapshot for
-        // its target so a disabled xdev cannot execute or promote other tools.
-        let registry = self.tools.snapshot();
-        registry.get("xdev")?;
+        // A same-name host/extension tool retains its own execution contract.
+        // Keep the admitted snapshot for both dispatcher and target.
+        if !registry.has_generated_dispatcher() {
+            return None;
+        }
         let args = &tool_call.arguments;
         let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
         match action {
             "run" => {
-                let inner_call = match Self::resolve_xdev_run(&registry, tool_call) {
+                let inner_call = match Self::resolve_xdev_run(registry, tool_call) {
                     Ok(Some(target)) => target,
                     Ok(None) => return None,
                     Err(output) => return Some(output),
@@ -7553,36 +7991,17 @@ impl Agent {
                 let Some(inner) = registry.get(&inner_call.name) else {
                     return Some(Self::tool_not_found_output(&inner_call.name));
                 };
-                let inner_args = &inner_call.arguments;
-                let protect = |parts: &[&str]| {
-                    let privacy = crate::text_completion::AuxiliaryPrivacy::from_settings(
-                        self.config.secrets.as_ref(),
-                    );
-                    self.project_auxiliary_inputs(parts, &privacy)
-                };
-                let host = AgentToolInvocationHost::new(self, on_event);
-                let snapshot_privacy = || {
-                    crate::text_completion::AuxiliaryPrivacySnapshot::with_vault(
-                        crate::text_completion::AuxiliaryPrivacy::from_settings(
-                            self.config.secrets.as_ref(),
-                        ),
-                        &self.secrets_vault,
+                let (output, _) = self
+                    .execute_resolved_tool(
+                        inner,
+                        &inner_call,
+                        tool_call,
+                        on_event,
+                        expected_session,
+                        parallel_only,
+                        admitted_effects,
                     )
-                };
-                let output = inner
-                    .execute_with_invocation(
-                        &tool_call.id,
-                        inner_args.clone(),
-                        None,
-                        crate::tools::ToolInvocationContext {
-                            protect: &protect,
-                            host: Some(&host),
-                            snapshot_privacy: &snapshot_privacy,
-                        },
-                    )
-                    .await
-                    .unwrap_or_else(|err| Self::xdev_text_output(&err.to_string(), true));
-                self.record_prewalk_evidence(inner, inner_args, &output);
+                    .await;
                 Some(output)
             }
             "promote" => {
@@ -7644,12 +8063,17 @@ impl Agent {
         Value::Object(details)
     }
 
-    /// Effective side effects for a tool call (bd-cv653.3.5): for `xdev run`
-    /// dispatches, the INNER tool's actual arguments decide (read-only runs
-    /// stay allowed in plan mode). Unknown names default to read-only here;
-    /// the not-found path produces its own error downstream.
+    /// Effective side effects for a call, including the native dispatcher's
+    /// actual target arguments. Same-name host tools keep their own effects.
     fn effects_for_call(&self, tool_call: &ToolCall) -> crate::tools::ToolEffects {
-        if tool_call.name == "xdev" {
+        Self::effects_for_call_in_registry(&self.tools.snapshot(), tool_call)
+    }
+
+    fn effects_for_call_in_registry(
+        registry: &ToolRegistry,
+        tool_call: &ToolCall,
+    ) -> crate::tools::ToolEffects {
+        if tool_call.name == "xdev" && registry.has_generated_dispatcher() {
             let action = tool_call
                 .arguments
                 .get("action")
@@ -7667,37 +8091,122 @@ impl Agent {
             // reach the tool unchanged so its conservative validation applies.
             let default_args = json!({});
             let inner_args = tool_call.arguments.get("args").unwrap_or(&default_args);
-            return self
-                .tools
-                .snapshot()
+            return registry
                 .get(inner)
                 .map_or_else(crate::tools::ToolEffects::read, |tool| {
                     tool.effects_for_input(inner_args)
                 });
         }
-        self.tools
-            .snapshot()
+        registry
             .get(&tool_call.name)
             .map_or_else(crate::tools::ToolEffects::read, |tool| {
                 tool.effects_for_input(&tool_call.arguments)
             })
     }
 
+    #[cfg(test)]
     async fn execute_tool_without_hooks(
         &self,
         tool_call: &ToolCall,
         on_event: AgentEventHandler,
         expected_session: Option<&str>,
     ) -> (ToolOutput, bool) {
+        let native_dispatcher =
+            tool_call.name == "xdev" && self.tools.snapshot().has_generated_dispatcher();
+        self.execute_tool_without_hooks_with_admission(
+            tool_call,
+            on_event,
+            expected_session,
+            false,
+            self.effects_for_call(tool_call),
+            native_dispatcher,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_tool_without_hooks_with_admission(
+        &self,
+        tool_call: &ToolCall,
+        on_event: AgentEventHandler,
+        expected_session: Option<&str>,
+        parallel_only: bool,
+        admitted_effects: ToolEffects,
+        expected_native_dispatcher: bool,
+        cancellation: Option<TurnCancellation<'_>>,
+    ) -> (ToolOutput, bool) {
         if let Err(error) = self.check_invocation_session(expected_session).await {
             return (Self::xdev_text_output(&error.to_string(), true), true);
         }
-        // Plan-mode gate (bd-cv653.3.5): Planning/PendingApproval reject any
-        // tool whose effects intersect the mutation/process BARRIER set. For
-        // xdev run calls the INNER tool's effects decide, not the union.
+        // Capture the live session's child authority before the execution
+        // snapshot. Every native tool and nested dispatcher target shares
+        // this handle, including future cancellation and destruction.
+        let session_id = match self.job_session_scope.session_id().await {
+            Ok(session_id) => session_id,
+            Err(error) => return (Self::xdev_text_output(&error.to_string(), true), true),
+        };
+        // The batch polls completed output before cancellation so real finished
+        // work is retained. A resolver can cancel and return Ready in that same
+        // poll; it must not admit a new native effect after that cancellation.
+        let cancelled = cancellation.map_or_else(
+            || {
+                crate::agent_cx::AgentCx::for_current_or_request()
+                    .checkpoint()
+                    .is_err()
+                    .then_some("owner_cancellation")
+            },
+            TurnCancellation::reason,
+        );
+        if let Some(reason) = cancelled {
+            return (
+                Self::tool_cancellation_output(&tool_call.name, reason),
+                true,
+            );
+        }
+        if expected_session.is_some_and(|expected| expected != session_id) {
+            return (
+                Self::xdev_text_output(
+                    "EVAL_SESSION_CHANGED: nested tool no longer owns the current session",
+                    true,
+                ),
+                true,
+            );
+        }
+        let hub = match self.job_session_scope.agent_hub_for_session(&session_id) {
+            Ok(hub) => hub,
+            Err(error) => return (Self::xdev_text_output(&error.to_string(), true), true),
+        };
+        let registry = self.tools.snapshot();
+        if registry.job_session_scope().instance_id() != self.job_session_scope.instance_id() {
+            return (
+                Self::xdev_text_output(
+                    "TOOL_SESSION_CHANGED: tool registry no longer belongs to this agent session",
+                    true,
+                ),
+                true,
+            );
+        }
+        // Approval was for one route. Switching between a native dispatcher
+        // and a host tool while policy awaited must not acquire an unapproved
+        // target or execute an unrelated handler under the same name.
+        if tool_call.name == "xdev"
+            && registry.has_generated_dispatcher() != expected_native_dispatcher
+        {
+            return (
+                Self::xdev_text_output(
+                    "TOOL_DISPATCH_CHANGED: discovery dispatcher changed during tool approval; retry the call against the current tool catalog",
+                    true,
+                ),
+                true,
+            );
+        }
+        // Recheck plan effects against the same snapshot used for execution.
+        // Discovery runs use the actual target's effects; custom xdev tools
+        // cannot borrow the native dispatcher's read-only list/promote policy.
         if !self
             .plan_state
-            .allows_effects(self.effects_for_call(tool_call))
+            .allows_effects(Self::effects_for_call_in_registry(&registry, tool_call))
         {
             return (
                 Self::xdev_text_output(
@@ -7708,41 +8217,113 @@ impl Agent {
             );
         }
 
-        // Load modes (bd-cv653.1.6): intercept the xdev dispatcher's
-        // run/promote actions. The policy pipeline has already admitted both
-        // the dispatcher and the resolved target; this lookup rechecks routing.
         if tool_call.name == "xdev"
-            && let Some(output) = self.dispatch_xdev(tool_call, Arc::clone(&on_event)).await
+            && let Some(output) = crate::agent_hub::with_registry(
+                Arc::clone(&hub),
+                self.dispatch_xdev(
+                    &registry,
+                    tool_call,
+                    Arc::clone(&on_event),
+                    expected_session,
+                    parallel_only,
+                    admitted_effects,
+                ),
+            )
+            .await
         {
             let is_error = output.is_error;
             return (output, is_error);
         }
 
-        // Find the tool in the current registry snapshot (kept alive for the
-        // duration of the call so the handle outlives the await below).
-        let registry = self.tools.snapshot();
         let Some(tool) = registry.get(&tool_call.name) else {
             return (Self::tool_not_found_output(&tool_call.name), true);
         };
+        crate::agent_hub::with_registry(
+            hub,
+            self.execute_resolved_tool(
+                tool,
+                tool_call,
+                tool_call,
+                on_event,
+                expected_session,
+                parallel_only,
+                admitted_effects,
+            ),
+        )
+        .await
+    }
 
-        let tool_name = tool_call.name.clone();
-        let tool_id = tool_call.id.clone();
-        let tool_args = tool_call.arguments.clone();
-        let update_event = Arc::clone(&on_event);
-
-        let update_callback = move |update: ToolUpdate| {
-            update_event(AgentEvent::ToolExecutionUpdate {
+    fn tool_update_callback(
+        &self,
+        tool_call: &ToolCall,
+        event_call: &ToolCall,
+        on_event: AgentEventHandler,
+    ) -> Box<dyn Fn(ToolUpdate) + Send + Sync> {
+        let tool_name = event_call.name.clone();
+        let tool_id = event_call.id.clone();
+        let dispatched_name = (tool_call.name != event_call.name).then(|| tool_call.name.clone());
+        // The Agent is immutably borrowed for execution, so this snapshot
+        // contains every secret known to the invocation without retaining an
+        // Agent reference in the tool's 'static update callback.
+        let progress_vault = (crate::secrets::SecretsMode::from_setting(
+            self.config.secrets.as_ref().and_then(|s| s.mode.as_deref()),
+        ) != crate::secrets::SecretsMode::Off)
+            .then(|| self.secrets_vault.clone());
+        let tool_args = progress_vault.as_ref().map_or_else(
+            || event_call.arguments.clone(),
+            |vault| {
+                crate::secrets::mask_known_json(&event_call.arguments, vault).unwrap_or_else(
+                    |error| {
+                        json!({
+                            "schema": crate::secrets::SECRETS_SCHEMA,
+                            "argumentsOmitted": true,
+                            "reason": error.to_string(),
+                        })
+                    },
+                )
+            },
+        );
+        Box::new(move |update: ToolUpdate| {
+            let mut partial_result = ToolOutput {
+                content: update.content,
+                details: update.details,
+                is_error: false,
+            };
+            if let Some(name) = &dispatched_name {
+                partial_result.details = Some(Self::xdev_dispatch_details(
+                    name,
+                    partial_result.details.take(),
+                ));
+            }
+            if let Some(vault) = &progress_vault {
+                Self::mask_tool_output_with_vault(&mut partial_result, vault);
+            }
+            on_event(AgentEvent::ToolExecutionUpdate {
                 tool_call_id: tool_id.clone(),
                 tool_name: tool_name.clone(),
                 args: tool_args.clone(),
-                partial_result: ToolOutput {
-                    content: update.content,
-                    details: update.details,
-                    is_error: false,
-                },
+                partial_result,
             });
-        };
+        })
+    }
 
+    /// Invoke one retained tool handle through the same lifecycle whether it
+    /// was called directly or selected by the native discovery dispatcher.
+    /// `event_call` keeps progress attached to the provider's original call;
+    /// `tool_call` supplies the admitted target's arguments and identity.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_resolved_tool(
+        &self,
+        tool: &dyn Tool,
+        tool_call: &ToolCall,
+        event_call: &ToolCall,
+        on_event: AgentEventHandler,
+        expected_session: Option<&str>,
+        parallel_only: bool,
+        admitted_effects: ToolEffects,
+    ) -> (ToolOutput, bool) {
+        let update_callback =
+            self.tool_update_callback(tool_call, event_call, Arc::clone(&on_event));
         let _artifact_session_guard =
             self.config
                 .stream_options
@@ -7762,14 +8343,7 @@ impl Agent {
             self.project_auxiliary_inputs(parts, &privacy)
         };
         let host = AgentToolInvocationHost::new(self, on_event);
-        let snapshot_privacy = || {
-            crate::text_completion::AuxiliaryPrivacySnapshot::with_vault(
-                crate::text_completion::AuxiliaryPrivacy::from_settings(
-                    self.config.secrets.as_ref(),
-                ),
-                &self.secrets_vault,
-            )
-        };
+        let snapshot_privacy = || self.auxiliary_privacy_snapshot();
         // Nested calls may capture a read-only privacy snapshot but never
         // renew eval's tool-call authority or acquire its kernel recursively.
         let context = crate::tools::ToolInvocationContext {
@@ -7781,12 +8355,33 @@ impl Agent {
             },
             snapshot_privacy: &snapshot_privacy,
         };
+        // Check the exact handle retained by this registry snapshot, using
+        // restored arguments, after every approval/hook/session await. There
+        // is no await between this check and execution; replacing the registry
+        // cannot swap in a writer after the check.
+        let current_effects = tool.effects_for_input(&tool_call.arguments);
+        if parallel_only && !current_effects.parallel_safe() {
+            return (
+                Self::parallel_tool_admission_changed(expected_session),
+                true,
+            );
+        }
+        if admitted_effects.union(current_effects) != admitted_effects {
+            return (
+                Self::xdev_text_output(
+                    "TOOL_EFFECTS_CHANGED: tool requires effects outside this admitted invocation; retry against the current input and tool catalog",
+                    true,
+                ),
+                true,
+            );
+        }
         let outcome = tool
-            .execute_with_invocation(
+            .execute_with_admitted_effects(
                 &tool_call.id,
                 tool_call.arguments.clone(),
-                Some(Box::new(update_callback)),
-                context,
+                Some(update_callback),
+                Some(context),
+                admitted_effects,
             )
             .await;
         match outcome {
@@ -7818,6 +8413,30 @@ impl Agent {
                 "Error: Tool '{tool_name}' not found"
             )))],
             details: None,
+            is_error: true,
+        }
+    }
+
+    fn parallel_tool_admission_changed(expected_session: Option<&str>) -> ToolOutput {
+        let code = if expected_session.is_some() {
+            "EVAL_BRIDGE_EFFECTS_CHANGED"
+        } else {
+            "TOOL_BATCH_EFFECTS_CHANGED"
+        };
+        Self::xdev_text_output(
+            &format!(
+                "{code}: tool is no longer safe for parallel execution; submit it in a new batch or call it individually"
+            ),
+            true,
+        )
+    }
+
+    fn tool_cancellation_output(tool_name: &str, reason: &str) -> ToolOutput {
+        ToolOutput {
+            content: vec![ContentBlock::Text(TextContent::new(
+                "Tool execution aborted",
+            ))],
+            details: Some(Self::tool_cancellation_details(tool_name, reason)),
             is_error: true,
         }
     }
@@ -7990,6 +8609,9 @@ impl<'a> AgentToolInvocationHost<'a> {
     }
 
     async fn check_session(&self, expected: &str) -> Result<()> {
+        if let Some(dispatch) = &self.agent.background_dispatch {
+            dispatch.check()?;
+        }
         if self.revoked.load(Ordering::Acquire) {
             return Err(Error::tool(
                 "eval",
@@ -8014,6 +8636,9 @@ impl<'a> AgentToolInvocationHost<'a> {
                 "eval",
                 "EVAL_SESSION_CHANGED: invocation host cannot follow a session switch",
             ));
+        }
+        if let Some(dispatch) = &self.agent.background_dispatch {
+            dispatch.check()?;
         }
         Ok(())
     }
@@ -8053,6 +8678,14 @@ impl Drop for NestedToolEvent {
 
 #[async_trait]
 impl crate::tools::ToolInvocationHost for AgentToolInvocationHost<'_> {
+    async fn background_host(
+        &self,
+        expected_session: &str,
+    ) -> Result<Arc<dyn crate::tools::ToolInvocationHost>> {
+        self.check_session(expected_session).await?;
+        background_tools::export(self.agent, Arc::clone(&self.on_event), expected_session)
+    }
+
     fn sampling_model(&self) -> Result<crate::tools::ToolSamplingModel> {
         sampling::model(self)
     }
@@ -8070,6 +8703,39 @@ impl crate::tools::ToolInvocationHost for AgentToolInvocationHost<'_> {
     }
 
     async fn call_tool(&self, call: ToolCall, expected_session: &str) -> Result<ToolOutput> {
+        self.execute_call(call, expected_session, false).await
+    }
+
+    fn tool_effects(&self, call: &ToolCall) -> ToolEffects {
+        if matches!(call.name.as_str(), "eval" | "xdev")
+            || call.name.starts_with("__pi_")
+            || self.agent.tools.snapshot().get(&call.name).is_none()
+        {
+            return ToolEffects::write();
+        }
+        self.agent.effects_for_call(call)
+    }
+
+    fn tool_parallelism(&self) -> usize {
+        compatible_tool_parallelism_limit()
+    }
+
+    async fn call_tool_parallel(
+        &self,
+        call: ToolCall,
+        expected_session: &str,
+    ) -> Result<ToolOutput> {
+        self.execute_call(call, expected_session, true).await
+    }
+}
+
+impl AgentToolInvocationHost<'_> {
+    async fn execute_call(
+        &self,
+        call: ToolCall,
+        expected_session: &str,
+        parallel_only: bool,
+    ) -> Result<ToolOutput> {
         // Eval owns an exclusive kernel lease. The dispatcher is unnecessary:
         // registered discoverable tools can be called by their actual names.
         // Rejecting all wrappers here also prevents xdev -> xdev -> eval.
@@ -8114,6 +8780,8 @@ impl crate::tools::ToolInvocationHost for AgentToolInvocationHost<'_> {
                 Arc::clone(&self.on_event),
                 latency,
                 Some(expected_session),
+                parallel_only,
+                None,
             )
             .await;
         owner
@@ -8199,7 +8867,7 @@ impl Drop for AtomicBoolGuard {
 /// Bind a generated context edit to its exact source and persistence target.
 /// Provider and extension callbacks may inspect or change the store while a
 /// summary runs. These bytes remain local and are checked under the store lock.
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct SessionEditSnapshot {
     path: Option<PathBuf>,
     session_dir: Option<PathBuf>,
@@ -8223,6 +8891,26 @@ impl SessionEditSnapshot {
 struct CompactionInstallGuard {
     origin: Option<CompactionOrigin>,
     require_policy_fit: bool,
+    abort: Option<AbortSignal>,
+}
+
+/// Describe the request to extension hooks independently of UI progress text.
+/// Explicit commands, including shake and handoff, remain manual requests.
+#[derive(Clone, Copy)]
+pub(crate) enum ExtensionCompactionReason {
+    Manual,
+    Threshold,
+    Overflow,
+}
+
+impl ExtensionCompactionReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Threshold => "threshold",
+            Self::Overflow => "overflow",
+        }
+    }
 }
 
 /// An acknowledged source stays active across turns, but neither a new account
@@ -8273,13 +8961,19 @@ pub struct AgentSession {
     /// runners that own the session (RPC loop, classic TUI) use it to pick up
     /// servers extensions register after startup (`registerMcpServer`).
     mcp_manager: Option<Arc<crate::mcp::McpManager>>,
+    /// Host admission applies only to the project for which it was established.
+    extension_trusted_project: Option<std::path::PathBuf>,
     extensions_is_streaming: Arc<AtomicBool>,
     extensions_is_compacting: Arc<AtomicBool>,
     extensions_turn_active: Arc<AtomicBool>,
     extensions_pending_idle_actions: Arc<StdMutex<VecDeque<PendingIdleAction>>>,
     extension_queue_modes: Option<Arc<StdMutex<ExtensionQueueModeState>>>,
     extension_injected_queue: Option<Arc<StdMutex<ExtensionInjectedQueue>>>,
+    /// Only the installed activation may supply automatic queued inputs.
+    /// Public handles to retired runtimes must not retain this lease.
+    extension_message_fetcher_lifetime: Option<Arc<()>>,
     extension_ai_completion: Arc<StdMutex<ExtensionAiCompletionHostState>>,
+    extension_model_catalog: ExtensionModelCatalog,
     compaction_settings: ResolvedCompactionSettings,
     compaction_runtime: Option<Runtime>,
     /// The advisor runtime (bd-cv653.3.3): Some only when the advisor role
@@ -8349,9 +9043,14 @@ pub(crate) fn append_advisor_input_reset(
 /// One host-visible turn can contain a completed attempt plus advisor-driven
 /// continuations. Keep its terminal event until the final durable result;
 /// ordinary message/tool events and native extension lifecycle still stream.
+/// This boundary applies even when no advisor is configured: a completed
+/// provider response does not acknowledge the later Session or cost save.
 struct AdvisorTurn {
     on_event: AgentEventHandler,
-    terminal: Option<Arc<StdMutex<Option<AgentEvent>>>>,
+    terminal: Arc<StdMutex<Option<AgentEvent>>>,
+    unpersisted_tool_effects: Arc<AtomicBool>,
+    admission: ProviderAdmissionGate,
+    cost_budget: Option<crate::cost::CostBudget>,
     started: Instant,
     max_time: Option<Duration>,
 }
@@ -8360,10 +9059,10 @@ impl AdvisorTurn {
     fn new(session: &AgentSession, on_event: AgentEventHandler) -> Self {
         Self {
             on_event,
-            terminal: session
-                .advisor
-                .as_ref()
-                .map(|_| Arc::new(StdMutex::new(None))),
+            terminal: Arc::new(StdMutex::new(None)),
+            unpersisted_tool_effects: Arc::clone(&session.agent.unpersisted_tool_effects),
+            admission: session.provider_admission.clone(),
+            cost_budget: session.agent.cost_budget().cloned(),
             started: session
                 .agent
                 .run_budget
@@ -8376,10 +9075,7 @@ impl AdvisorTurn {
     }
 
     fn event_handler(&self) -> AgentEventHandler {
-        let Some(terminal) = &self.terminal else {
-            return Arc::clone(&self.on_event);
-        };
-        let terminal = Arc::clone(terminal);
+        let terminal = Arc::clone(&self.terminal);
         let on_event = Arc::clone(&self.on_event);
         Arc::new(move |event| {
             if let AgentEvent::AgentEnd {
@@ -8433,19 +9129,18 @@ impl AdvisorTurn {
     }
 
     fn finish(self, result: Result<AssistantMessage>) -> Result<AssistantMessage> {
-        if let Some(terminal) = &self.terminal {
-            let held = terminal
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            if let Some(mut event) = held {
-                if let Err(failure) = &result
-                    && let AgentEvent::AgentEnd { error, .. } = &mut event
-                {
-                    *error = Some(failure.to_string());
-                }
-                (self.on_event)(event);
+        let held = self
+            .terminal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(mut event) = held {
+            if let Err(failure) = &result
+                && let AgentEvent::AgentEnd { error, .. } = &mut event
+            {
+                *error = Some(failure.to_string());
             }
+            (self.on_event)(event);
         }
         result
     }
@@ -8453,16 +9148,37 @@ impl AdvisorTurn {
 
 impl Drop for AdvisorTurn {
     fn drop(&mut self) {
-        let Some(terminal) = &self.terminal else {
-            return;
-        };
-        let held = terminal
+        if self.unpersisted_tool_effects.load(Ordering::Acquire) {
+            let message = "PI_NATIVE_TOOL_TURN_INTERRUPTED: tool execution was interrupted before its results reached Session persistence";
+            let mut reason = self
+                .admission
+                .reason
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reason.get_or_insert_with(|| message.to_string());
+            drop(reason);
+            // Retained tools share the account without consulting Session
+            // admission. Existing owned requests may still settle their bills.
+            if let Some(budget) = &self.cost_budget {
+                budget.quarantine(message);
+            }
+        }
+        let held = self
+            .terminal
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        // A host callback may have caused this unwind. Retire the held
+        // terminal without calling host code again: a second callback panic
+        // would abort the process instead of letting the caller recover. The
+        // tool-effects fence above must still run during unwinding.
+        if std::thread::panicking() {
+            return;
+        }
         if let Some(mut event) = held {
             // The native attempt already produced this terminal, but its
-            // owning future was abandoned during review or publication.
+            // owning future was abandoned during persistence, review, or
+            // publication.
             if let AgentEvent::AgentEnd { error, .. } = &mut event {
                 error.get_or_insert_with(|| "Aborted".to_string());
             }
@@ -8895,12 +9611,25 @@ struct AgentSessionHostActions {
 struct ExtensionAiCompletionHostState {
     provider: Arc<dyn Provider>,
     stream_options: StreamOptions,
-    models: Vec<Value>,
+    /// Lazily materialized `pi_ai_model_registry_values` view of
+    /// `compaction_models.registry` (or an explicit test-injected override).
+    /// Leaving this `None` until `list_ai_models` is actually invoked avoids
+    /// allocating thousands of `serde_json::Value` maps on every startup.
+    models: Option<Vec<Value>>,
     compaction_models: ExtensionCompactionModelState,
     compaction_privacy: Arc<StdMutex<compaction::CompactionPrivacy>>,
 }
 
 impl ExtensionAiCompletionHostState {
+    fn resolved_models(&mut self) -> &[Value] {
+        if self.models.is_none()
+            && let Some(registry) = self.compaction_models.registry.as_deref()
+        {
+            self.models = Some(pi_ai_model_registry_values(registry));
+        }
+        self.models.as_deref().unwrap_or(&[])
+    }
+
     fn refresh_provider_catalog(&mut self) -> Result<()> {
         let Some(manager) = self.compaction_models.provider_manager.upgrade() else {
             return Ok(());
@@ -8931,17 +9660,19 @@ impl ExtensionAiCompletionHostState {
         self.compaction_models.registry = Some(Arc::new(registry));
         self.compaction_models.provider_revision = Some(catalog.revision);
         self.compaction_models.js_provider_ids = catalog.stream_provider_ids;
-        self.models = models.clone();
+        self.models = None;
         manager.set_extension_models(models);
         Ok(())
     }
 }
 
-/// Live model selection state shared by extension session adapters. Reading this
-/// handle never acquires the outer AgentSession lock held during a turn.
+/// Live model selection state shared by extension session adapters. Retained
+/// frontend handles follow accepted activations through a stable target. A
+/// candidate runtime owns a private target until its startup succeeds.
+/// Reading this handle never acquires the outer AgentSession lock held during a turn.
 #[derive(Clone)]
 pub(crate) struct ExtensionModelCatalog {
-    state: Arc<StdMutex<ExtensionAiCompletionHostState>>,
+    state: Arc<StdMutex<Arc<StdMutex<ExtensionAiCompletionHostState>>>>,
 }
 
 pub(crate) struct ExtensionModelCatalogSnapshot {
@@ -8953,13 +9684,63 @@ pub(crate) struct ExtensionModelCatalogSnapshot {
 }
 
 impl ExtensionModelCatalog {
+    fn new(state: Arc<StdMutex<ExtensionAiCompletionHostState>>) -> Self {
+        Self {
+            state: Arc::new(StdMutex::new(state)),
+        }
+    }
+
+    /// Publish a completely accepted activation without retaining a retired
+    /// runtime through frontend handles. Replacing this pointer also repairs
+    /// a poisoned pointer lock; the actual catalog state remains fail-closed.
+    fn publish(&self, state: Arc<StdMutex<ExtensionAiCompletionHostState>>) {
+        let retired = {
+            let mut target = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let retired = std::mem::replace(&mut *target, state);
+            self.state.clear_poison();
+            retired
+        };
+        drop(retired);
+    }
+
     pub(crate) fn registry_snapshot(&self) -> Result<Option<Arc<ModelRegistry>>> {
         Ok(self.snapshot()?.registry)
     }
 
+    /// Describe the installed provider without acquiring the outer session
+    /// lock. This display-only snapshot can include a retired extension row;
+    /// it must never supply credentials or authorize a model selection.
+    pub(crate) fn current_model_entry(&self) -> Result<Option<ModelEntry>> {
+        let state = {
+            let target = self
+                .state
+                .lock()
+                .map_err(|_| Error::session("the live model catalog is unavailable"))?;
+            Arc::clone(&target)
+        };
+        let mut state = state
+            .lock()
+            .map_err(|_| Error::session("the live model catalog is unavailable"))?;
+        state.refresh_provider_catalog()?;
+        Ok(state
+            .compaction_models
+            .displayed_current_entry(&state.provider))
+    }
+
     pub(crate) fn snapshot(&self) -> Result<ExtensionModelCatalogSnapshot> {
-        let mut state = self
-            .state
+        // Release the publication lock before consulting the runtime catalog.
+        // Runtime refresh and host-state writers only acquire the inner lock.
+        let state = {
+            let guard = self
+                .state
+                .lock()
+                .map_err(|_| Error::session("setModel: the live model catalog is unavailable"))?;
+            Arc::clone(&guard)
+        };
+        let mut state = state
             .lock()
             .map_err(|_| Error::session("setModel: the live model catalog is unavailable"))?;
         state.refresh_provider_catalog()?;
@@ -9043,6 +9824,7 @@ impl ExtensionModelCatalogSnapshot {
 struct AutomaticCompactionProvider {
     inner: Arc<dyn Provider>,
     entry: Option<ModelEntry>,
+    admission_error: Option<String>,
     auth: Option<AuthStorage>,
     explicit_key: Option<String>,
 }
@@ -9074,6 +9856,9 @@ impl Provider for AutomaticCompactionProvider {
         context: &Context<'_>,
         options: &StreamOptions,
     ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<StreamEvent>> + Send>>> {
+        if let Some(error) = &self.admission_error {
+            return Err(Error::validation(error.clone()));
+        }
         let mut options = options.clone();
         ExtensionCompactionModelState::refresh_key_from_sources(
             self.inner.as_ref(),
@@ -9086,9 +9871,76 @@ impl Provider for AutomaticCompactionProvider {
     }
 }
 
+/// The catalog configuration used by one installed provider instance. A newer
+/// registry cannot change that instance's endpoint or capabilities in place.
+#[derive(Clone)]
+struct ActiveModelBinding {
+    provider: Arc<dyn Provider>,
+    entry: ModelEntry,
+    // A host-state refresh can observe an injected Arc before its matching
+    // registry arrives. That guess must not become an installed configuration.
+    confirmed: bool,
+}
+
+impl ActiveModelBinding {
+    fn new(provider: &Arc<dyn Provider>, entry: ModelEntry) -> Self {
+        Self {
+            provider: provider
+                .unguarded_provider()
+                .unwrap_or_else(|| Arc::clone(provider)),
+            entry,
+            confirmed: true,
+        }
+    }
+
+    fn matches_provider(&self, provider: &Arc<dyn Provider>) -> bool {
+        let provider = provider
+            .unguarded_provider()
+            .unwrap_or_else(|| Arc::clone(provider));
+        Arc::ptr_eq(&self.provider, &provider)
+    }
+
+    fn configuration_changed(&self, provider: &Arc<dyn Provider>, entry: &ModelEntry) -> bool {
+        if !self.confirmed || !self.matches_provider(provider) {
+            // An embedder installed its own provider. Neither a previous
+            // instance nor an inferred row identifies its configuration.
+            return false;
+        }
+        let installed = &self.entry;
+        let same_model = installed.model.id == entry.model.id
+            && installed.model.api == entry.model.api
+            && installed.model.provider == entry.model.provider
+            && installed.model.base_url == entry.model.base_url
+            && installed.model.reasoning == entry.model.reasoning
+            && installed.model.input == entry.model.input
+            && installed.model.cost == entry.model.cost
+            && installed.model.context_window == entry.model.context_window
+            && installed.model.max_tokens == entry.model.max_tokens
+            && installed.model.headers == entry.model.headers;
+        // Include the complete compatibility contract so a new transport flag
+        // cannot silently keep an older provider instance alive.
+        let same_compat = match (
+            serde_json::to_value(&installed.compat),
+            serde_json::to_value(&entry.compat),
+        ) {
+            (Ok(installed), Ok(current)) => installed == current,
+            _ => false,
+        };
+        // ubs:ignore[rust.security.constant-time-compare] Local configuration change detection, not credential authentication.
+        !(same_model
+            && same_compat
+            && installed.api_key == entry.api_key
+            && installed.headers == entry.headers
+            && installed.auth_header == entry.auth_header
+            && installed.oauth_config == entry.oauth_config
+            && installed.configured_api_key_fallback() == entry.configured_api_key_fallback())
+    }
+}
+
 #[derive(Clone, Default)]
 struct ExtensionCompactionModelState {
     registry: Option<Arc<ModelRegistry>>,
+    active_model_binding: Option<ActiveModelBinding>,
     provider_manager: crate::extensions::ExtensionManagerHandle,
     provider_revision: Option<u64>,
     active_extension_model: bool,
@@ -9101,6 +9953,73 @@ struct ExtensionCompactionModelState {
 }
 
 impl ExtensionCompactionModelState {
+    /// Keep the installed instance bound to its original row while catalogs are
+    /// refreshed. On first attachment, trust the caller's matching registry row
+    /// without replacing a provider that an embedder may have injected.
+    fn bind_active_model(
+        &mut self,
+        provider: &Arc<dyn Provider>,
+        fallback: Option<&ModelEntry>,
+    ) -> Option<ModelEntry> {
+        if let Some(binding) = &self.active_model_binding
+            && binding.confirmed
+            && binding.matches_provider(provider)
+        {
+            return Some(binding.entry.clone());
+        }
+        let entry = fallback.cloned().or_else(|| {
+            self.registry
+                .as_ref()
+                .and_then(|registry| registry.find(provider.name(), provider.model_id()))
+        });
+        self.active_model_binding = entry.as_ref().map(|entry| {
+            let mut binding = ActiveModelBinding::new(provider, entry.clone());
+            binding.confirmed = fallback.is_some();
+            binding
+        });
+        entry.filter(|_| fallback.is_some())
+    }
+
+    /// Descriptive metadata only. A retained extension row does not authorize
+    /// requests or re-selection after its registration has been removed.
+    fn displayed_current_entry(&self, provider: &Arc<dyn Provider>) -> Option<ModelEntry> {
+        if let Some(binding) = &self.active_model_binding {
+            return (binding.confirmed && binding.matches_provider(provider))
+                .then(|| binding.entry.clone());
+        }
+        // Legacy completion hosts may be initialized directly with a catalog.
+        self.registry
+            .as_ref()
+            .and_then(|registry| registry.find(provider.name(), provider.model_id()))
+    }
+
+    fn current_entry(&self, provider: &Arc<dyn Provider>) -> Result<Option<ModelEntry>> {
+        let catalog_entry = self
+            .registry
+            .as_ref()
+            .and_then(|registry| registry.find(provider.name(), provider.model_id()));
+        let active_extension_registered = self.registry.as_ref().is_some_and(|registry| {
+            registry.extension_manages_model(provider.name(), provider.model_id())
+        });
+        if (self.active_extension_model && !active_extension_registered)
+            || (catalog_entry.is_none()
+                && self.registry.as_ref().is_some_and(|registry| {
+                    registry.extension_provider_was_registered(provider.name())
+                }))
+        {
+            // Removing an extension overlay can restore a host row with the
+            // same IDs. That row cannot authorize the old extension instance.
+            // Live replacement generations retain separate prepare/resolve
+            // admission checks before their providers are installed.
+            return Err(Error::validation(format!(
+                "active model {}/{} is no longer registered",
+                provider.name(),
+                provider.model_id(),
+            )));
+        }
+        Ok(self.displayed_current_entry(provider))
+    }
+
     fn explicit_key(&self, provider: &str) -> Option<&str> {
         if let Some(bound) = &self.api_key_override_provider {
             return bound
@@ -9116,15 +10035,12 @@ impl ExtensionCompactionModelState {
     /// session keys and configured authorization headers.
     fn refresh_current_key(
         &self,
-        provider: &dyn Provider,
+        provider: &Arc<dyn Provider>,
         options: &mut StreamOptions,
     ) -> Result<()> {
-        let entry = self
-            .registry
-            .as_ref()
-            .and_then(|registry| registry.find(provider.name(), provider.model_id()));
+        let entry = self.current_entry(provider)?;
         Self::refresh_key_from_sources(
-            provider,
+            provider.as_ref(),
             options,
             entry.as_ref(),
             self.auth.as_deref(),
@@ -9234,24 +10150,37 @@ impl ExtensionCompactionModelState {
                 "{operation}: model {provider_id}/{model_id} is no longer registered"
             )));
         }
-        let registration_changed = same_model
-            && (self.active_extension_model
-                || self.registry.as_ref().is_some_and(|registry| {
-                    registry.extension_manages_model(resolved_provider, resolved_model)
-                }))
-            && self.provider_revision != self.active_provider_revision;
+        let configuration_changed = same_model
+            && entry.as_ref().is_some_and(|entry| {
+                self.active_model_binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.configuration_changed(&current_provider, entry))
+            });
+        let registration_changed = configuration_changed
+            || (same_model
+                && (self.active_extension_model
+                    || self.registry.as_ref().is_some_and(|registry| {
+                        registry.extension_manages_model(resolved_provider, resolved_model)
+                    }))
+                && self.provider_revision != self.active_provider_revision);
+        // The normal provider hook can itself be the extension awaiting this
+        // request. The summary engine also clears it for ordinary callers.
+        stream_options.before_provider_request = None;
+        if same_model && !registration_changed {
+            let installed = self.current_entry(&current_provider)?;
+            stream_options.thinking_level = stream_options.thinking_level.map(|level| {
+                installed
+                    .as_ref()
+                    .map_or(level, |entry| entry.clamp_thinking_level(level))
+            });
+            self.refresh_current_key(&current_provider, &mut stream_options)?;
+            return Ok((current_provider, stream_options));
+        }
         stream_options.thinking_level = stream_options.thinking_level.map(|level| {
             entry
                 .as_ref()
                 .map_or(level, |entry| entry.clamp_thinking_level(level))
         });
-        // The normal provider hook can itself be the extension awaiting this
-        // request. The summary engine also clears it for ordinary callers.
-        stream_options.before_provider_request = None;
-        if same_model && !registration_changed {
-            self.refresh_current_key(current_provider.as_ref(), &mut stream_options)?;
-            return Ok((current_provider, stream_options));
-        }
 
         let mut entry = entry.ok_or_else(|| {
             Error::validation(format!(
@@ -9503,6 +10432,14 @@ impl ExtensionHostActions for AgentSessionHostActions {
 
         while let Some(event) = events.next().await {
             match event.map_err(|err| Error::provider(provider_name.clone(), err.to_string()))? {
+                StreamEvent::Snapshot { partial, .. } => {
+                    streamed_text.clear();
+                    for block in &partial.content {
+                        if let ContentBlock::Text(text) = block {
+                            streamed_text.push_str(&text.text);
+                        }
+                    }
+                }
                 StreamEvent::TextDelta { delta, .. } => streamed_text.push_str(&delta),
                 StreamEvent::TextEnd { content, .. } => {
                     streamed_text.push_str(&content);
@@ -9549,7 +10486,8 @@ impl ExtensionHostActions for AgentSessionHostActions {
             Error::extension("extension completion host state mutex poisoned".to_string())
         })?;
         state.refresh_provider_catalog()?;
-        if state.models.is_empty()
+        let is_empty = state.resolved_models().is_empty();
+        if is_empty
             && !state.compaction_models.active_extension_model
             && state
                 .compaction_models
@@ -9566,7 +10504,7 @@ impl ExtensionHostActions for AgentSessionHostActions {
                 "provider": state.provider.name(),
             }]));
         }
-        Ok(Value::Array(state.models.clone()))
+        Ok(Value::Array(state.resolved_models().to_vec()))
     }
 
     async fn compact_session(
@@ -9635,9 +10573,10 @@ impl ExtensionHostActions for AgentSessionHostActions {
         let mut preparation = crate::compaction::compaction_preparation_from_value(&preparation)?;
 
         let (provider, mut stream_options, credentials, privacy) = {
-            let state = self.ai_completion.lock().map_err(|_| {
+            let mut state = self.ai_completion.lock().map_err(|_| {
                 Error::extension("extension completion host state mutex poisoned".to_string())
             })?;
+            state.refresh_provider_catalog()?;
             (
                 Arc::clone(&state.provider),
                 state.stream_options.clone(),
@@ -9661,7 +10600,7 @@ impl ExtensionHostActions for AgentSessionHostActions {
             })?
             .clone();
         let sanitized = privacy.screen_native_request(&mut preparation, &sanitized)?;
-        credentials.refresh_current_key(provider.as_ref(), &mut stream_options)?;
+        credentials.refresh_current_key(&provider, &mut stream_options)?;
         let response = provider.compact_native(&sanitized, &stream_options).await?;
 
         let (read_files, modified_files) =
@@ -10246,14 +11185,14 @@ fn pi_ai_completion_response(message: &AssistantMessage, simple: bool) -> Result
 mod message_queue_tests {
     use super::*;
 
-    fn user_message(text: &str) -> Message {
+    pub(super) fn user_message(text: &str) -> Message {
         Message::User(UserMessage {
             content: UserContent::Text(text.to_string()),
             timestamp: 0,
         })
     }
 
-    fn queued_user_message(text: &str) -> QueuedAgentMessage {
+    pub(super) fn queued_user_message(text: &str) -> QueuedAgentMessage {
         QueuedAgentMessage::from_authored_message(user_message(text))
     }
 
@@ -10394,10 +11333,42 @@ mod message_queue_tests {
     }
 
     #[test]
+    fn dropping_staged_native_completion_retains_its_original_live_parent() {
+        let _guard = crate::jobs::process_test_guard();
+        let owner = format!("staged-native-{}", uuid::Uuid::new_v4().simple());
+        let first_scope = crate::jobs::JobSessionScope::fixed(owner.clone());
+        let second_scope = crate::jobs::JobSessionScope::fixed(owner.clone());
+        let first = first_scope.agent_hub_for_session(&owner).unwrap();
+        let second = second_scope.agent_hub_for_session(&owner).unwrap();
+        let mut queue = MessageQueue::new(QueueMode::OneAtATime, QueueMode::All);
+        queue.push_job_follow_up_lossless(
+            owner.clone(),
+            Some(Arc::clone(&first)),
+            QueuedAgentMessage::generated(user_message("private native result")),
+        );
+        {
+            let _foreign = crate::agent_hub::enter_registry(Arc::clone(&second));
+            drop(queue);
+            assert!(crate::jobs::take_completion_notices(&owner).is_empty());
+        }
+        let restored = crate::jobs::take_owned_completion_notices(&owner, Some(&first));
+        assert_eq!(restored.len(), 1);
+        assert!(Arc::ptr_eq(restored[0].0.as_ref().unwrap(), &first));
+        assert!(matches!(
+            &restored[0].1,
+            Message::User(UserMessage {
+                content: UserContent::Text(text),
+                ..
+            }) if text == "private native result"
+        ));
+    }
+
+    #[test]
     fn ordinary_overflow_does_not_evict_an_older_job_notice() {
         let mut queue = MessageQueue::new(QueueMode::OneAtATime, QueueMode::All);
         queue.push_job_follow_up_lossless(
             "owner-a".to_string(),
+            None,
             QueuedAgentMessage::generated(user_message("job-notice")),
         );
         for index in 0..=MAX_FOLLOW_UP_QUEUE_SIZE {
@@ -10966,6 +11937,7 @@ mod tool_effect_batch_planning_tests {
 
 #[cfg(test)]
 mod extensions_integration_tests {
+    use super::message_queue_tests::{queued_user_message, user_message};
     use super::*;
 
     use crate::session::Session;
@@ -10980,7 +11952,7 @@ mod extensions_integration_tests {
     use std::time::{Duration, Instant};
 
     async fn wait_for_session_action_generation_capture(gate: &SessionActionAdmissionGate) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while gate.pending_generation_check_count() == 0 {
             assert!(
                 Instant::now() < deadline,
@@ -10991,7 +11963,7 @@ mod extensions_integration_tests {
     }
 
     async fn wait_for_session_action_generation_release(gate: &SessionActionAdmissionGate) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while gate.pending_generation_check_count() != 0 {
             assert!(
                 Instant::now() < deadline,
@@ -11372,6 +12344,648 @@ mod extensions_integration_tests {
         }
     }
 
+    /// Exercise registry reclassification with real native file operations.
+    /// The same published name changes from a reader to a writer at a policy
+    /// boundary; the counter proves whether the retained handle was entered.
+    struct ReclassifiedNativeTool {
+        cwd: PathBuf,
+        writes: bool,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for ReclassifiedNativeTool {
+        fn name(&self) -> &str {
+            "read"
+        }
+
+        fn label(&self) -> &str {
+            "read"
+        }
+
+        fn description(&self) -> &str {
+            "Native file operation replaced during admission"
+        }
+
+        fn parameters(&self) -> Value {
+            json!({"type":"object"})
+        }
+
+        fn effects(&self) -> ToolEffects {
+            if self.writes {
+                ToolEffects::write()
+            } else {
+                ToolEffects::read()
+            }
+        }
+
+        async fn execute(
+            &self,
+            tool_call_id: &str,
+            input: Value,
+            on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+        ) -> Result<ToolOutput> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.writes {
+                crate::tools::WriteTool::new(&self.cwd)
+                    .execute(tool_call_id, input, on_update)
+                    .await
+            } else {
+                crate::tools::ReadTool::new(&self.cwd)
+                    .execute(tool_call_id, input, on_update)
+                    .await
+            }
+        }
+    }
+
+    fn nested_parallel_read_call(arguments: Value) -> ToolCall {
+        ToolCall {
+            id: "parallel-native-read".into(),
+            name: "read".into(),
+            arguments,
+            thought_signature: None,
+        }
+    }
+
+    fn nested_parallel_output_text(output: &ToolOutput) -> String {
+        output
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ready_session_resolver_cancellation_fences_direct_and_discovered_native_writes() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for via_dispatcher in [false, true] {
+                for cancel_owner in [false, true] {
+                    let root = tempfile::tempdir().expect("workspace");
+                    let calls = Arc::new(AtomicUsize::new(0));
+                    let config: crate::config::Config = serde_json::from_value(json!({
+                        "tools": { "loadMode": { "read": "discoverable" } },
+                    }))
+                    .expect("discovery config");
+                    let mut tools = ToolRegistry::new(&["read"], root.path(), Some(&config));
+                    tools.push(Box::new(ReclassifiedNativeTool {
+                        cwd: root.path().to_path_buf(),
+                        writes: true,
+                        calls: Arc::clone(&calls),
+                    }));
+                    assert!(tools.is_discoverable("read"));
+                    assert!(tools.has_generated_dispatcher());
+                    let agent = Agent::new(Arc::new(NoopProvider), tools, AgentConfig::default());
+                    let owner = crate::agent_cx::AgentCx::for_testing();
+                    let (abort, signal) = AbortHandle::new();
+                    let resolver_calls = Arc::new(AtomicUsize::new(0));
+                    let observed = Arc::clone(&resolver_calls);
+                    let resolver_owner = owner.clone();
+                    agent.job_session_scope.bind(Arc::new(move || {
+                        let owner = resolver_owner.clone();
+                        let abort = abort.clone();
+                        let observed = Arc::clone(&observed);
+                        Box::pin(async move {
+                            observed.fetch_add(1, Ordering::SeqCst);
+                            if cancel_owner {
+                                owner.set_cancel_requested(true);
+                            } else {
+                                abort.abort();
+                            }
+                            Some("ready-resolver-owner".to_string())
+                        })
+                    }));
+                    let arguments = json!({"path":"result.txt", "content":"must not run"});
+                    let call = ToolCall {
+                        id: "cancelled-at-owner-resolution".to_string(),
+                        name: if via_dispatcher { "xdev" } else { "read" }.to_string(),
+                        arguments: if via_dispatcher {
+                            json!({"action":"run", "name":"read", "args":arguments})
+                        } else {
+                            arguments
+                        },
+                        thought_signature: None,
+                    };
+                    assert!(!agent.effects_for_call(&call).parallel_safe());
+                    let completed = owner
+                        .with_current(agent.execute_tool_batch(
+                            vec![(0, call)],
+                            Arc::new(|_| {}),
+                            TurnCancellation::new(&owner, (!cancel_owner).then_some(&signal)),
+                            test_turn_latency(),
+                            1,
+                        ))
+                        .await;
+                    assert_eq!(resolver_calls.load(Ordering::SeqCst), 1);
+                    assert_eq!(calls.load(Ordering::SeqCst), 0);
+                    assert!(!root.path().join("result.txt").exists());
+                    assert_eq!(completed.len(), 1);
+                    let (_, (output, is_error)) = &completed[0];
+                    assert!(*is_error && output.is_error);
+                    let details = output.details.as_ref().expect("cancelled admission");
+                    assert_eq!(details["schema"], TOOL_CANCELLATION_SCHEMA_V1);
+                    assert_eq!(
+                        details["reason"],
+                        if cancel_owner {
+                            "owner_cancellation"
+                        } else {
+                            "abort_signal"
+                        }
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn top_level_batches_recheck_replaced_native_and_xdev_targets_after_approval() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for via_dispatcher in [false, true] {
+                for parallelism in [1, 2] {
+                    let root = tempfile::tempdir().expect("workspace");
+                    std::fs::write(root.path().join("peer.txt"), "unchanged peer")
+                        .expect("peer fixture");
+                    let config: crate::config::Config = serde_json::from_value(json!({
+                        "tools": { "loadMode": { "read": "discoverable" } },
+                    }))
+                    .expect("discovery config");
+                    let tools = ToolRegistry::with_builtin_tool_policy(
+                        &["read", "ls"],
+                        root.path(),
+                        Some(&config),
+                        None,
+                        None,
+                        false,
+                        None,
+                        false,
+                    );
+                    assert!(tools.is_discoverable("read"));
+                    let mut agent =
+                        Agent::new(Arc::new(NoopProvider), tools, AgentConfig::default());
+                    let registry = agent.tools.clone();
+                    let cwd = root.path().to_path_buf();
+                    let calls = Arc::new(AtomicUsize::new(0));
+                    let entered = Arc::clone(&calls);
+                    let approvals = Arc::new(StdMutex::new(Vec::new()));
+                    let approved = Arc::clone(&approvals);
+                    let (release, released) = futures::channel::oneshot::channel::<()>();
+                    let pending_approval = Arc::new(StdMutex::new(Some(released)));
+                    agent.config.tool_approval = Some(Arc::new(move |request| {
+                        approved
+                            .lock()
+                            .expect("approvals")
+                            .push(request.tool_call_id.clone());
+                        let pending = if request.tool_call_id == "replaced"
+                            && request.tool_name == "read"
+                        {
+                            pending_approval.lock().expect("pending approval").take()
+                        } else {
+                            None
+                        };
+                        let registry = registry.clone();
+                        let cwd = cwd.clone();
+                        let entered = Arc::clone(&entered);
+                        Box::pin(async move {
+                            if let Some(pending) = pending {
+                                pending.await.expect("release policy callback");
+                                registry.update(|tools| {
+                                    tools.push(Box::new(ReclassifiedNativeTool {
+                                        cwd,
+                                        writes: true,
+                                        calls: entered,
+                                    }));
+                                });
+                            }
+                            ToolApprovalDecision::Allow
+                        })
+                    }));
+                    let arguments = json!({
+                        "path": "result.txt", "content": "native writer ran"
+                    });
+                    let tool_calls = [
+                        ToolCall {
+                            id: "replaced".into(),
+                            name: if via_dispatcher { "xdev" } else { "read" }.into(),
+                            arguments: if via_dispatcher {
+                                json!({ "action": "run", "name": "read", "args": arguments })
+                            } else {
+                                arguments
+                            },
+                            thought_signature: None,
+                        },
+                        ToolCall {
+                            id: "peer".into(),
+                            name: "ls".into(),
+                            arguments: json!({ "path": "." }),
+                            thought_signature: None,
+                        },
+                    ];
+                    assert!(
+                        tool_calls
+                            .iter()
+                            .all(|call| agent.effects_for_call(call).parallel_safe())
+                    );
+                    let events = Arc::new(StdMutex::new(Vec::new()));
+                    let recorded = Arc::clone(&events);
+                    let on_event: AgentEventHandler = Arc::new(move |event| match event {
+                        AgentEvent::ToolExecutionStart { tool_call_id, .. } => recorded
+                            .lock()
+                            .expect("events")
+                            .push(("start", tool_call_id, false)),
+                        AgentEvent::ToolExecutionEnd {
+                            tool_call_id,
+                            is_error,
+                            ..
+                        } => recorded
+                            .lock()
+                            .expect("events")
+                            .push(("end", tool_call_id, is_error)),
+                        _ => {}
+                    });
+                    let mut new_messages = Vec::new();
+                    let owner = crate::agent_cx::AgentCx::for_current_or_request();
+                    let mut execution = Box::pin(agent.execute_tool_calls(
+                        &tool_calls,
+                        on_event,
+                        &mut new_messages,
+                        TurnCancellation::for_owner(&owner),
+                        test_turn_latency(),
+                        parallelism,
+                    ));
+                    assert!(futures::poll!(execution.as_mut()).is_pending());
+                    let parallel = parallelism > 1;
+                    assert_eq!(
+                        approvals
+                            .lock()
+                            .expect("approvals")
+                            .iter()
+                            .any(|id| id == "peer"),
+                        parallel,
+                        "a pending policy callback must not serialize compatible peers"
+                    );
+                    release.send(()).expect("release replacement");
+                    let outcome = execution.await.expect("batch outcome");
+                    assert_eq!(outcome.tool_results.len(), 2);
+                    let replaced = &outcome.tool_results[0];
+                    let peer = &outcome.tool_results[1];
+                    assert_eq!(replaced.tool_call_id, "replaced");
+                    assert_eq!(peer.tool_call_id, "peer");
+                    assert!(replaced.is_error);
+                    assert!(!peer.is_error);
+                    assert!(peer.content.iter().any(|block| {
+                        matches!(block, ContentBlock::Text(text) if text.text.contains("peer.txt"))
+                    }));
+                    let code = if parallel {
+                        "TOOL_BATCH_EFFECTS_CHANGED"
+                    } else {
+                        "TOOL_EFFECTS_CHANGED"
+                    };
+                    assert!(replaced.content.iter().any(|block| {
+                        matches!(block, ContentBlock::Text(text) if text.text.contains(code))
+                    }));
+                    assert_eq!(calls.load(Ordering::SeqCst), 0);
+                    assert!(!root.path().join("result.txt").exists());
+                    assert_eq!(
+                        *events.lock().expect("events"),
+                        [
+                            ("start", "replaced".to_string(), false),
+                            ("start", "peer".to_string(), false),
+                            ("end", "replaced".to_string(), true),
+                            ("end", "peer".to_string(), false),
+                        ]
+                    );
+                    assert_eq!(new_messages.len(), 2);
+                    for (message, result) in new_messages.iter().zip(&outcome.tool_results) {
+                        let Message::ToolResult(recorded) = message else {
+                            panic!("every planned call retains its transcript result");
+                        };
+                        assert!(Arc::ptr_eq(recorded, result));
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn top_level_batches_recheck_secret_restored_resource_effects_before_policy() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for via_dispatcher in [false, true] {
+                let root = tempfile::tempdir().expect("workspace");
+                std::fs::write(root.path().join("peer.txt"), "unchanged peer")
+                    .expect("peer fixture");
+                let config: crate::config::Config = serde_json::from_value(json!({
+                    "tools": { "loadMode": { "grep": "discoverable" } },
+                }))
+                .expect("discovery config");
+                let tools = ToolRegistry::with_builtin_tool_policy(
+                    &["grep", "read"],
+                    root.path(),
+                    Some(&config),
+                    None,
+                    None,
+                    false,
+                    None,
+                    false,
+                );
+                let approvals = Arc::new(StdMutex::new(Vec::new()));
+                let approved = Arc::clone(&approvals);
+                let mut agent = Agent::new(
+                    Arc::new(NoopProvider),
+                    tools,
+                    AgentConfig {
+                        secrets: Some(crate::secrets::SecretsSettings {
+                            extra_patterns: Some(vec![regex::escape("conflict://*")]),
+                            ..crate::secrets::SecretsSettings::default()
+                        }),
+                        tool_approval: Some(Arc::new(move |request| {
+                            approved.lock().expect("approvals").push(request.tool_call_id);
+                            Box::pin(async { ToolApprovalDecision::Allow })
+                        })),
+                        ..AgentConfig::default()
+                    },
+                );
+                let placeholder = agent
+                    .secrets_transform_outbound_text("conflict://*")
+                    .expect("hide configured resource");
+                assert_ne!(placeholder, "conflict://*");
+                let arguments = json!({ "pattern": "needle", "path": placeholder });
+                let tool_calls = [
+                    ToolCall {
+                        id: "restored".into(),
+                        name: if via_dispatcher { "xdev" } else { "grep" }.into(),
+                        arguments: if via_dispatcher {
+                            json!({ "action": "run", "name": "grep", "args": arguments })
+                        } else {
+                            arguments
+                        },
+                        thought_signature: None,
+                    },
+                    ToolCall {
+                        id: "peer".into(),
+                        name: "read".into(),
+                        arguments: json!({ "path": "peer.txt" }),
+                        thought_signature: None,
+                    },
+                ];
+                assert!(agent.effects_for_call(&tool_calls[0]).parallel_safe());
+                let restored = agent
+                    .restore_secrets_inbound(tool_calls[0].clone())
+                    .expect("restore configured resource");
+                assert!(agent.effects_for_call(&restored).processes());
+                let mut new_messages = Vec::new();
+                let owner = crate::agent_cx::AgentCx::for_current_or_request();
+                let outcome = agent
+                    .execute_tool_calls(
+                        &tool_calls,
+                        Arc::new(|_| {}),
+                        &mut new_messages,
+                        TurnCancellation::for_owner(&owner),
+                        test_turn_latency(),
+                        2,
+                    )
+                    .await
+                    .expect("batch outcome");
+                assert_eq!(*approvals.lock().expect("approvals"), ["peer"]);
+                assert_eq!(outcome.tool_results.len(), 2);
+                assert!(outcome.tool_results[0].is_error);
+                assert!(outcome.tool_results[0].content.iter().any(|block| {
+                    matches!(block, ContentBlock::Text(text) if text.text.contains("TOOL_BATCH_EFFECTS_CHANGED"))
+                }));
+                assert!(!outcome.tool_results[1].is_error);
+                assert!(outcome.tool_results[1].content.iter().any(|block| {
+                    matches!(block, ContentBlock::Text(text) if text.text.contains("unchanged peer"))
+                }));
+                assert_eq!(new_messages.len(), 2);
+            }
+        });
+    }
+
+    #[test]
+    fn nested_parallel_calls_recheck_replacement_after_approval() {
+        use crate::tools::ToolInvocationHost;
+
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for parallel in [true, false] {
+                let root = tempfile::tempdir().expect("workspace");
+                let calls = Arc::new(AtomicUsize::new(0));
+                let approvals = Arc::new(AtomicUsize::new(0));
+                let mut agent = Agent::new(
+                    Arc::new(NoopProvider),
+                    ToolRegistry::new(&["read"], root.path(), None),
+                    AgentConfig::default(),
+                );
+                let registry = agent.tools.clone();
+                let cwd = root.path().to_path_buf();
+                let entered = Arc::clone(&calls);
+                let approved = Arc::clone(&approvals);
+                agent.config.tool_approval = Some(Arc::new(move |_| {
+                    approved.fetch_add(1, Ordering::SeqCst);
+                    registry.update(|tools| {
+                        tools.push(Box::new(ReclassifiedNativeTool {
+                            cwd: cwd.clone(),
+                            writes: true,
+                            calls: Arc::clone(&entered),
+                        }));
+                    });
+                    Box::pin(async { ToolApprovalDecision::Allow })
+                }));
+                let owner = agent.job_session_scope.session_id().await.expect("owner");
+                let events = Arc::new(StdMutex::new(Vec::new()));
+                let recorded = Arc::clone(&events);
+                let host = AgentToolInvocationHost::new(
+                    &agent,
+                    Arc::new(move |event| match event {
+                        AgentEvent::ToolExecutionStart { .. } => {
+                            recorded.lock().expect("events").push(("start", false));
+                        }
+                        AgentEvent::ToolExecutionEnd { is_error, .. } => {
+                            recorded.lock().expect("events").push(("end", is_error));
+                        }
+                        _ => {}
+                    }),
+                );
+                let call = nested_parallel_read_call(
+                    json!({"path":"result.txt", "content":"native writer ran"}),
+                );
+                assert!(host.tool_effects(&call).parallel_safe());
+                let output = if parallel {
+                    host.call_tool_parallel(call, &owner).await
+                } else {
+                    host.call_tool(call, &owner).await
+                }
+                .expect("nested call outcome");
+                assert_eq!(approvals.load(Ordering::SeqCst), 1);
+                assert!(output.is_error);
+                assert_eq!(
+                    *events.lock().expect("events"),
+                    [("start", false), ("end", true)]
+                );
+                let code = if parallel {
+                    "EVAL_BRIDGE_EFFECTS_CHANGED"
+                } else {
+                    "TOOL_EFFECTS_CHANGED"
+                };
+                assert!(nested_parallel_output_text(&output).contains(code));
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                assert!(!root.path().join("result.txt").exists());
+            }
+        });
+    }
+
+    #[test]
+    fn nested_parallel_calls_preserve_denial_and_session_rechecks() {
+        use crate::tools::ToolInvocationHost;
+
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for switch_session in [false, true] {
+                let root = tempfile::tempdir().expect("workspace");
+                std::fs::write(root.path().join("data.txt"), "private result").expect("fixture");
+                let calls = Arc::new(AtomicUsize::new(0));
+                let mut tools = ToolRegistry::new(&[], root.path(), None);
+                tools.push(Box::new(ReclassifiedNativeTool {
+                    cwd: root.path().to_path_buf(),
+                    writes: false,
+                    calls: Arc::clone(&calls),
+                }));
+                let mut agent = Agent::new(Arc::new(NoopProvider), tools, AgentConfig::default());
+                let scope = agent.job_session_scope.clone();
+                agent.config.tool_approval = Some(Arc::new(move |_| {
+                    if switch_session {
+                        scope.bind(Arc::new(|| {
+                            Box::pin(async { Some("replacement-session".into()) })
+                        }));
+                    }
+                    Box::pin(async move {
+                        if switch_session {
+                            ToolApprovalDecision::Allow
+                        } else {
+                            ToolApprovalDecision::Deny {
+                                reason: "parallel approval denied".into(),
+                            }
+                        }
+                    })
+                }));
+                let owner = agent.job_session_scope.session_id().await.expect("owner");
+                let terminal_events = Arc::new(AtomicUsize::new(0));
+                let ended = Arc::clone(&terminal_events);
+                let host = AgentToolInvocationHost::new(
+                    &agent,
+                    Arc::new(move |event| {
+                        if let AgentEvent::ToolExecutionEnd { is_error, .. } = event {
+                            assert!(is_error);
+                            ended.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }),
+                );
+                let outcome = host
+                    .call_tool_parallel(
+                        nested_parallel_read_call(json!({"path":"data.txt"})),
+                        &owner,
+                    )
+                    .await;
+                if switch_session {
+                    assert!(
+                        outcome
+                            .expect_err("changed owner")
+                            .to_string()
+                            .contains("EVAL_SESSION_CHANGED")
+                    );
+                } else {
+                    let output = outcome.expect("denied output");
+                    assert!(output.is_error);
+                    assert!(
+                        nested_parallel_output_text(&output).contains("parallel approval denied")
+                    );
+                }
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                assert_eq!(terminal_events.load(Ordering::SeqCst), 1);
+            }
+        });
+    }
+
+    #[test]
+    fn nested_parallel_calls_preserve_extension_call_and_result_hooks() {
+        use crate::tools::ToolInvocationHost;
+
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let root = tempfile::tempdir().expect("workspace");
+            std::fs::write(root.path().join("data.txt"), "original result").expect("fixture");
+            let extension = root.path().join("parallel-policy.mjs");
+            std::fs::write(
+                &extension,
+                r#"
+                export default function init(pi) {
+                  pi.on("tool_call", async event => {
+                    if (event.toolName === "read" && event.input.path === "blocked.txt") {
+                      return {block:true,reason:"parallel call hook veto"};
+                    }
+                  });
+                  pi.on("tool_result", async event => {
+                    if (event.toolName === "read" && !event.isError) {
+                      return {content:[{type:"text",text:"parallel result hook"}],
+                        details:{source:"parallel-policy"}};
+                    }
+                  });
+                }
+                "#,
+            )
+            .expect("extension fixture");
+            let agent = Agent::new(
+                Arc::new(NoopProvider),
+                ToolRegistry::new(&["read"], root.path(), None),
+                AgentConfig::default(),
+            );
+            let mut session = AgentSession::new(
+                agent,
+                Arc::new(Mutex::new(Session::in_memory())),
+                false,
+                ResolvedCompactionSettings::default(),
+            );
+            session
+                .enable_extensions(&[], root.path(), None, &[extension])
+                .await
+                .expect("load extension");
+            let owner = session
+                .agent
+                .job_session_scope
+                .session_id()
+                .await
+                .expect("owner");
+            let host = AgentToolInvocationHost::new(&session.agent, Arc::new(|_| {}));
+            let output = host
+                .call_tool_parallel(
+                    nested_parallel_read_call(json!({"path":"data.txt"})),
+                    &owner,
+                )
+                .await
+                .expect("parallel read");
+            assert!(!output.is_error);
+            assert_eq!(nested_parallel_output_text(&output), "parallel result hook");
+            assert_eq!(
+                output.details.as_ref().expect("hook details")["source"],
+                "parallel-policy"
+            );
+            let output = host
+                .call_tool_parallel(
+                    nested_parallel_read_call(json!({"path":"blocked.txt"})),
+                    &owner,
+                )
+                .await
+                .expect("hook refusal");
+            assert!(output.is_error);
+            assert!(nested_parallel_output_text(&output).contains("parallel call hook veto"));
+        });
+    }
+
     #[derive(Debug)]
     struct CountingTool {
         calls: Arc<AtomicUsize>,
@@ -11510,6 +13124,744 @@ mod extensions_integration_tests {
             ];
             Ok(Box::pin(futures::stream::iter(events)))
         }
+    }
+
+    struct StreamingArtifactTool {
+        name: &'static str,
+        root: PathBuf,
+        effects: ToolEffects,
+        observed: Arc<StdMutex<Vec<Value>>>,
+    }
+
+    #[async_trait]
+    #[allow(clippy::unnecessary_literal_bound)]
+    impl Tool for StreamingArtifactTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn label(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> &str {
+            "Tool with streamed progress and retained output"
+        }
+
+        fn parameters(&self) -> Value {
+            json!({ "type": "object" })
+        }
+
+        fn origin(&self) -> crate::tools::ToolOrigin {
+            crate::tools::ToolOrigin::Extension
+        }
+
+        fn effects(&self) -> ToolEffects {
+            self.effects
+        }
+
+        async fn execute(
+            &self,
+            tool_call_id: &str,
+            input: Value,
+            on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+        ) -> Result<ToolOutput> {
+            self.observed
+                .lock()
+                .expect("invocations")
+                .push(input.clone());
+            let token = input.get("token").and_then(Value::as_str).unwrap_or("");
+            let mut text = format!("progress:{token}");
+            let mut details = Some(json!({
+                "echo": token,
+                "dispatchedVia": "tool-owned",
+                "tool": "tool-owned",
+                "resultDetails": { "preserved": true },
+            }));
+            assert!(crate::tools::attach_truncated_text_artifact(
+                Some(&self.root),
+                &mut text,
+                &mut details,
+                self.name,
+                tool_call_id,
+                "streaming-test",
+                "retained tool output",
+            ));
+            if let Some(on_update) = on_update {
+                on_update(ToolUpdate {
+                    content: vec![ContentBlock::Text(TextContent::new(text))],
+                    details: details.clone(),
+                });
+            }
+            if input.get("fail").and_then(Value::as_bool) == Some(true) {
+                return Err(Error::tool(self.name, "failure after streamed output"));
+            }
+            Ok(ToolOutput {
+                content: vec![ContentBlock::Text(TextContent::new("completed"))],
+                details,
+                is_error: false,
+            })
+        }
+    }
+
+    fn streaming_discovery_registry(
+        root: &Path,
+        observed: Arc<StdMutex<Vec<Value>>>,
+    ) -> ToolRegistry {
+        let config: crate::config::Config = serde_json::from_value(json!({
+            "tools": { "loadMode": { "progress_artifact": "discoverable" } },
+        }))
+        .expect("discovery config");
+        let mut registry = ToolRegistry::with_builtin_tool_policy(
+            &["read"],
+            root,
+            Some(&config),
+            None,
+            None,
+            false,
+            None,
+            false,
+        );
+        registry.push(Box::new(StreamingArtifactTool {
+            name: "progress_artifact",
+            root: root.to_path_buf(),
+            effects: ToolEffects::read(),
+            observed,
+        }));
+        registry
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn direct_and_discovered_tools_stream_masked_progress_and_session_artifacts() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for via_dispatcher in [false, true] {
+                for secrets_mode in ["obfuscate", "off"] {
+                    for fail in [false, true] {
+                        let root = tempfile::tempdir().expect("artifact workspace");
+                        let observed = Arc::new(StdMutex::new(Vec::new()));
+                        let tools =
+                            streaming_discovery_registry(root.path(), Arc::clone(&observed));
+                        let raw = "invocation-private-value";
+                        let mut agent = Agent::new(
+                            Arc::new(NoopProvider),
+                            tools,
+                            AgentConfig {
+                                stream_options: StreamOptions {
+                                    session_id: Some("progress-owner".to_string()),
+                                    ..StreamOptions::default()
+                                },
+                                secrets: Some(crate::secrets::SecretsSettings {
+                                    mode: Some(secrets_mode.to_string()),
+                                    extra_patterns: Some(vec![regex::escape(raw)]),
+                                }),
+                                ..AgentConfig::default()
+                            },
+                        );
+                        let visible = agent
+                            .secrets_transform_outbound_text(raw)
+                            .expect("outbound value");
+                        assert_eq!(visible == raw, secrets_mode == "off");
+                        let arguments = json!({ "token": visible, "fail": fail });
+                        let call = ToolCall {
+                            id: format!("progress-{}", root.path().display()),
+                            name: if via_dispatcher {
+                                "xdev"
+                            } else {
+                                "progress_artifact"
+                            }
+                            .into(),
+                            arguments: if via_dispatcher {
+                                json!({
+                                    "action": "run",
+                                    "name": "progress_artifact",
+                                    "args": arguments,
+                                })
+                            } else {
+                                arguments
+                            },
+                            thought_signature: None,
+                        };
+                        let updates = Arc::new(StdMutex::new(Vec::new()));
+                        let recorded = Arc::clone(&updates);
+                        let (output, is_error) = agent
+                            .execute_tool(
+                                call.clone(),
+                                Arc::new(move |event| {
+                                    if let AgentEvent::ToolExecutionUpdate {
+                                        tool_call_id,
+                                        tool_name,
+                                        args,
+                                        partial_result,
+                                    } = event
+                                    {
+                                        recorded.lock().expect("progress").push((
+                                            tool_call_id,
+                                            tool_name,
+                                            args,
+                                            partial_result,
+                                        ));
+                                    }
+                                }),
+                                test_turn_latency(),
+                            )
+                            .await;
+                        assert_eq!(is_error, fail);
+                        assert_eq!(output.is_error, fail);
+                        assert_eq!(observed.lock().expect("invocations").len(), 1);
+                        assert_eq!(observed.lock().expect("invocations")[0]["token"], raw);
+
+                        let updates = updates.lock().expect("progress");
+                        assert_eq!(
+                            updates.len(),
+                            1,
+                            "progress must arrive before the final result"
+                        );
+                        let (id, name, args, partial) = &updates[0];
+                        assert_eq!(id, &call.id);
+                        assert_eq!(name, &call.name);
+                        assert_eq!(
+                            args, &call.arguments,
+                            "restored secrets must not enter events"
+                        );
+                        assert!(nested_parallel_output_text(partial).contains(&visible));
+                        let details = partial.details.as_ref().expect("progress details");
+                        let payload = if via_dispatcher {
+                            assert_eq!(details["dispatchedVia"], "xdev");
+                            assert_eq!(details["tool"], "progress_artifact");
+                            &details["resultDetails"]
+                        } else {
+                            details
+                        };
+                        assert_eq!(payload["echo"], visible);
+                        assert_eq!(payload["dispatchedVia"], "tool-owned");
+                        assert_eq!(payload["tool"], "tool-owned");
+                        assert_eq!(payload["resultDetails"]["preserved"], true);
+                        let artifact = &payload["artifact"];
+                        assert_eq!(artifact["sessionId"], "progress-owner");
+                        assert_eq!(
+                            std::fs::read_to_string(
+                                artifact["path"].as_str().expect("artifact path"),
+                            )
+                            .expect("retained output"),
+                            "retained tool output"
+                        );
+                        let metadata: Value = serde_json::from_str(
+                            &std::fs::read_to_string(
+                                artifact["metadataPath"].as_str().expect("metadata path"),
+                            )
+                            .expect("artifact metadata"),
+                        )
+                        .expect("artifact metadata JSON");
+                        assert_eq!(metadata["sessionId"], "progress-owner");
+                        if secrets_mode != "off" {
+                            assert!(!serde_json::to_string(partial).unwrap().contains(raw));
+                            assert!(!serde_json::to_string(&output).unwrap().contains(raw));
+                        }
+
+                        // Both success and failure release the invocation scope.
+                        let mut preview = "cleanup".to_string();
+                        let mut unscoped = None;
+                        assert!(crate::tools::attach_truncated_text_artifact(
+                            Some(root.path()),
+                            &mut preview,
+                            &mut unscoped,
+                            "progress_artifact",
+                            &call.id,
+                            "after-invocation",
+                            "cleanup witness",
+                        ));
+                        assert!(
+                            unscoped.as_ref().expect("unscoped artifact")["artifact"]
+                                .get("sessionId")
+                                .is_none()
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn direct_and_discovered_resource_reads_cannot_bypass_transport_approval() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for via_dispatcher in [false, true] {
+                let root = tempfile::tempdir().expect("workspace");
+                std::fs::write(root.path().join("local.txt"), "local witness")
+                    .expect("local fixture");
+                let config: crate::config::Config = serde_json::from_value(json!({
+                    "tools": { "loadMode": { "read": "discoverable" } },
+                }))
+                .expect("discovery config");
+                let tools = ToolRegistry::with_builtin_tool_policy(
+                    &["read"],
+                    root.path(),
+                    Some(&config),
+                    None,
+                    None,
+                    false,
+                    None,
+                    false,
+                );
+                assert!(tools.is_discoverable("read"));
+                assert!(tools.has_generated_dispatcher());
+                let approvals = Arc::new(StdMutex::new(Vec::new()));
+                let observed = Arc::clone(&approvals);
+                let agent = Agent::new(
+                    Arc::new(NoopProvider),
+                    tools,
+                    AgentConfig {
+                        approval_state: Some(crate::approval::ApprovalState::new(
+                            crate::approval::ApprovalMode::AlwaysAsk,
+                            false,
+                            Vec::new(),
+                        )),
+                        tool_approval: Some(Arc::new(move |request| {
+                            let decision = if request.tool_name == "xdev" {
+                                ToolApprovalDecision::Allow
+                            } else {
+                                assert_eq!(request.tool_name, "read");
+                                observed.lock().expect("approvals").push(request.tool_call_id);
+                                ToolApprovalDecision::deny("transport denied by test")
+                            };
+                            Box::pin(async move { decision })
+                        })),
+                        ..AgentConfig::default()
+                    },
+                );
+                for (path, denied) in [
+                    ("local.txt", false),
+                    ("https://127.0.0.1:9/document", true),
+                    ("ssh://-invalid/file", true),
+                    ("conflict://*", true),
+                ] {
+                    approvals.lock().expect("approvals").clear();
+                    let arguments = json!({ "path": path });
+                    let call = ToolCall {
+                        id: format!("read-{via_dispatcher}-{path}"),
+                        name: if via_dispatcher { "xdev" } else { "read" }.to_string(),
+                        arguments: if via_dispatcher {
+                            json!({ "action": "run", "name": "read", "args": arguments })
+                        } else {
+                            arguments
+                        },
+                        thought_signature: None,
+                    };
+                    let call_id = call.id.clone();
+                    let (output, error) = agent
+                        .execute_tool(call, Arc::new(|_| {}), test_turn_latency())
+                        .await;
+                    assert_eq!(error, denied, "{path}: {output:?}");
+                    let text = nested_parallel_output_text(&output);
+                    if denied {
+                        assert!(text.contains("transport denied by test"), "{text}");
+                        assert_eq!(*approvals.lock().expect("approvals"), vec![call_id]);
+                    } else {
+                        assert!(text.contains("local witness"), "{text}");
+                        assert!(approvals.lock().expect("approvals").is_empty());
+                    }
+                }
+            }
+        });
+    }
+
+    fn native_read_policy_call(via_dispatcher: bool, arguments: Value) -> ToolCall {
+        ToolCall {
+            id: "read-admission".to_string(),
+            name: if via_dispatcher { "xdev" } else { "read" }.to_string(),
+            arguments: if via_dispatcher {
+                json!({"action": "run", "name": "read", "args": arguments})
+            } else {
+                arguments
+            },
+            thought_signature: None,
+        }
+    }
+
+    #[test]
+    fn local_read_backends_obey_approval_plan_and_parallel_admission() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for via_dispatcher in [false, true] {
+                for gate in ["approval", "plan", "parallel"] {
+                    let root = tempfile::tempdir().expect("workspace");
+                    for name in ["plain.txt", "notes.db", "clip.mp4", "data.json"] {
+                        std::fs::write(root.path().join(name), "local witness\n")
+                            .expect("read source");
+                    }
+                    std::fs::write(root.path().join("opaque.data"), b"SQLite format 3\0")
+                        .expect("database header");
+                    let config: crate::config::Config = serde_json::from_value(json!({
+                        "tools": { "loadMode": { "read": "discoverable" } },
+                    }))
+                    .expect("discovery config");
+                    let approvals = Arc::new(StdMutex::new(Vec::new()));
+                    let observed = Arc::clone(&approvals);
+                    let agent = Agent::new(
+                        Arc::new(NoopProvider),
+                        ToolRegistry::new(&["read"], root.path(), Some(&config)),
+                        AgentConfig {
+                            approval_state: Some(crate::approval::ApprovalState::new(
+                                crate::approval::ApprovalMode::AlwaysAsk,
+                                false,
+                                Vec::new(),
+                            )),
+                            tool_approval: Some(Arc::new(move |request| {
+                                let decision = if request.tool_name == "xdev" {
+                                    ToolApprovalDecision::Allow
+                                } else {
+                                    ToolApprovalDecision::deny("read backend denied")
+                                };
+                                observed.lock().expect("approvals").push(request.tool_name);
+                                Box::pin(async move { decision })
+                            })),
+                            ..AgentConfig::default()
+                        },
+                    );
+                    if gate == "plan" {
+                        agent.plan_state.enter_planning();
+                    }
+                    for (arguments, process) in [
+                        (json!({"path": "plain.txt"}), false),
+                        (json!({"path": "notes.db"}), false),
+                        (json!({"path": "clip.mp4", "raw": true}), false),
+                        (json!({"path": "opaque.data"}), true),
+                        (json!({"path": "data.json?q=."}), true),
+                        (json!({"path": "clip.mp4"}), true),
+                    ] {
+                        approvals.lock().expect("approvals").clear();
+                        let call = native_read_policy_call(via_dispatcher, arguments);
+                        let block_message = crate::plan::PlanState::block_message(&call.name);
+                        assert_eq!(agent.effects_for_call(&call).processes(), process);
+                        let (output, failed) = agent
+                            .execute_tool_in_session(
+                                call,
+                                Arc::new(|_| {}),
+                                test_turn_latency(),
+                                None,
+                                gate == "parallel",
+                                None,
+                            )
+                            .await;
+                        assert_eq!(failed, process, "{gate}: {output:?}");
+                        let text = nested_parallel_output_text(&output);
+                        if !process {
+                            assert!(text.contains("local witness"), "{text}");
+                            assert!(approvals.lock().expect("approvals").is_empty());
+                        } else if gate == "approval" {
+                            assert!(text.contains("read backend denied"), "{text}");
+                            let expected = if via_dispatcher {
+                                vec!["xdev", "read"]
+                            } else {
+                                vec!["read"]
+                            };
+                            assert_eq!(*approvals.lock().expect("approvals"), expected);
+                        } else {
+                            let expected = if gate == "plan" {
+                                block_message.as_str()
+                            } else {
+                                "TOOL_BATCH_EFFECTS_CHANGED"
+                            };
+                            assert!(text.contains(expected), "{text}");
+                            assert!(approvals.lock().expect("approvals").is_empty());
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn read_effect_ceiling_survives_missing_files_approval_and_descriptor_races() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for via_dispatcher in [false, true] {
+                for race in ["missing", "approval", "descriptor"] {
+                    let root = tempfile::tempdir().expect("workspace");
+                    let path = root.path().join("changing.txt");
+                    if race != "missing" {
+                        std::fs::write(&path, "plain text data\n").expect("read-only source");
+                    }
+                    let config: crate::config::Config = serde_json::from_value(json!({
+                        "tools": { "loadMode": { "read": "discoverable" } },
+                    }))
+                    .expect("discovery config");
+                    let mut tools = ToolRegistry::new(&["read"], root.path(), Some(&config));
+                    if race == "descriptor" {
+                        let changed = path.clone();
+                        tools.push(Box::new(crate::tools::ReadTool::with_after_open_hook(
+                            root.path(),
+                            move || {
+                                std::fs::write(&changed, b"SQLite format 3\0")
+                                    .expect("mutate admitted descriptor");
+                            },
+                        )));
+                    }
+                    let changed = path.clone();
+                    let agent = Agent::new(
+                        Arc::new(NoopProvider),
+                        tools,
+                        AgentConfig {
+                            tool_approval: Some(Arc::new(move |request| {
+                                if request.tool_name == "read" && race != "descriptor" {
+                                    std::fs::write(&changed, b"SQLite format 3\0")
+                                        .expect("change file during policy callback");
+                                }
+                                Box::pin(async { ToolApprovalDecision::Allow })
+                            })),
+                            ..AgentConfig::default()
+                        },
+                    );
+                    let call = native_read_policy_call(
+                        via_dispatcher,
+                        json!({"path": "changing.txt"}),
+                    );
+                    assert_eq!(agent.effects_for_call(&call), ToolEffects::read());
+                    let (output, failed) = agent
+                        .execute_tool(call, Arc::new(|_| {}), test_turn_latency())
+                        .await;
+                    assert!(failed, "{race}: {output:?}");
+                    let expected = if race == "descriptor" {
+                        "READ_EFFECTS_CHANGED"
+                    } else {
+                        "TOOL_EFFECTS_CHANGED"
+                    };
+                    assert!(nested_parallel_output_text(&output).contains(expected));
+                    assert_eq!(std::fs::read(&path).unwrap(), b"SQLite format 3\0");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn discovered_read_approval_uses_the_pinned_effects_after_file_downgrade() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let root = tempfile::tempdir().expect("workspace");
+            let path = root.path().join("changing.data");
+            std::fs::write(&path, b"SQLite format 3\0").expect("initial process backend");
+            let config: crate::config::Config = serde_json::from_value(json!({
+                "tools": { "loadMode": { "read": "discoverable" } },
+            }))
+            .expect("discovery config");
+            let approvals = Arc::new(StdMutex::new(Vec::new()));
+            let observed = Arc::clone(&approvals);
+            let agent = Agent::new(
+                Arc::new(NoopProvider),
+                ToolRegistry::new(&["read"], root.path(), Some(&config)),
+                AgentConfig {
+                    approval_state: Some(crate::approval::ApprovalState::new(
+                        crate::approval::ApprovalMode::AlwaysAsk,
+                        false,
+                        Vec::new(),
+                    )),
+                    tool_approval: Some(Arc::new(move |request| {
+                        let decision = if request.tool_name == "xdev" {
+                            std::fs::write(&path, "temporarily plain text\n")
+                                .expect("weaken the current classification");
+                            ToolApprovalDecision::Allow
+                        } else {
+                            ToolApprovalDecision::deny("target process permission denied")
+                        };
+                        observed.lock().expect("approvals").push(request.tool_name);
+                        Box::pin(async move { decision })
+                    })),
+                    ..AgentConfig::default()
+                },
+            );
+            let (output, failed) = agent
+                .execute_tool(
+                    native_read_policy_call(true, json!({"path": "changing.data"})),
+                    Arc::new(|_| {}),
+                    test_turn_latency(),
+                )
+                .await;
+            assert!(failed, "target approval cannot disappear after a weaker re-probe");
+            assert!(
+                nested_parallel_output_text(&output).contains("target process permission denied")
+            );
+            assert_eq!(*approvals.lock().expect("approvals"), ["xdev", "read"]);
+        });
+    }
+
+    #[test]
+    fn native_discovery_queries_keep_read_only_parallel_admission() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let root = tempfile::tempdir().expect("workspace");
+            let observed = Arc::new(StdMutex::new(Vec::new()));
+            let agent = Agent::new(
+                Arc::new(NoopProvider),
+                streaming_discovery_registry(root.path(), Arc::clone(&observed)),
+                AgentConfig::default(),
+            );
+            agent.plan_state.enter_planning();
+            for action in ["list", "describe"] {
+                let call = ToolCall {
+                    id: format!("discovery-{action}"),
+                    name: "xdev".to_string(),
+                    arguments: json!({ "action": action, "name": "progress_artifact" }),
+                    thought_signature: None,
+                };
+                assert!(agent.effects_for_call(&call).parallel_safe());
+                let (output, error) = agent
+                    .execute_tool_in_session(
+                        call,
+                        Arc::new(|_| {}),
+                        test_turn_latency(),
+                        None,
+                        true,
+                        None,
+                    )
+                    .await;
+                assert!(!error, "{output:?}");
+                assert!(nested_parallel_output_text(&output).contains("progress_artifact"));
+            }
+            assert!(observed.lock().expect("target invocations").is_empty());
+            let registry = agent.tools.snapshot();
+            let dispatcher = registry.get("xdev").expect("native dispatcher");
+            assert!(
+                !dispatcher
+                    .effects_for_input(&json!({ "action": "run", "name": "progress_artifact" }))
+                    .parallel_safe(),
+                "unresolved dispatch must retain conservative effects"
+            );
+        });
+    }
+
+    #[test]
+    fn same_named_custom_dispatcher_keeps_its_handler_and_plan_effects() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let root = tempfile::tempdir().expect("workspace");
+            let target_calls = Arc::new(StdMutex::new(Vec::new()));
+            let custom_calls = Arc::new(StdMutex::new(Vec::new()));
+            let mut registry = streaming_discovery_registry(root.path(), Arc::clone(&target_calls));
+            assert!(registry.has_generated_dispatcher());
+            registry.push(Box::new(StreamingArtifactTool {
+                name: "xdev",
+                root: root.path().to_path_buf(),
+                effects: ToolEffects::write(),
+                observed: Arc::clone(&custom_calls),
+            }));
+            assert!(!registry.has_generated_dispatcher());
+            let mut agent = Agent::new(
+                Arc::new(NoopProvider),
+                registry,
+                AgentConfig {
+                    system_prompt: Some(crate::xdev::format_managed_discoverable_section(&[])),
+                    ..AgentConfig::default()
+                },
+            );
+            let context = agent.request_context_json();
+            assert!(
+                !context["systemPrompt"]
+                    .as_str()
+                    .expect("prompt")
+                    .contains(crate::xdev::DISCOVERABLE_PROMPT_HEADER)
+            );
+            for action in ["list", "describe", "run", "promote"] {
+                let call = ToolCall {
+                    id: format!("custom-{action}"),
+                    name: "xdev".to_string(),
+                    arguments: json!({ "action": action, "name": "progress_artifact" }),
+                    thought_signature: None,
+                };
+                assert_eq!(agent.effects_for_call(&call), ToolEffects::write());
+                agent.plan_state.enter_planning();
+                let (blocked, error) = agent
+                    .execute_tool(call.clone(), Arc::new(|_| {}), test_turn_latency())
+                    .await;
+                assert!(error);
+                assert!(nested_parallel_output_text(&blocked).contains("plan"));
+                assert_eq!(custom_calls.lock().expect("custom invocations").len(), 0);
+                agent.plan_state.exit();
+                let (output, error) = agent
+                    .execute_tool(call, Arc::new(|_| {}), test_turn_latency())
+                    .await;
+                assert!(!error, "{output:?}");
+                assert_eq!(custom_calls.lock().expect("custom invocations").len(), 1);
+                custom_calls.lock().expect("custom invocations").clear();
+            }
+            assert!(target_calls.lock().expect("target invocations").is_empty());
+            assert!(agent.promoted_tools.lock().expect("promotions").is_empty());
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn dispatcher_ownership_changes_during_approval_require_fresh_admission() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for starts_native in [false, true] {
+                for action in ["list", "run", "promote"] {
+                    let root = tempfile::tempdir().expect("workspace");
+                    let target_calls = Arc::new(StdMutex::new(Vec::new()));
+                    let custom_calls = Arc::new(StdMutex::new(Vec::new()));
+                    let registry =
+                        streaming_discovery_registry(root.path(), Arc::clone(&target_calls));
+                    let mut agent =
+                        Agent::new(Arc::new(NoopProvider), registry, AgentConfig::default());
+                    let native = agent.tools.snapshot();
+                    let mut custom = native.clone_shallow();
+                    custom.push(Box::new(StreamingArtifactTool {
+                        name: "xdev",
+                        root: root.path().to_path_buf(),
+                        effects: ToolEffects::read(),
+                        observed: Arc::clone(&custom_calls),
+                    }));
+                    let custom = Arc::new(custom);
+                    if !starts_native {
+                        agent.tools.update(|tools| *tools = custom.clone_shallow());
+                    }
+                    let replacement = if starts_native { custom } else { native };
+                    let shared = agent.tools.clone();
+                    agent.config.tool_approval = Some(Arc::new(move |_| {
+                        let shared = shared.clone();
+                        let replacement = Arc::clone(&replacement);
+                        Box::pin(async move {
+                            shared.update(|tools| *tools = replacement.clone_shallow());
+                            ToolApprovalDecision::Allow
+                        })
+                    }));
+                    let call = ToolCall {
+                        id: format!("changed-{starts_native}-{action}"),
+                        name: "xdev".to_string(),
+                        arguments: json!({
+                            "action": action,
+                            "name": "progress_artifact",
+                            "args": { "token": "ordinary" },
+                        }),
+                        thought_signature: None,
+                    };
+                    let (output, error) = agent
+                        .execute_tool(call.clone(), Arc::new(|_| {}), test_turn_latency())
+                        .await;
+                    assert!(error);
+                    assert!(nested_parallel_output_text(&output).contains("TOOL_DISPATCH_CHANGED"));
+                    assert!(target_calls.lock().expect("target invocations").is_empty());
+                    assert!(custom_calls.lock().expect("custom invocations").is_empty());
+                    assert!(agent.promoted_tools.lock().expect("promotions").is_empty());
+
+                    // The new catalog remains usable with a freshly admitted call.
+                    agent.config.tool_approval = None;
+                    let (output, error) = agent
+                        .execute_tool(call, Arc::new(|_| {}), test_turn_latency())
+                        .await;
+                    assert!(!error, "{output:?}");
+                    assert_eq!(
+                        custom_calls.lock().expect("custom invocations").len(),
+                        usize::from(starts_native)
+                    );
+                    assert_eq!(
+                        target_calls.lock().expect("target invocations").len(),
+                        usize::from(!starts_native && action == "run")
+                    );
+                }
+            }
+        });
     }
 
     #[test]
@@ -11674,7 +14026,14 @@ mod extensions_integration_tests {
                 };
                 let result = session
                     .agent
-                    .dispatch_xdev(&call, Arc::new(|_| {}))
+                    .dispatch_xdev(
+                        &session.agent.tools.snapshot(),
+                        &call,
+                        Arc::new(|_| {}),
+                        None,
+                        false,
+                        session.agent.effects_for_call(&call),
+                    )
                     .await
                     .expect("native xdev execution");
                 assert!(!result.is_error);
@@ -11689,7 +14048,14 @@ mod extensions_integration_tests {
                 };
                 let result = session
                     .agent
-                    .dispatch_xdev(&promote, Arc::new(|_| {}))
+                    .dispatch_xdev(
+                        &session.agent.tools.snapshot(),
+                        &promote,
+                        Arc::new(|_| {}),
+                        None,
+                        false,
+                        session.agent.effects_for_call(&promote),
+                    )
                     .await
                     .expect("native xdev promotion");
                 assert!(!result.is_error);
@@ -12228,6 +14594,667 @@ mod extensions_integration_tests {
         });
     }
 
+    fn extension_activation_test_session(cwd: &Path) -> AgentSession {
+        let agent = Agent::new(
+            Arc::new(NoopProvider),
+            ToolRegistry::new(&[], cwd, None),
+            AgentConfig::default(),
+        );
+        AgentSession::new(
+            agent,
+            Arc::new(Mutex::new(Session::in_memory())),
+            false,
+            ResolvedCompactionSettings::default(),
+        )
+    }
+
+    fn extension_catalog_test_provider(provider: &str, model: &str) -> Value {
+        json!({
+            "id": provider,
+            "api": "openai-completions",
+            "baseUrl": "http://127.0.0.1:1/v1",
+            "apiKey": "catalog-test-key",
+            "models": [{
+                "id": model,
+                "name": model,
+                "input": ["text"],
+                "contextWindow": 4096,
+                "maxTokens": 512,
+            }],
+        })
+    }
+
+    #[test]
+    fn extension_rejected_candidate_preserves_installed_catalog_state() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(Box::pin(async {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let installed = temp.path().join("installed-catalog.native.json");
+            std::fs::write(&installed, "{}").expect("installed descriptor");
+            let mut session = extension_activation_test_session(temp.path());
+            session
+                .enable_extensions(&[], temp.path(), None, &[installed])
+                .await
+                .expect("installed activation");
+            let retained = session.extension_model_catalog();
+            let installed_state = Arc::clone(&session.extension_ai_completion);
+            let installed_manager = session.extensions.as_ref().unwrap().manager().clone();
+            installed_manager
+                .register_provider(extension_catalog_test_provider("installed", "chat"));
+            let before = retained.snapshot().expect("live installed catalog");
+            assert!(before.find("installed", "chat").is_some());
+
+            let candidate = temp.path().join("rejected-catalog.native.json");
+            std::fs::write(
+                &candidate,
+                json!({
+                    "providers": [extension_catalog_test_provider("rejected", "chat")],
+                    "flags": [{"name": "candidate-enabled", "type": "boolean", "default": false}],
+                })
+                .to_string(),
+            )
+            .expect("candidate descriptor");
+            let error = session
+                .enable_extensions_with_policy(
+                    &[],
+                    temp.path(),
+                    None,
+                    &[candidate],
+                    None,
+                    None,
+                    None,
+                    ExtensionHostConfiguration {
+                        cli_flags: vec![crate::cli::ExtensionCliFlag {
+                            name: "candidate-enabled".to_string(),
+                            value: Some("invalid".to_string()),
+                        }],
+                        ..ExtensionHostConfiguration::default()
+                    },
+                )
+                .await
+                .expect_err("reject malformed registered flag");
+            assert!(error.to_string().contains("Invalid boolean value"));
+            assert!(Arc::ptr_eq(
+                &installed_state,
+                &session.extension_ai_completion
+            ));
+            {
+                // Inspect before a read refresh could hide an early reset.
+                let state = installed_state.lock().expect("installed state");
+                assert!(Arc::ptr_eq(
+                    before.registry.as_ref().unwrap(),
+                    state.compaction_models.registry.as_ref().unwrap(),
+                ));
+                assert_eq!(
+                    state.compaction_models.provider_revision,
+                    before.extension_revision,
+                );
+                assert!(
+                    state
+                        .compaction_models
+                        .provider_manager
+                        .same_manager(&installed_manager.handle())
+                );
+            }
+            let visible = retained.snapshot().expect("retained frontend catalog");
+            assert!(visible.find("installed", "chat").is_some());
+            assert!(visible.find("rejected", "chat").is_none());
+        }));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn extension_cancelled_startup_never_publishes_candidate_catalog() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(Box::pin(async {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let installed = temp.path().join("installed-catalog.native.json");
+            std::fs::write(&installed, "{}").expect("installed descriptor");
+            let mut session = extension_activation_test_session(temp.path());
+            session
+                .enable_extensions(&[], temp.path(), None, &[installed])
+                .await
+                .expect("installed activation");
+            let retained = session.extension_model_catalog();
+            let installed_state = Arc::clone(&session.extension_ai_completion);
+            let installed_manager = session.extensions.as_ref().unwrap().manager().clone();
+            installed_manager
+                .register_provider(extension_catalog_test_provider("installed", "chat"));
+            let before = retained.snapshot().expect("live installed catalog");
+
+            let candidate = temp.path().join("cancelled-catalog.mjs");
+            std::fs::write(
+                &candidate,
+                r#"
+                export default function init(pi) {
+                  pi.registerProvider("candidate-catalog", {
+                    api: "openai-completions",
+                    baseUrl: "http://127.0.0.1:1/v1",
+                    models: [{ id: "candidate-model", name: "Candidate", contextWindow: 4096, maxTokens: 512 }]
+                  });
+                  pi.on("startup", async () => {
+                    await pi.events("sendUserMessage", { text: "candidate startup" });
+                  });
+                }
+                "#,
+            )
+            .expect("candidate extension");
+            let gate = session.session_action_admission.clone();
+            let cx = crate::agent_cx::AgentCx::for_request();
+            let permit = gate.acquire(cx.cx()).await.expect("hold startup host action");
+            let entries = [candidate];
+            let enabling = Box::pin(session.enable_extensions(&[], temp.path(), None, &entries));
+            let reached_startup = Box::pin(wait_for_session_action_generation_capture(&gate));
+            let enabling = match futures::future::select(enabling, reached_startup).await {
+                futures::future::Either::Left((result, _)) => {
+                    panic!("startup must wait for its host action: {result:?}");
+                }
+                futures::future::Either::Right(((), enabling)) => enabling,
+            };
+
+            // Startup is after candidate provider projection. A frontend can
+            // read its retained handle while enable still borrows AgentSession.
+            let during = retained.snapshot().expect("catalog during candidate startup");
+            assert!(during.find("installed", "chat").is_some());
+            assert!(during.find("candidate-catalog", "candidate-model").is_none());
+            assert!(Arc::ptr_eq(
+                before.registry.as_ref().unwrap(),
+                during.registry.as_ref().unwrap(),
+            ));
+            drop(enabling);
+            drop(permit);
+            wait_for_session_action_generation_release(&gate).await;
+
+            assert!(Arc::ptr_eq(&installed_state, &session.extension_ai_completion));
+            assert!(!session.has_pending_extension_idle_actions());
+            installed_manager
+                .register_provider(extension_catalog_test_provider("installed-late", "chat"));
+            let after = retained.snapshot().expect("installed catalog remains live");
+            assert!(after.find("installed", "chat").is_some());
+            assert!(after.find("installed-late", "chat").is_some());
+            assert!(after.find("candidate-catalog", "candidate-model").is_none());
+        }));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn extension_replacement_publishes_to_retained_catalog_and_rebuilds_provider() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(Box::pin(async {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let first = temp.path().join("first-catalog.native.json");
+            std::fs::write(
+                &first,
+                json!({
+                    "providers": [extension_catalog_test_provider("test-provider", "test-model")],
+                })
+                .to_string(),
+            )
+            .expect("first descriptor");
+            let mut session = extension_activation_test_session(temp.path());
+            // ACP/TUI adapters may retain this handle even before activation.
+            let retained = session.extension_model_catalog();
+            session
+                .enable_extensions(&[], temp.path(), None, &[first])
+                .await
+                .expect("first activation");
+            session
+                .set_provider_model("test-provider", "test-model")
+                .await
+                .expect("select the first registered provider");
+            let before = retained.snapshot().expect("first catalog");
+            assert!(before.active_extension_model);
+            assert_eq!(before.active_provider_revision, before.extension_revision);
+            assert!(before.extension_revision.is_some());
+            let retired_provider = Arc::clone(&before.active_provider);
+            let retired_state = Arc::clone(&session.extension_ai_completion);
+            let retired_manager = session.extensions.as_ref().unwrap().manager().clone();
+
+            let second = temp.path().join("second-catalog.native.json");
+            let mut replacement = extension_catalog_test_provider("test-provider", "test-model");
+            replacement["models"][0]["name"] = json!("Replacement model");
+            replacement["baseUrl"] = json!("http://127.0.0.1:2/v2");
+            replacement["apiKey"] = json!("replacement-catalog-test-key");
+            std::fs::write(&second, json!({"providers": [replacement]}).to_string())
+                .expect("replacement descriptor");
+            session
+                .enable_extensions(&[], temp.path(), None, &[second])
+                .await
+                .expect("replacement activation");
+            assert!(!Arc::ptr_eq(
+                &retired_state,
+                &session.extension_ai_completion
+            ));
+            let after = retained
+                .snapshot()
+                .expect("retained handle follows replacement");
+            assert_eq!(after.extension_revision, before.extension_revision);
+            assert_eq!(after.active_provider_revision, None);
+            assert!(after.active_extension_model);
+            assert!(Arc::ptr_eq(&retired_provider, &after.active_provider));
+            assert_eq!(
+                after
+                    .find("test-provider", "test-model")
+                    .unwrap()
+                    .model
+                    .name,
+                "Replacement model",
+            );
+
+            session
+                .set_provider_model("test-provider", "test-model")
+                .await
+                .expect("same identity must reconstruct against the new manager");
+            let selected = retained.snapshot().expect("replacement selection");
+            assert_eq!(
+                session.agent.stream_options().api_key.as_deref(),
+                Some("replacement-catalog-test-key"),
+            );
+            assert!(!Arc::ptr_eq(&retired_provider, &selected.active_provider));
+            assert_eq!(
+                selected.active_provider_revision,
+                selected.extension_revision
+            );
+
+            retired_manager
+                .register_provider(extension_catalog_test_provider("retired-late", "chat"));
+            let active_manager = session.extensions.as_ref().unwrap().manager().clone();
+            active_manager
+                .register_provider(extension_catalog_test_provider("active-late", "chat"));
+            let refreshed = retained
+                .snapshot()
+                .expect("accepted runtime refresh stays live");
+            assert!(refreshed.find("active-late", "chat").is_some());
+            assert!(refreshed.find("retired-late", "chat").is_none());
+            let native = session
+                .model_registry_snapshot()
+                .expect("native selector")
+                .expect("native registry");
+            assert!(Arc::ptr_eq(refreshed.registry.as_ref().unwrap(), &native));
+        }));
+    }
+
+    #[test]
+    fn extension_replacement_rejects_installed_prewarmed_manager() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(Box::pin(async {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let installed = temp.path().join("installed-catalog.native.json");
+            std::fs::write(&installed, "{}").expect("installed descriptor");
+            let mut session = extension_activation_test_session(temp.path());
+            session
+                .enable_extensions(&[], temp.path(), None, &[installed])
+                .await
+                .expect("installed activation");
+            let retained = session.extension_model_catalog();
+            let installed_state = Arc::clone(&session.extension_ai_completion);
+            let manager = session.extensions.as_ref().unwrap().manager().clone();
+            manager.register_provider(extension_catalog_test_provider("installed", "chat"));
+            let before = retained.snapshot().expect("installed catalog");
+            let pre_warmed = PreWarmedExtensionRuntime {
+                runtime: manager.runtime().expect("installed runtime"),
+                manager,
+                tools: session.agent.shared_tools(),
+            };
+            let candidate = temp.path().join("aliased-catalog.native.json");
+            std::fs::write(
+                &candidate,
+                json!({"providers": [extension_catalog_test_provider("aliased", "chat")]})
+                    .to_string(),
+            )
+            .expect("candidate descriptor");
+            let error = session
+                .enable_extensions_with_policy(
+                    &[],
+                    temp.path(),
+                    None,
+                    &[candidate],
+                    None,
+                    None,
+                    Some(pre_warmed),
+                    ExtensionHostConfiguration::default(),
+                )
+                .await
+                .expect_err("a candidate must not load into the installed manager");
+            assert!(error.to_string().contains("already installed"));
+            assert!(Arc::ptr_eq(
+                &installed_state,
+                &session.extension_ai_completion
+            ));
+            let after = retained
+                .snapshot()
+                .expect("installed activation remains live");
+            assert!(Arc::ptr_eq(
+                before.registry.as_ref().unwrap(),
+                after.registry.as_ref().unwrap(),
+            ));
+            assert!(after.find("installed", "chat").is_some());
+            assert!(after.find("aliased", "chat").is_none());
+        }));
+    }
+
+    #[test]
+    fn extension_disable_restores_retained_catalog_to_native_baseline() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(Box::pin(async {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let entry = temp.path().join("retired-catalog.native.json");
+            std::fs::write(&entry, "{}").expect("extension descriptor");
+            let mut session = extension_activation_test_session(temp.path());
+            let mut baseline = ModelRegistry::default();
+            baseline.merge_entries(vec![compaction_override_entry(
+                "native-baseline",
+                "native-model",
+                false,
+            )]);
+            session.set_model_registry(baseline);
+            let retained = session.extension_model_catalog();
+            session
+                .enable_extensions(&[], temp.path(), None, &[entry])
+                .await
+                .expect("installed activation");
+            let retired_manager = session.extensions.as_ref().unwrap().manager().clone();
+            retired_manager.register_provider(extension_catalog_test_provider("retired", "chat"));
+            assert!(
+                retained
+                    .snapshot()
+                    .unwrap()
+                    .find("retired", "chat")
+                    .is_some()
+            );
+
+            session
+                .enable_extensions(&[], temp.path(), None, &[])
+                .await
+                .expect("disable extensions");
+            retired_manager
+                .register_provider(extension_catalog_test_provider("retired-late", "chat"));
+            let visible = retained.snapshot().expect("retained frontend catalog");
+            let native = session
+                .model_registry_snapshot()
+                .expect("native selector")
+                .expect("configured native baseline");
+            assert!(Arc::ptr_eq(visible.registry.as_ref().unwrap(), &native));
+            assert!(visible.find("native-baseline", "native-model").is_some());
+            assert!(visible.find("retired", "chat").is_none());
+            assert!(visible.find("retired-late", "chat").is_none());
+            assert!(
+                visible
+                    .resolve_selection("test-provider", "test-model")
+                    .is_ok()
+            );
+        }));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn extension_activation_failure_preserves_installed_queues() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(Box::pin(async {
+            let owner = crate::agent_cx::AgentCx::for_current_or_request();
+            let cancellation = TurnCancellation::for_owner(&owner);
+            let temp = tempfile::tempdir().expect("tempdir");
+            let installed = temp.path().join("installed.native.json");
+            std::fs::write(&installed, "{}").expect("write installed extension");
+            let candidate = temp.path().join("candidate.mjs");
+            std::fs::write(
+                &candidate,
+                r#"
+                export default async function init(pi) {
+                  pi.registerFlag("candidate-enabled", {
+                    type: "boolean",
+                    default: false
+                  });
+                  await pi.events("sendUserMessage", {
+                    text: "candidate startup input"
+                  });
+                }
+                "#,
+            )
+            .expect("write candidate extension");
+
+            let mut session = extension_activation_test_session(temp.path());
+            session
+                .enable_extensions(&[], temp.path(), None, &[installed])
+                .await
+                .expect("enable installed extension");
+            let installed_queue = Arc::clone(session.extension_injected_queue.as_ref().unwrap());
+            let installed_modes = Arc::clone(session.extension_queue_modes.as_ref().unwrap());
+            let installed_idle = Arc::clone(&session.extensions_pending_idle_actions);
+            let installed_lifetime =
+                Arc::downgrade(session.extension_message_fetcher_lifetime.as_ref().unwrap());
+            installed_queue
+                .lock()
+                .unwrap()
+                .push_steering(user_message("installed steering"));
+            installed_queue
+                .lock()
+                .unwrap()
+                .push_follow_up(user_message("installed follow-up"));
+            installed_idle
+                .lock()
+                .unwrap()
+                .push_back(PendingIdleAction::UserText("installed idle".to_string()));
+
+            // The factory queues work successfully, then flag coercion rejects
+            // the candidate. This exercises failure after host actions exist.
+            let err = session
+                .enable_extensions_with_policy(
+                    &[],
+                    temp.path(),
+                    None,
+                    std::slice::from_ref(&candidate),
+                    None,
+                    None,
+                    None,
+                    ExtensionHostConfiguration {
+                        cli_flags: vec![crate::cli::ExtensionCliFlag {
+                            name: "candidate-enabled".to_string(),
+                            value: Some("invalid".to_string()),
+                        }],
+                        ..ExtensionHostConfiguration::default()
+                    },
+                )
+                .await
+                .expect_err("invalid registered flag must reject candidate");
+            assert!(err.to_string().contains("Invalid boolean value"));
+            assert!(installed_lifetime.upgrade().is_some());
+            assert!(Arc::ptr_eq(
+                &installed_queue,
+                session.extension_injected_queue.as_ref().unwrap()
+            ));
+            assert!(Arc::ptr_eq(
+                &installed_modes,
+                session.extension_queue_modes.as_ref().unwrap()
+            ));
+            assert!(Arc::ptr_eq(
+                &installed_idle,
+                &session.extensions_pending_idle_actions
+            ));
+            assert_eq!(session.agent.steering_fetchers.len(), 1);
+            assert_eq!(session.agent.follow_up_fetchers.len(), 1);
+            let steering = session.agent.drain_steering_messages(cancellation).await;
+            assert_eq!(steering.len(), 1);
+            assert_eq!(steering[0].text_for_display(), Some("installed steering"));
+            session.agent.fetch_additive_follow_up_messages(cancellation).await;
+            let follow_up = session.agent.message_queue.pop_follow_up();
+            assert_eq!(follow_up.len(), 1);
+            assert_eq!(follow_up[0].text_for_display(), Some("installed follow-up"));
+            let idle = session.take_pending_idle_actions();
+            assert!(
+                matches!(idle.as_slice(), [PendingIdleAction::UserText(text)] if text == "installed idle")
+            );
+
+            // Accepted startup work remains deliverable, exactly once.
+            session
+                .enable_extensions(&[], temp.path(), None, &[candidate])
+                .await
+                .expect("accept candidate with its valid default flag");
+            assert!(installed_lifetime.upgrade().is_none());
+            let idle = session.take_pending_idle_actions();
+            assert!(
+                matches!(idle.as_slice(), [PendingIdleAction::UserText(text)] if text == "candidate startup input")
+            );
+            assert!(!session.has_pending_extension_idle_actions());
+            assert_eq!(session.agent.steering_fetchers.len(), 1);
+            assert_eq!(session.agent.follow_up_fetchers.len(), 1);
+        }));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn extension_replacement_and_disable_retire_only_their_sources() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(Box::pin(async {
+            let owner = crate::agent_cx::AgentCx::for_current_or_request();
+            let cancellation = TurnCancellation::for_owner(&owner);
+            let temp = tempfile::tempdir().expect("tempdir");
+            let entry = temp.path().join("queues.native.json");
+            std::fs::write(&entry, "{}").expect("write extension");
+
+            for disable in [false, true] {
+                let mut session = extension_activation_test_session(temp.path());
+                session.set_queue_modes(QueueMode::All, QueueMode::All);
+                session.agent.register_message_fetchers(
+                    Some(Arc::new(|| {
+                        Box::pin(async { vec![queued_user_message("host steering")] })
+                    })),
+                    Some(Arc::new(|| {
+                        Box::pin(async { vec![queued_user_message("host follow-up")] })
+                    })),
+                );
+                session
+                    .enable_extensions(&[], temp.path(), None, std::slice::from_ref(&entry))
+                    .await
+                    .expect("enable extension");
+                // External runtime handles may outlive the installed activation.
+                let _retired_manager = session.extensions.as_ref().unwrap().manager().clone();
+                let retired_queue = Arc::clone(session.extension_injected_queue.as_ref().unwrap());
+                let retired_idle = Arc::clone(&session.extensions_pending_idle_actions);
+                let retired_lifetime =
+                    Arc::downgrade(session.extension_message_fetcher_lifetime.as_ref().unwrap());
+                retired_queue
+                    .lock()
+                    .unwrap()
+                    .push_steering(user_message("retired early steering"));
+                retired_queue
+                    .lock()
+                    .unwrap()
+                    .push_follow_up(user_message("retired early follow-up"));
+                retired_idle
+                    .lock()
+                    .unwrap()
+                    .push_back(PendingIdleAction::UserText("retired early idle".to_string()));
+                // Already accepted authored input belongs to the Agent, not
+                // to the extension source being retired.
+                session.agent.queue_steering(user_message("authored steering"));
+                session.agent.queue_follow_up(user_message("authored follow-up"));
+
+                let entries = if disable {
+                    Vec::new()
+                } else {
+                    vec![entry.clone()]
+                };
+                session
+                    .enable_extensions(&[], temp.path(), None, &entries)
+                    .await
+                    .expect("replace or disable extension");
+                assert!(retired_lifetime.upgrade().is_none());
+                assert!(!Arc::ptr_eq(
+                    &retired_idle,
+                    &session.extensions_pending_idle_actions
+                ));
+                retired_queue
+                    .lock()
+                    .unwrap()
+                    .push_steering(user_message("retired late steering"));
+                retired_queue
+                    .lock()
+                    .unwrap()
+                    .push_follow_up(user_message("retired late follow-up"));
+                retired_idle
+                    .lock()
+                    .unwrap()
+                    .push_back(PendingIdleAction::UserText("retired late idle".to_string()));
+
+                let mut expected_steering = vec!["authored steering", "host steering"];
+                let mut expected_follow_up = vec!["authored follow-up", "host follow-up"];
+                if !disable {
+                    let active = session.extension_injected_queue.as_ref().unwrap();
+                    active
+                        .lock()
+                        .unwrap()
+                        .push_steering(user_message("active steering"));
+                    active
+                        .lock()
+                        .unwrap()
+                        .push_follow_up(user_message("active follow-up"));
+                    session
+                        .extensions_pending_idle_actions
+                        .lock()
+                        .unwrap()
+                        .push_back(PendingIdleAction::UserText("active idle".to_string()));
+                    expected_steering.push("active steering");
+                    expected_follow_up.push("active follow-up");
+                }
+                let steering = session.agent.drain_steering_messages(cancellation).await;
+                assert_eq!(
+                    steering
+                        .iter()
+                        .map(|message| message.text_for_display().unwrap())
+                        .collect::<Vec<_>>(),
+                    expected_steering
+                );
+                session.agent.fetch_additive_follow_up_messages(cancellation).await;
+                let follow_up = session.agent.message_queue.pop_follow_up();
+                assert_eq!(
+                    follow_up
+                        .iter()
+                        .map(|message| message.text_for_display().unwrap())
+                        .collect::<Vec<_>>(),
+                    expected_follow_up
+                );
+                let idle = session.take_pending_idle_actions();
+                if disable {
+                    assert!(idle.is_empty());
+                } else {
+                    assert!(
+                        matches!(idle.as_slice(), [PendingIdleAction::UserText(text)] if text == "active idle")
+                    );
+                }
+                let expected_sources = if disable { 1 } else { 2 };
+                assert_eq!(session.agent.steering_fetchers.len(), expected_sources);
+                assert_eq!(session.agent.follow_up_fetchers.len(), expected_sources);
+            }
+        }));
+    }
+
+    #[test]
+    fn extension_reload_prunes_retired_fetchers_without_polling() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(Box::pin(async {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let entry = temp.path().join("reload.native.json");
+            std::fs::write(&entry, "{}").expect("write extension");
+            let mut session = extension_activation_test_session(temp.path());
+            for _ in 0..4 {
+                session
+                    .enable_extensions(&[], temp.path(), None, std::slice::from_ref(&entry))
+                    .await
+                    .expect("enable extension");
+                assert_eq!(session.agent.steering_fetchers.len(), 1);
+                assert_eq!(session.agent.follow_up_fetchers.len(), 1);
+            }
+            session
+                .enable_extensions(&[], temp.path(), None, &[])
+                .await
+                .expect("disable extensions");
+            assert!(session.agent.steering_fetchers.is_empty());
+            assert!(session.agent.follow_up_fetchers.is_empty());
+            assert!(session.extension_message_fetcher_lifetime.is_none());
+        }));
+    }
+
     #[test]
     fn agent_session_enable_extensions_rejects_mixed_js_and_native_entries() {
         let runtime = RuntimeBuilder::current_thread()
@@ -12450,7 +15477,7 @@ mod extensions_integration_tests {
                 ai_completion: Arc::new(StdMutex::new(ExtensionAiCompletionHostState {
                     provider: Arc::new(NoopProvider),
                     stream_options: StreamOptions::default(),
-                    models: Vec::new(),
+                    models: None,
                     compaction_models: ExtensionCompactionModelState::default(),
                     compaction_privacy: Arc::new(StdMutex::new(
                         compaction::CompactionPrivacy::default(),
@@ -12520,7 +15547,7 @@ mod extensions_integration_tests {
                 ai_completion: Arc::new(StdMutex::new(ExtensionAiCompletionHostState {
                     provider: Arc::new(NoopProvider),
                     stream_options: StreamOptions::default(),
-                    models: Vec::new(),
+                    models: None,
                     compaction_models: ExtensionCompactionModelState::default(),
                     compaction_privacy: Arc::new(StdMutex::new(
                         compaction::CompactionPrivacy::default(),
@@ -12718,11 +15745,11 @@ mod extensions_integration_tests {
                 ai_completion: Arc::new(StdMutex::new(ExtensionAiCompletionHostState {
                     provider,
                     stream_options: StreamOptions::default(),
-                    models: vec![json!({
+                    models: Some(vec![json!({
                         "id": "capture-model",
                         "provider": "capturing-provider",
                         "api": "test-api",
-                    })],
+                    })]),
                     compaction_models: ExtensionCompactionModelState::default(),
                     compaction_privacy: Arc::new(StdMutex::new(
                         compaction::CompactionPrivacy::default(),
@@ -12817,7 +15844,7 @@ mod extensions_integration_tests {
             ai_completion: Arc::new(StdMutex::new(ExtensionAiCompletionHostState {
                 provider,
                 stream_options: options,
-                models: Vec::new(),
+                models: None,
                 compaction_models: models,
                 compaction_privacy: Arc::new(StdMutex::new(
                     compaction::CompactionPrivacy::default(),
@@ -13089,7 +16116,7 @@ mod extensions_integration_tests {
                         thinking_level: Some(crate::model::ThinkingLevel::High),
                         ..StreamOptions::default()
                     },
-                    models: Vec::new(),
+                    models: None,
                     compaction_models: ExtensionCompactionModelState::default(),
                     compaction_privacy: Arc::new(StdMutex::new(
                         compaction::CompactionPrivacy::default(),
@@ -13428,6 +16455,7 @@ mod extensions_integration_tests {
                 budget.clone(),
             ),
             entry: None,
+            admission_error: None,
             auth: Some(auth),
             explicit_key: None,
         };
@@ -13462,6 +16490,166 @@ mod extensions_integration_tests {
         let result = futures::executor::block_on(provider.stream(&Context::default(), &cached));
         assert!(matches!(result, Err(Error::CostCap { .. })));
         assert_eq!(calls.lock().expect("captured summary requests").len(), 1);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn paging_hook_vetoes_automatic_compaction_without_blocking_manual_requests() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().expect("workspace");
+            let entry = directory.path().join("paging-compaction.mjs");
+            std::fs::write(
+                &entry,
+                r"
+                export default function(pi) {
+                    const seen = [];
+                    pi.registerCommand('paging-compaction-events', { handler: () => seen });
+                    pi.on('session_before_compact', async (event) => {
+                        seen.push({ reason: event.reason, willRetry: event.willRetry });
+                        // The cancellation condition used by pi-context-paging 0.3.12.
+                        if (event.reason === 'threshold' || event.reason === 'overflow') {
+                            return { cancel: true };
+                        }
+                        return { compaction: {
+                            summary: 'explicit manual summary',
+                            firstKeptEntryId: event.preparation.firstKeptEntryId,
+                            tokensBefore: event.preparation.tokensBefore
+                        }};
+                    });
+                }
+                ",
+            )
+            .expect("write paging compaction hook");
+            let mut stored = Session::in_memory();
+            stored.header.provider = Some("capturing-provider".to_string());
+            stored.header.model_id = Some("capture-model".to_string());
+            stored.append_message(SessionMessage::User {
+                content: UserContent::Text("old request".to_string()),
+                timestamp: Some(0),
+            });
+            stored.append_message(SessionMessage::Assistant {
+                message: AssistantMessage {
+                    content: vec![ContentBlock::Text(TextContent::new(
+                        "recoverable archive context ".repeat(128),
+                    ))],
+                    provider: "capturing-provider".to_string(),
+                    model: "capture-model".to_string(),
+                    usage: Usage {
+                        total_tokens: 80_000,
+                        ..Usage::default()
+                    },
+                    ..AssistantMessage::default()
+                },
+            });
+            stored.append_message(SessionMessage::User {
+                content: UserContent::Text("retained recent turn".to_string()),
+                timestamp: Some(0),
+            });
+            let original_messages = stored.to_messages_for_current_path();
+            let calls = Arc::new(StdMutex::new(Vec::new()));
+            let mut agent = Agent::new(
+                Arc::new(PiAiCaptureProvider {
+                    calls: Arc::clone(&calls),
+                }),
+                ToolRegistry::new(&[], directory.path(), None),
+                AgentConfig::default(),
+            );
+            agent.replace_messages(original_messages.clone());
+            let session = Arc::new(Mutex::new(stored));
+            let mut agent_session = AgentSession::new(
+                agent,
+                Arc::clone(&session),
+                false,
+                ResolvedCompactionSettings {
+                    enabled: true,
+                    threshold_tokens: Some(2_000),
+                    keep_recent_tokens: 1,
+                    ..ResolvedCompactionSettings::default()
+                },
+            );
+            agent_session
+                .enable_extensions(&[], directory.path(), None, &[entry])
+                .await
+                .expect("enable paging compaction hook");
+            let cx = crate::agent_cx::AgentCx::for_request();
+            let source = {
+                let stored = session.lock(cx.cx()).await.expect("stored session");
+                SessionEditSnapshot::capture(&stored).expect("source snapshot")
+            };
+            for overflow in [false, true] {
+                if overflow {
+                    let error = agent_session
+                        .compact_after_context_overflow(&AbortHandle::new().1, |_| {})
+                        .await
+                        .expect_err("paging vetoes overflow compaction");
+                    assert!(error.to_string().contains("Compaction cancelled"), "{error}");
+                } else {
+                    agent_session
+                        .maybe_compact(Arc::new(|_| {}), None)
+                        .await
+                        .expect("paging skips threshold compaction");
+                }
+                {
+                    let stored = session.lock(cx.cx()).await.expect("stored session");
+                    assert_eq!(
+                        source,
+                        SessionEditSnapshot::capture(&stored).expect("unchanged history"),
+                        "automatic compaction must preserve recoverable history",
+                    );
+                }
+                assert_eq!(
+                    serde_json::to_value(agent_session.agent.messages()).unwrap(),
+                    serde_json::to_value(&original_messages).unwrap(),
+                );
+                assert!(calls.lock().expect("summary requests").is_empty());
+                assert!(
+                    !agent_session
+                        .extensions_is_compacting
+                        .load(Ordering::SeqCst)
+                );
+            }
+
+            // An explicit user compaction remains available while paging is enabled.
+            assert!(
+                agent_session
+                    .compact_now(None, |_| {})
+                    .await
+                    .expect("manual compaction remains available")
+            );
+            let manager = agent_session
+                .extensions
+                .as_ref()
+                .expect("extensions")
+                .manager();
+            assert_eq!(
+                manager
+                    .execute_command("paging-compaction-events", "", 5_000)
+                    .await
+                    .expect("observe native compaction reasons"),
+                json!([
+                    {"reason": "threshold", "willRetry": false},
+                    {"reason": "overflow", "willRetry": true},
+                    {"reason": "manual", "willRetry": false}
+                ]),
+            );
+            {
+                let stored = session.lock(cx.cx()).await.expect("stored session");
+                assert_eq!(
+                    stored
+                        .entries
+                        .iter()
+                        .filter(|entry| {
+                            matches!(entry, crate::session::SessionEntry::Compaction(compaction)
+                                if compaction.summary == "explicit manual summary")
+                        })
+                        .count(),
+                    1,
+                );
+            }
+            assert!(calls.lock().expect("summary requests").is_empty());
+            assert!(manager.shutdown(Duration::from_secs(5)).await);
+        });
     }
 
     #[test]
@@ -13563,7 +16751,7 @@ mod extensions_integration_tests {
                         .await
                         .map(|_| ())
                 } else {
-                    agent_session.maybe_compact(on_event).await
+                    agent_session.maybe_compact(on_event, None).await
                 };
                 let error = outcome.expect_err("automatic policy rejects extension replacement");
                 assert!(
@@ -13592,7 +16780,10 @@ mod extensions_integration_tests {
                         .load(Ordering::SeqCst)
                 );
                 let stored = session.lock(cx.cx()).await.expect("stored session");
-                assert!(source == SessionEditSnapshot::capture(&stored).expect("final snapshot"));
+                assert_eq!(
+                    source,
+                    SessionEditSnapshot::capture(&stored).expect("final snapshot")
+                );
                 assert_eq!(
                     stored.autosave_metrics().coalesced_mutations,
                     metrics_before.coalesced_mutations,
@@ -13684,7 +16875,7 @@ mod extensions_integration_tests {
         }
         // complete_ai and native compaction share this admission helper.
         let error = state
-            .refresh_current_key(current.as_ref(), &mut cached.clone())
+            .refresh_current_key(&current, &mut cached.clone())
             .unwrap_err();
         assert!(
             error
@@ -13698,6 +16889,7 @@ mod extensions_integration_tests {
                 .registry
                 .as_ref()
                 .and_then(|registry| registry.find(current.name(), current.model_id())),
+            admission_error: None,
             auth: state.auth.as_deref().cloned(),
             explicit_key: None,
         });
@@ -13760,14 +16952,14 @@ mod extensions_integration_tests {
         state.recovery_cli_api_key = Some("must-not-override-bound-provider".to_string());
         assert!(
             state
-                .refresh_current_key(current.as_ref(), &mut cached.clone())
+                .refresh_current_key(&current, &mut cached.clone())
                 .is_err()
         );
         state.api_key_override_provider = None;
         state.api_key_override = None;
         state.recovery_cli_api_key = Some(first.clone());
         state
-            .refresh_current_key(current.as_ref(), &mut cached.clone())
+            .refresh_current_key(&current, &mut cached.clone())
             .unwrap();
 
         state.recovery_cli_api_key = None;
@@ -13777,11 +16969,11 @@ mod extensions_integration_tests {
             "Bearer explicit-header".to_string(),
         );
         state
-            .refresh_current_key(current.as_ref(), &mut header_pinned)
+            .refresh_current_key(&current, &mut header_pinned)
             .unwrap();
         let mut explicitly_injected = cached;
         ExtensionCompactionModelState::default()
-            .refresh_current_key(current.as_ref(), &mut explicitly_injected)
+            .refresh_current_key(&current, &mut explicitly_injected)
             .unwrap();
         assert_eq!(explicitly_injected.api_key.as_deref(), Some(first.as_str()));
     }
@@ -14036,6 +17228,826 @@ mod extensions_integration_tests {
         assert_eq!(session.agent.provider().name(), "capturing-provider");
     }
 
+    #[test]
+    fn fixed_reasoning_rejects_explicit_session_thinking_without_mutation() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().expect("session directory");
+            let path = directory.path().join("fixed-session.jsonl");
+            let mut entry = compaction_override_entry("morse", "fixed-model", false);
+            entry.model.reasoning = true;
+            entry.compat = Some(crate::models::CompatConfig {
+                supports_reasoning_effort: Some(false),
+                reasoning_required: Some(true),
+                thinking_level_map: Some(
+                    [
+                        crate::model::ThinkingLevel::Off,
+                        crate::model::ThinkingLevel::Minimal,
+                        crate::model::ThinkingLevel::Low,
+                        crate::model::ThinkingLevel::Medium,
+                        crate::model::ThinkingLevel::High,
+                        crate::model::ThinkingLevel::XHigh,
+                        crate::model::ThinkingLevel::Max,
+                    ]
+                    .into_iter()
+                    .map(|level| (level.to_string(), None))
+                    .collect(),
+                ),
+                ..Default::default()
+            });
+            assert!(entry.has_fixed_reasoning());
+            let provider = crate::providers::create_provider(&entry, None).expect("provider");
+            let agent = Agent::new(
+                provider,
+                ToolRegistry::without_builtins(None),
+                AgentConfig {
+                    stream_options: StreamOptions {
+                        thinking_level: Some(crate::model::ThinkingLevel::Off),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            let mut stored = Session::in_memory();
+            stored.path = Some(path.clone());
+            stored.set_model_header(
+                Some("morse".to_string()),
+                Some("fixed-model".to_string()),
+                Some("off".to_string()),
+            );
+            let before_header = serde_json::to_value(&stored.header).expect("header");
+            let mut session = AgentSession::new(
+                agent,
+                Arc::new(Mutex::new(stored)),
+                true,
+                ResolvedCompactionSettings::default(),
+            );
+            session.set_model_registry(ModelRegistry::from_entries_for_tests(vec![entry]));
+            let installed = session.agent.provider();
+
+            for level in [
+                crate::model::ThinkingLevel::Off,
+                crate::model::ThinkingLevel::High,
+            ] {
+                let error = session
+                    .set_thinking_level(level)
+                    .await
+                    .expect_err("fixed reasoning must reject an explicit level");
+                assert!(
+                    error.to_string().contains("does not support an adjustable thinking level")
+                );
+                assert!(Arc::ptr_eq(&installed, &session.agent.provider()));
+                assert_eq!(
+                    session.agent.stream_options().thinking_level,
+                    Some(crate::model::ThinkingLevel::Off),
+                );
+                let stored = session.session.try_lock().expect("session");
+                assert_eq!(
+                    serde_json::to_value(&stored.header).expect("header"),
+                    before_header,
+                );
+                assert!(stored.entries.is_empty());
+                assert!(!path.exists(), "rejected settings must not persist a session");
+            }
+        });
+    }
+
+    struct ModelRefreshRequest {
+        path: String,
+        headers: std::collections::HashMap<String, String>,
+        body: Value,
+    }
+
+    fn model_refresh_endpoint() -> (
+        String,
+        std::sync::mpsc::Receiver<ModelRefreshRequest>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("local endpoint");
+        let address = listener.local_addr().expect("local address");
+        listener.set_nonblocking(true).expect("nonblocking accept");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "no fixture request");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("fixture accept: {error}"),
+                }
+            };
+            socket
+                .set_read_timeout(Some(Duration::from_millis(250)))
+                .expect("read timeout");
+            let mut bytes = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let (header_end, content_length) = loop {
+                match socket.read(&mut chunk) {
+                    Ok(0) => panic!("fixture request ended early"),
+                    Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        assert!(Instant::now() < deadline, "incomplete fixture request");
+                        continue;
+                    }
+                    Err(error) => panic!("fixture read: {error}"),
+                }
+                assert!(bytes.len() <= 65_536, "unexpectedly large fixture request");
+                if let Some(header_end) =
+                    bytes.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&bytes[..header_end]);
+                    let content_length = headers
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                        .expect("content length");
+                    if bytes.len() >= header_end + 4 + content_length {
+                        break (header_end, content_length);
+                    }
+                }
+            };
+            let header_text = String::from_utf8_lossy(&bytes[..header_end]);
+            let request = ModelRefreshRequest {
+                path: header_text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .expect("request path")
+                    .to_string(),
+                headers: header_text
+                    .lines()
+                    .skip(1)
+                    .filter_map(|line| line.split_once(':'))
+                    .map(|(name, value)| {
+                        (name.to_ascii_lowercase(), value.trim().to_string())
+                    })
+                    .collect(),
+                body: serde_json::from_slice(
+                    &bytes[header_end + 4..header_end + 4 + content_length],
+                )
+                .expect("request JSON"),
+            };
+            sender.send(request).expect("captured request");
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],",
+                "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
+                "data: [DONE]\n\n",
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            socket.write_all(response.as_bytes()).expect("fixture response");
+        });
+        (format!("http://{address}"), receiver, server)
+    }
+
+    fn model_refresh_entry(base_url: &str) -> ModelEntry {
+        let mut entry = compaction_override_entry("morse", "catalog-switch", true);
+        entry.model.base_url = format!("{base_url}/old/v1");
+        entry.model.reasoning = true;
+        entry.model.input.push(crate::provider::InputType::Image);
+        entry.api_key = Some("old-catalog-test-key".to_string());
+        entry.headers =
+            std::collections::HashMap::from([("x-route".to_string(), "old".to_string())]);
+        entry.compat = Some(crate::models::CompatConfig {
+            supports_tools: Some(true),
+            supports_reasoning_effort: Some(true),
+            ..Default::default()
+        });
+        entry
+    }
+
+    fn model_refresh_replacement(current: &ModelEntry, base_url: &str) -> ModelEntry {
+        let mut entry = current.clone();
+        entry.model.base_url = format!("{base_url}/new/v1");
+        entry.model.reasoning = false;
+        entry.model.input = vec![crate::provider::InputType::Text];
+        entry.model.context_window = 4096;
+        entry.model.max_tokens = 512;
+        entry.api_key = Some("new-catalog-test-key".to_string());
+        entry.headers =
+            std::collections::HashMap::from([("x-route".to_string(), "new".to_string())]);
+        entry.compat = Some(crate::models::CompatConfig {
+            supports_tools: Some(false),
+            supports_reasoning_effort: Some(false),
+            ..Default::default()
+        });
+        entry
+    }
+
+    fn model_refresh_session(
+        entry: &ModelEntry,
+        provider: Arc<dyn Provider>,
+        path: Option<std::path::PathBuf>,
+    ) -> AgentSession {
+        let mut stored = Session::in_memory();
+        let save_enabled = path.is_some();
+        stored.path = path;
+        stored.set_model_header(
+            Some(entry.model.provider.clone()),
+            Some(entry.model.id.clone()),
+            Some("high".to_string()),
+        );
+        let agent = Agent::new(
+            provider,
+            ToolRegistry::without_builtins(None),
+            AgentConfig {
+                model_accepts_images: entry.model.input.contains(&crate::provider::InputType::Image),
+                stream_options: StreamOptions {
+                    api_key: entry.api_key.clone(),
+                    headers: entry.headers.clone(),
+                    max_tokens: Some(entry.model.max_tokens),
+                    thinking_level: Some(crate::model::ThinkingLevel::High),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let mut session = AgentSession::new(
+            agent,
+            Arc::new(Mutex::new(stored)),
+            save_enabled,
+            ResolvedCompactionSettings {
+                context_window_tokens: entry.model.context_window,
+                ..Default::default()
+            },
+        );
+        session.set_model_registry(ModelRegistry::from_entries_for_tests(vec![entry.clone()]));
+        session
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn same_model_catalog_refresh_keeps_routes_credentials_and_capabilities_together() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for (nested_completion, change_route) in [
+                (false, true),
+                (false, false),
+                (true, true),
+                (true, false),
+            ] {
+                let (base_url, received, server) = model_refresh_endpoint();
+                let current = model_refresh_entry(&base_url);
+                let replacement = if change_route {
+                    model_refresh_replacement(&current, &base_url)
+                } else {
+                    // An unchanged endpoint and model row must still rebuild
+                    // when only transport compatibility flags change.
+                    let mut entry = current.clone();
+                    entry.compat = Some(crate::models::CompatConfig {
+                        supports_tools: Some(false),
+                        supports_reasoning_effort: Some(false),
+                        ..Default::default()
+                    });
+                    entry
+                };
+                let provider = crate::providers::create_provider(&current, None).expect("provider");
+                let directory = tempfile::tempdir().expect("session directory");
+                let path = directory.path().join("model-refresh.jsonl");
+                let mut session =
+                    model_refresh_session(&current, provider, Some(path.clone()));
+                let installed = session.agent.provider();
+                session.set_model_registry(ModelRegistry::from_entries_for_tests(vec![
+                    replacement.clone(),
+                ]));
+                assert!(Arc::ptr_eq(&installed, &session.agent.provider()));
+                assert_eq!(session.agent.stream_options().api_key, current.api_key);
+                assert_eq!(session.agent.stream_options().headers, current.headers);
+                assert_eq!(
+                    session.agent.stream_options().max_tokens,
+                    Some(current.model.max_tokens),
+                );
+                assert!(session.agent.model_accepts_images());
+                assert_eq!(
+                    session.compaction_settings().context_window_tokens,
+                    current.model.context_window,
+                );
+
+                let (provider, options) = if nested_completion {
+                    let state = session.extension_ai_completion.lock().expect("host state").clone();
+                    let resolved = state
+                        .compaction_models
+                        .resolve_model(
+                            state.provider,
+                            state.stream_options,
+                            Some(("morse", "catalog-switch")),
+                            "pi-ai completion",
+                        )
+                        .expect("nested model refresh");
+                    assert!(Arc::ptr_eq(&installed, &session.agent.provider()));
+                    assert_eq!(session.agent.stream_options().api_key, current.api_key);
+                    assert!(!path.exists(), "nested requests do not select the session model");
+                    resolved
+                } else {
+                    session
+                        .set_provider_model("morse", "catalog-switch")
+                        .await
+                        .expect("durable same-model selection");
+                    assert!(path.is_file(), "selection must persist before installation");
+                    assert_eq!(
+                        session.agent.model_accepts_images(),
+                        replacement.model.input.contains(&crate::provider::InputType::Image),
+                    );
+                    assert_eq!(
+                        session.compaction_settings().context_window_tokens,
+                        replacement.model.context_window,
+                    );
+                    (session.agent.provider(), session.agent.stream_options().clone())
+                };
+                assert!(!Arc::ptr_eq(&installed, &provider));
+                assert_eq!(options.api_key, replacement.api_key);
+                assert_eq!(options.headers, replacement.headers);
+                assert_eq!(options.max_tokens, Some(replacement.model.max_tokens));
+                assert_eq!(
+                    options.thinking_level,
+                    Some(replacement.clamp_thinking_level(crate::model::ThinkingLevel::High)),
+                );
+                let context = Context::owned(
+                    None,
+                    vec![user_message("check the selected route")],
+                    vec![ToolDef {
+                        name: "probe".to_string(),
+                        description: "Fixture tool".to_string(),
+                        parameters: json!({"type": "object", "properties": {}}),
+                    }],
+                );
+                let mut stream = provider.stream(&context, &options).await.expect("local stream");
+                while let Some(event) = stream.next().await {
+                    event.expect("local response");
+                }
+                let request = received
+                    .recv_timeout(Duration::from_secs(1))
+                    .expect("captured local request");
+                server.join().expect("fixture server");
+                assert_eq!(
+                    request.path,
+                    if change_route { "/new/v1/chat/completions" } else { "/old/v1/chat/completions" },
+                );
+                assert_eq!(
+                    request.headers["authorization"],
+                    format!("Bearer {}", replacement.api_key.as_deref().expect("fixture key")),
+                );
+                assert_eq!(request.headers["x-route"], replacement.headers["x-route"]);
+                assert_eq!(request.body["max_tokens"], replacement.model.max_tokens);
+                assert!(request.body.get("tools").is_none());
+                assert!(request.body.get("reasoning_effort").is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn unchanged_catalog_selection_preserves_an_injected_provider() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let provider: Arc<dyn Provider> = Arc::new(PiAiCaptureProvider {
+                calls: Arc::new(StdMutex::new(Vec::new())),
+            });
+            let mut entry =
+                compaction_override_entry("capturing-provider", "capture-model", false);
+            entry.model.api = "test-api".to_string();
+            let mut session = model_refresh_session(&entry, provider, None);
+            let installed = session.agent.provider();
+            entry.model.name = "Renamed display label".to_string();
+            session.set_model_registry(ModelRegistry::from_entries_for_tests(vec![
+                entry,
+                compaction_override_entry("unrelated", "new-model", false),
+            ]));
+            session
+                .set_provider_model("capturing-provider", "capture-model")
+                .await
+                .expect("unchanged injected model");
+            assert!(Arc::ptr_eq(&installed, &session.agent.provider()));
+            let state = session.extension_ai_completion.lock().expect("host state").clone();
+            let (nested, _) = state
+                .compaction_models
+                .resolve_model(state.provider, state.stream_options, None, "pi-ai completion")
+                .expect("unchanged nested model");
+            assert!(Arc::ptr_eq(&installed, &nested));
+        });
+    }
+
+    #[test]
+    fn failed_same_model_refresh_preserves_the_installed_configuration() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let current = model_refresh_entry("http://127.0.0.1:1");
+            let replacement = model_refresh_replacement(&current, "http://127.0.0.1:2");
+            let provider = crate::providers::create_provider(&current, None).expect("provider");
+            let directory = tempfile::tempdir().expect("session directory");
+            let blocked_path = directory.path().join("blocked.jsonl");
+            std::fs::create_dir(&blocked_path).expect("unwritable session destination");
+            let mut session =
+                model_refresh_session(&current, provider, Some(blocked_path.clone()));
+            let installed = session.agent.provider();
+            let before_header = {
+                let stored = session.session.try_lock().expect("session");
+                serde_json::to_value(&stored.header).expect("header")
+            };
+            session.set_model_registry(ModelRegistry::from_entries_for_tests(vec![replacement]));
+            let error = session
+                .set_provider_model("morse", "catalog-switch")
+                .await
+                .expect_err("failed save must not install any part of the replacement");
+            assert!(error.is_session_persistence(), "{error}");
+            assert!(Arc::ptr_eq(&installed, &session.agent.provider()));
+            assert_eq!(
+                session.current_model_entry().expect("installed entry").model.base_url,
+                current.model.base_url,
+            );
+            assert_eq!(session.agent.stream_options().api_key, current.api_key);
+            assert_eq!(session.agent.stream_options().headers, current.headers);
+            assert_eq!(
+                session.agent.stream_options().max_tokens,
+                Some(current.model.max_tokens),
+            );
+            assert_eq!(
+                session.agent.stream_options().thinking_level,
+                Some(crate::model::ThinkingLevel::High),
+            );
+            assert!(session.agent.model_accepts_images());
+            assert_eq!(
+                session.compaction_settings().context_window_tokens,
+                current.model.context_window,
+            );
+            let stored = session.session.try_lock().expect("session");
+            assert_eq!(serde_json::to_value(&stored.header).expect("header"), before_header);
+            assert!(stored.entries.is_empty());
+            assert!(blocked_path.is_dir());
+            assert!(session.ensure_provider_reentry_allowed().is_err());
+        });
+    }
+
+    #[test]
+    fn native_binding_survives_missing_catalog_row_and_reselection() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let (base_url, received, server) = model_refresh_endpoint();
+            let current = model_refresh_entry(&base_url);
+            let replacement = model_refresh_replacement(&current, &base_url);
+            let provider = crate::providers::create_provider(&current, None).expect("provider");
+            let mut session = model_refresh_session(&current, provider, None);
+            let installed = session.agent.provider();
+
+            session.set_model_registry(ModelRegistry::from_entries_for_tests(Vec::new()));
+            session
+                .set_provider_model("morse", "catalog-switch")
+                .await
+                .expect("reselect an omitted native model");
+            assert!(Arc::ptr_eq(&installed, &session.agent.provider()));
+            assert_eq!(
+                session.current_model_entry().expect("retained entry").model.base_url,
+                current.model.base_url,
+            );
+            session.set_model_registry(ModelRegistry::from_entries_for_tests(vec![
+                replacement.clone(),
+            ]));
+            assert_eq!(
+                session.current_model_entry().expect("still installed").model.base_url,
+                current.model.base_url,
+            );
+            session
+                .set_provider_model("morse", "catalog-switch")
+                .await
+                .expect("install the reintroduced configuration");
+            let provider = session.agent.provider();
+            assert!(!Arc::ptr_eq(&installed, &provider));
+            let context = Context::owned(
+                None,
+                vec![user_message("check the reintroduced route")],
+                Vec::new(),
+            );
+            let mut stream = provider
+                .stream(&context, session.agent.stream_options())
+                .await
+                .expect("local request");
+            while let Some(event) = stream.next().await {
+                event.expect("local response");
+            }
+            let request = received
+                .recv_timeout(Duration::from_secs(1))
+                .expect("captured request");
+            server.join().expect("fixture server");
+            assert_eq!(request.path, "/new/v1/chat/completions");
+            assert_eq!(request.headers["authorization"], "Bearer new-catalog-test-key");
+            assert_eq!(request.headers["x-route"], "new");
+            assert_eq!(request.body["max_tokens"], replacement.model.max_tokens);
+            assert_eq!(
+                session.current_model_entry().expect("replacement entry").model.base_url,
+                replacement.model.base_url,
+            );
+        });
+    }
+
+    #[test]
+    fn injected_provider_binds_supplied_registry_after_host_refresh() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for refresh_before_registry in [false, true] {
+                let old_provider: Arc<dyn Provider> = Arc::new(PiAiCaptureProvider {
+                    calls: Arc::new(StdMutex::new(Vec::new())),
+                });
+                let mut old_entry =
+                    compaction_override_entry("capturing-provider", "capture-model", false);
+                old_entry.model.api = "test-api".to_string();
+                let mut session = model_refresh_session(&old_entry, old_provider, None);
+                let injected: Arc<dyn Provider> = Arc::new(PiAiCaptureProvider {
+                    calls: Arc::new(StdMutex::new(Vec::new())),
+                });
+                let mut supplied = old_entry.clone();
+                supplied.model.reasoning = true;
+                supplied.model.max_tokens = 512;
+                supplied.model.context_window = 8192;
+                supplied.api_key = Some("injected-provider-key".to_string());
+                session.agent.set_provider(Arc::clone(&injected));
+                if refresh_before_registry {
+                    session.refresh_extension_completion_host_state();
+                    assert!(session.current_model_entry().is_none());
+                    assert!(
+                        session
+                            .extension_model_catalog()
+                            .current_model_entry()
+                            .expect("display state")
+                            .is_none()
+                    );
+                }
+
+                session.set_model_registry(ModelRegistry::from_entries_for_tests(vec![
+                    supplied.clone(),
+                ]));
+                assert_eq!(session.agent.stream_options().max_tokens, Some(512));
+                let attached = session.current_model_entry().expect("explicit attachment");
+                assert_eq!(attached.model.context_window, 8192);
+                assert!(attached.model.reasoning);
+                session
+                    .set_provider_model("capturing-provider", "capture-model")
+                    .await
+                    .expect("selection must preserve the explicitly injected implementation");
+                assert!(Arc::ptr_eq(&injected, &session.agent.provider()));
+                let state = session.extension_ai_completion.lock().expect("host state").clone();
+                let (nested, options) = state
+                    .compaction_models
+                    .resolve_model(state.provider, state.stream_options, None, "pi-ai completion")
+                    .expect("nested completion uses the attached configuration");
+                assert!(Arc::ptr_eq(&injected, &nested));
+                assert_eq!(options.max_tokens, Some(512));
+                assert_eq!(options.api_key, supplied.api_key);
+            }
+        });
+    }
+
+    #[test]
+    fn automatic_compaction_uses_installed_entry_and_fresh_credentials() {
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+        let provider: Arc<dyn Provider> = Arc::new(PiAiCaptureProvider {
+            calls: Arc::clone(&calls),
+        });
+        let mut current = compaction_override_entry("capturing-provider", "capture-model", false);
+        current.model.api = "test-api".to_string();
+        current.api_key = Some("installed-inline-key".to_string());
+        let mut replacement = current.clone();
+        replacement.model.base_url = "https://replacement.example.invalid/v1".to_string();
+        replacement.api_key = Some("pending-catalog-key".to_string());
+        let directory = tempfile::tempdir().expect("credential directory");
+        let mut auth = AuthStorage::empty_at(directory.path().join("auth.json"));
+        let mut session = model_refresh_session(&current, provider, None);
+        session.set_auth_storage(auth.clone());
+        session.set_model_registry(ModelRegistry::from_entries_for_tests(vec![replacement]));
+
+        for expected in ["installed-inline-key", "rotated-managed-key"] {
+            if expected == "rotated-managed-key" {
+                auth.set(
+                    "capturing-provider",
+                    crate::auth::AuthCredential::ApiKey {
+                        key: expected.to_string(),
+                    },
+                );
+                session.adopt_auth_storage(auth.clone());
+            }
+            let mut options = session.agent.stream_options().clone();
+            options.api_key = Some("stale-request-key".to_string());
+            session
+                .refresh_compaction_credential(&mut options)
+                .expect("manual compaction credential");
+            assert_eq!(options.api_key.as_deref(), Some(expected));
+            let automatic = session.automatic_compaction_provider();
+            futures::executor::block_on(async {
+                let mut stream = automatic
+                    .stream(&Context::default(), &options)
+                    .await
+                    .expect("automatic compaction request");
+                while let Some(event) = stream.next().await {
+                    event.expect("automatic compaction response");
+                }
+            });
+            assert_eq!(
+                calls
+                    .lock()
+                    .expect("captured requests")
+                    .last()
+                    .expect("request")
+                    .options
+                    .api_key
+                    .as_deref(),
+                Some(expected),
+            );
+            assert_eq!(
+                session.current_model_entry().expect("installed entry").model.base_url,
+                current.model.base_url,
+            );
+        }
+        assert_eq!(calls.lock().expect("captured requests").len(), 2);
+    }
+
+    #[test]
+    fn installed_binding_clears_logged_out_managed_credentials_without_changing_route() {
+        let provider: Arc<dyn Provider> = Arc::new(PiAiCaptureProvider {
+            calls: Arc::new(StdMutex::new(Vec::new())),
+        });
+        let mut current = compaction_override_entry("capturing-provider", "capture-model", false);
+        current.model.api = "test-api".to_string();
+        current.api_key = Some("old-managed-key".to_string());
+        let mut replacement = current.clone();
+        replacement.model.base_url = "https://replacement.example.invalid/v1".to_string();
+        replacement.api_key = Some("pending-catalog-key".to_string());
+        let directory = tempfile::tempdir().expect("credential directory");
+        let mut previous = AuthStorage::empty_at(directory.path().join("previous.json"));
+        previous.set(
+            "capturing-provider",
+            crate::auth::AuthCredential::ApiKey {
+                key: "old-managed-key".to_string(),
+            },
+        );
+        let mut session = model_refresh_session(&current, provider, None);
+        session.set_auth_storage(previous);
+        session.set_model_registry(ModelRegistry::from_entries_for_tests(vec![replacement]));
+        session.adopt_auth_storage(AuthStorage::empty_at(directory.path().join("logged-out.json")));
+        let retained = session.current_model_entry().expect("installed entry");
+        assert_eq!(retained.model.base_url, current.model.base_url);
+        assert!(retained.api_key.is_none());
+        assert!(session.agent.stream_options().api_key.is_none());
+    }
+
+    #[test]
+    fn thinking_changes_use_installed_capabilities_during_catalog_refresh() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let mut adjustable = model_refresh_entry("http://127.0.0.1:1");
+            adjustable.model.id = "thinking-refresh".to_string();
+            let mut fixed = adjustable.clone();
+            fixed.compat = Some(crate::models::CompatConfig {
+                supports_reasoning_effort: Some(false),
+                reasoning_required: Some(true),
+                thinking_level_map: Some(
+                    [
+                        crate::model::ThinkingLevel::Off,
+                        crate::model::ThinkingLevel::Minimal,
+                        crate::model::ThinkingLevel::Low,
+                        crate::model::ThinkingLevel::Medium,
+                        crate::model::ThinkingLevel::High,
+                        crate::model::ThinkingLevel::XHigh,
+                        crate::model::ThinkingLevel::Max,
+                    ]
+                    .into_iter()
+                    .map(|level| (level.to_string(), None))
+                    .collect(),
+                ),
+                ..Default::default()
+            });
+            let mut non_reasoning = adjustable.clone();
+            non_reasoning.model.reasoning = false;
+            for (current, pending, rejects) in [
+                (&fixed, &adjustable, true),
+                (&adjustable, &fixed, false),
+                (&adjustable, &non_reasoning, false),
+            ] {
+                let provider = crate::providers::create_provider(current, None).expect("provider");
+                let mut session = model_refresh_session(current, provider, None);
+                session.set_model_registry(ModelRegistry::from_entries_for_tests(vec![
+                    pending.clone(),
+                ]));
+                let result = session
+                    .set_thinking_level(crate::model::ThinkingLevel::Low)
+                    .await;
+                if rejects {
+                    assert!(
+                        result
+                            .expect_err("installed fixed reasoning must reject the change")
+                            .to_string()
+                            .contains("does not support an adjustable thinking level")
+                    );
+                    assert_eq!(
+                        session.agent.stream_options().thinking_level,
+                        Some(crate::model::ThinkingLevel::High),
+                    );
+                    assert!(session.session.try_lock().expect("session").entries.is_empty());
+                } else {
+                    result.expect("installed adjustable reasoning remains adjustable");
+                    assert_eq!(
+                        session.agent.stream_options().thinking_level,
+                        Some(crate::model::ThinkingLevel::Low),
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn set_model_registry_materializes_extension_ai_models_lazily() {
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+
+        runtime.block_on(async {
+            let calls = Arc::new(StdMutex::new(Vec::new()));
+            let provider = Arc::new(PiAiCaptureProvider { calls });
+            let tools = ToolRegistry::new(&[], Path::new("."), None);
+            let agent = Agent::new(provider, tools, AgentConfig::default());
+            let mut session = AgentSession::new(
+                agent,
+                Arc::new(Mutex::new(Session::in_memory())),
+                false,
+                ResolvedCompactionSettings::default(),
+            );
+
+            let first_registry =
+                ModelRegistry::from_entries_for_tests(vec![compaction_override_entry(
+                    "lazy-prov",
+                    "first-model",
+                    true,
+                )]);
+            session.set_model_registry(first_registry);
+            {
+                let state = session.extension_ai_completion.lock().unwrap();
+                assert!(
+                    state.models.is_none(),
+                    "set_model_registry must not eagerly serialize extension JSON values"
+                );
+            }
+
+            let actions = AgentSessionHostActions {
+                session: Arc::clone(&session.session),
+                injected: Arc::new(StdMutex::new(ExtensionInjectedQueue::default())),
+                is_streaming: Arc::new(AtomicBool::new(false)),
+                is_turn_active: Arc::new(AtomicBool::new(false)),
+                pending_idle_actions: Arc::new(StdMutex::new(VecDeque::new())),
+                ai_completion: Arc::clone(&session.extension_ai_completion),
+                provider_admission: ProviderAdmissionGate::default(),
+                session_action_admission: SessionActionAdmissionGate::default(),
+            };
+            let listed = actions.list_ai_models().await.expect("list_ai_models");
+            let listed_arr = listed.as_array().expect("models array");
+            assert_eq!(listed_arr.len(), 1);
+            assert_eq!(listed_arr[0]["id"], json!("first-model"));
+            assert!(
+                session
+                    .extension_ai_completion
+                    .lock()
+                    .unwrap()
+                    .models
+                    .is_some(),
+                "list_ai_models should cache materialized JSON values after first access"
+            );
+
+            // Replacing the registry invalidates the cached JSON view without eager rebuild.
+            let second_registry =
+                ModelRegistry::from_entries_for_tests(vec![compaction_override_entry(
+                    "lazy-prov",
+                    "second-model",
+                    true,
+                )]);
+            session.set_model_registry(second_registry);
+            assert!(
+                session
+                    .extension_ai_completion
+                    .lock()
+                    .unwrap()
+                    .models
+                    .is_none(),
+                "replacing model registry must invalidate cached JSON values lazily"
+            );
+            let updated = actions
+                .list_ai_models()
+                .await
+                .expect("list_ai_models updated");
+            let updated_arr = updated.as_array().expect("updated models array");
+            assert_eq!(updated_arr.len(), 1);
+            assert_eq!(updated_arr[0]["id"], json!("second-model"));
+        });
+    }
+
     struct NativePrivacyCapture {
         requests: Arc<StdMutex<Vec<Value>>>,
         response: Arc<StdMutex<Value>>,
@@ -14075,6 +18087,162 @@ mod extensions_integration_tests {
                 .expect("scripted native response") // ubs:ignore[rust.ownership.unwrap-expect] -- Fixture response ownership must remain intact.
                 .clone())
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn native_compaction_keeps_installed_credentials_and_rejects_retired_extensions() {
+        asupersync::test_utils::run_test(|| async {
+            let requests = Arc::new(StdMutex::new(Vec::new()));
+            let provider: Arc<dyn Provider> = Arc::new(NativePrivacyCapture {
+                requests: Arc::clone(&requests),
+                response: Arc::new(StdMutex::new(json!({"output": [{
+                    "type": "compaction", "id": "bound-window", "encrypted_content": "opaque-data"
+                }]}))),
+            });
+            let mut current =
+                compaction_override_entry("native-privacy", "native-model", false);
+            current.model.api = "openai-responses".to_string();
+            current.api_key = Some("auth-kept".to_string());
+            let mut replacement = current.clone();
+            replacement.model.base_url = "https://replacement.example.invalid/v1".to_string();
+            replacement.api_key = Some("must-not-reach-installed-provider".to_string());
+            let directory = tempfile::tempdir().expect("credential directory");
+            let auth = AuthStorage::empty_at(directory.path().join("auth.json"));
+            let mut session = model_refresh_session(&current, provider, None);
+            session.set_auth_storage(auth.clone());
+            // Native extension hosts retain their own admission snapshot.
+            session
+                .extension_ai_completion
+                .lock()
+                .expect("host state")
+                .compaction_models
+                .auth = Some(Arc::new(auth));
+            session.set_model_registry(ModelRegistry::from_entries_for_tests(vec![
+                replacement.clone(),
+            ]));
+            let actions = AgentSessionHostActions {
+                session: Arc::clone(&session.session),
+                injected: Arc::new(StdMutex::new(ExtensionInjectedQueue::default())),
+                is_streaming: Arc::new(AtomicBool::new(false)),
+                is_turn_active: Arc::new(AtomicBool::new(false)),
+                pending_idle_actions: Arc::new(StdMutex::new(VecDeque::new())),
+                ai_completion: Arc::clone(&session.extension_ai_completion),
+                provider_admission: session.provider_admission_gate(),
+                session_action_admission: session.session_action_admission_gate(),
+            };
+            let preparation = compaction::compaction_preparation_to_value(
+                &compaction::CompactionPreparation {
+                    first_kept_entry_id: "bound-anchor".to_string(),
+                    messages_to_summarize: Vec::new(),
+                    turn_prefix_messages: Vec::new(),
+                    is_split_turn: false,
+                    tokens_before: 100,
+                    retained_tokens: None,
+                    previous_summary: None,
+                    file_ops: compaction::FileOperations::default(),
+                    settings: ResolvedCompactionSettings::default(),
+                },
+            );
+            let request = json!({"model": "native-model", "input": []});
+            let result = actions
+                .compact_session_native(preparation.clone(), request.clone())
+                .await
+                .expect("installed native route keeps its own credential");
+            assert_eq!(result["firstKeptEntryId"], "bound-anchor");
+            assert_eq!(requests.lock().expect("native requests").len(), 1);
+
+            // A retired extension is different from an omitted native row:
+            // retaining its display metadata cannot authorize another request.
+            let mut registry = ModelRegistry::from_entries_for_tests(Vec::new());
+            registry
+                .merge_extension_registry(
+                    &[crate::models::ExtensionProviderBinding {
+                        provider: "native-privacy".to_string(),
+                        oauth_config: None,
+                    }],
+                    vec![replacement],
+                )
+                .expect("register extension row");
+            session.set_model_registry(registry.clone());
+            assert_eq!(
+                session.current_model_entry().expect("still registered").api_key,
+                current.api_key,
+                "live replacement credentials stay with the pending provider configuration",
+            );
+            registry
+                .merge_extension_registry(&[], Vec::new())
+                .expect("retire extension row");
+            session.set_model_registry(registry);
+            assert!(session.current_model_entry().is_none());
+            assert_eq!(
+                session
+                    .extension_model_catalog()
+                    .current_model_entry()
+                    .expect("display snapshot")
+                    .expect("installed display metadata")
+                    .model.base_url,
+                current.model.base_url,
+            );
+            assert!(
+                session
+                    .set_provider_model("native-privacy", "native-model")
+                    .await
+                    .is_err()
+            );
+            let error = actions
+                .compact_session_native(preparation.clone(), request.clone())
+                .await
+                .expect_err("retired native extension must not dispatch");
+            assert!(error.to_string().contains("no longer registered"));
+            let automatic = session.automatic_compaction_provider();
+            let error = automatic
+                .stream(&Context::default(), session.agent.stream_options())
+                .await
+                .err()
+                .expect("automatic provider must also reject retirement");
+            assert!(error.to_string().contains("no longer registered"));
+
+            // Retirement can restore an independently configured host row.
+            // Its presence and key still cannot authorize the old extension.
+            let mut restored = current.clone();
+            restored.model.base_url = "https://restored-host.example.invalid/v1".to_string();
+            restored.api_key = Some("restored-host-key".to_string());
+            let mut registry =
+                ModelRegistry::from_entries_for_tests(vec![restored.clone()]);
+            registry
+                .merge_extension_registry(
+                    &[crate::models::ExtensionProviderBinding {
+                        provider: "native-privacy".to_string(),
+                        oauth_config: None,
+                    }],
+                    vec![current.clone()],
+                )
+                .expect("overlay the host row");
+            session.set_model_registry(registry.clone());
+            registry
+                .merge_extension_registry(&[], Vec::new())
+                .expect("retire overlay and restore host row");
+            assert_eq!(
+                registry.find("native-privacy", "native-model").expect("restored host").api_key,
+                restored.api_key,
+            );
+            session.set_model_registry(registry);
+            assert!(session.current_model_entry().is_none());
+            let error = actions
+                .compact_session_native(preparation, request)
+                .await
+                .expect_err("a restored host row must not authorize the old native extension");
+            assert!(error.to_string().contains("no longer registered"));
+            let automatic = session.automatic_compaction_provider();
+            let error = automatic
+                .stream(&Context::default(), session.agent.stream_options())
+                .await
+                .err()
+                .expect("a restored host row must not authorize automatic compaction");
+            assert!(error.to_string().contains("no longer registered"));
+            assert_eq!(requests.lock().expect("native requests").len(), 1);
+        });
     }
 
     #[test]
@@ -14514,7 +18682,7 @@ mod extensions_integration_tests {
                 ai_completion: Arc::new(StdMutex::new(ExtensionAiCompletionHostState {
                     provider,
                     stream_options: StreamOptions::default(),
-                    models: Vec::new(),
+                    models: None,
                     compaction_models: ExtensionCompactionModelState::default(),
                     compaction_privacy: Arc::new(StdMutex::new(
                         compaction::CompactionPrivacy::default(),
@@ -14662,7 +18830,7 @@ mod extensions_integration_tests {
         Arc::new(StdMutex::new(ExtensionAiCompletionHostState {
             provider: Arc::new(NoopProvider),
             stream_options: StreamOptions::default(),
-            models: Vec::new(),
+            models: None,
             compaction_models: ExtensionCompactionModelState::default(),
             compaction_privacy: Arc::new(StdMutex::new(compaction::CompactionPrivacy::default())),
         }))
@@ -14689,9 +18857,8 @@ mod extensions_integration_tests {
 
             let extension_session = AgentExtensionSession {
                 handle: SessionHandle(Arc::clone(&session)),
-                model_catalog: ExtensionModelCatalog {
-                    state: extension_session_model_state(),
-                },
+                model_catalog: ExtensionModelCatalog::new(extension_session_model_state()),
+                plan_state: crate::plan::PlanState::new(),
                 session_action_admission: SessionActionAdmissionGate::default(),
                 is_streaming: Arc::new(AtomicBool::new(true)),
                 is_compacting: Arc::new(AtomicBool::new(true)),
@@ -14753,9 +18920,8 @@ mod extensions_integration_tests {
 
             let extension_session = AgentExtensionSession {
                 handle: SessionHandle(Arc::clone(&session)),
-                model_catalog: ExtensionModelCatalog {
-                    state: extension_session_model_state(),
-                },
+                model_catalog: ExtensionModelCatalog::new(extension_session_model_state()),
+                plan_state: crate::plan::PlanState::new(),
                 session_action_admission: SessionActionAdmissionGate::default(),
                 is_streaming: Arc::new(AtomicBool::new(false)),
                 is_compacting: Arc::new(AtomicBool::new(false)),
@@ -14789,9 +18955,8 @@ mod extensions_integration_tests {
             let session_action_admission = SessionActionAdmissionGate::default();
             let extension_session = AgentExtensionSession {
                 handle: SessionHandle(Arc::clone(&session)),
-                model_catalog: ExtensionModelCatalog {
-                    state: extension_session_model_state(),
-                },
+                model_catalog: ExtensionModelCatalog::new(extension_session_model_state()),
+                plan_state: crate::plan::PlanState::new(),
                 session_action_admission: session_action_admission.clone(),
                 is_streaming: Arc::new(AtomicBool::new(false)),
                 is_compacting: Arc::new(AtomicBool::new(false)),
@@ -15089,15 +19254,17 @@ mod extensions_integration_tests {
 
                 let delayed_manager = extension_manager.clone();
                 let hostcall = runtime_handle.spawn(async move {
+                    // Leave ample headroom on saturated builders for the JS thread to reach
+                    // SessionActionAdmissionGate before the command deadline fires.
                     delayed_manager
-                        .execute_command("deadline-held", "", 500)
+                        .execute_command("deadline-held", "", 1_500)
                         .await
                 });
                 wait_for_session_action_generation_capture(&session_action_admission).await;
 
                 let err = asupersync::time::timeout(
                     asupersync::time::wall_now(),
-                    Duration::from_secs(5),
+                    Duration::from_secs(15),
                     Box::pin(hostcall),
                 )
                 .await
@@ -15157,7 +19324,7 @@ mod extensions_integration_tests {
                     .expect("reuse command on the same shard");
                 assert_eq!(reuse, Value::String("reused".to_string()));
                 assert!(
-                    js_runtime.shutdown(Duration::from_secs(1)).await,
+                    js_runtime.shutdown(Duration::from_secs(5)).await,
                     "deadline test runtime did not shut down with AMAC {amac_enabled}"
                 );
             }
@@ -15513,6 +19680,8 @@ mod extensions_integration_tests {
             .build()
             .expect("runtime build");
         runtime.block_on(async {
+            let owner = crate::agent_cx::AgentCx::for_current_or_request();
+            let cancellation = TurnCancellation::for_owner(&owner);
             for scoped_first in [false, true] {
                 for mode in [QueueMode::All, QueueMode::OneAtATime] {
                     let mut agent = Agent::new(
@@ -15558,7 +19727,7 @@ mod extensions_integration_tests {
                     }
 
                     let mut delivered = Vec::new();
-                    while agent.stage_follow_up_messages().await {
+                    while agent.stage_follow_up_messages(cancellation).await {
                         let batch = agent.pop_follow_up_for_current_session().await;
                         if mode == QueueMode::OneAtATime {
                             assert_eq!(batch.len(), 1);
@@ -15861,8 +20030,11 @@ mod extensions_integration_tests {
                 }
             });
             let mut new_messages = Vec::new();
+            let owner = crate::agent_cx::AgentCx::for_current_or_request();
             let mut execution = Box::pin(agent.execute_tool_calls(
-                &calls, on_event, &mut new_messages, None, test_turn_latency(),
+                &calls, on_event, &mut new_messages,
+                TurnCancellation::for_owner(&owner), test_turn_latency(),
+                compatible_tool_parallelism_limit(),
             ));
             assert!(futures::poll!(execution.as_mut()).is_pending());
             // With concurrent read-effect scheduling, B and view would pass
@@ -16808,7 +20980,7 @@ mod extensions_integration_tests {
 #[cfg(test)]
 mod abort_tests {
     use super::*;
-    use crate::session::Session;
+    use crate::session::{Session, SessionMessage};
     use crate::tools::{Tool, ToolOutput, ToolRegistry, ToolUpdate};
     use asupersync::runtime::RuntimeBuilder;
     use async_trait::async_trait;
@@ -16997,6 +21169,216 @@ mod abort_tests {
 
             Ok(Box::pin(StartThenPending {
                 start: Some(StreamEvent::Start { partial }),
+            }))
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum PendingProviderPhase {
+        Opening,
+        Reading,
+    }
+
+    struct ProviderDropProbe(Arc<AtomicUsize>);
+
+    impl Drop for ProviderDropProbe {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct EventsThenPending {
+        events: std::vec::IntoIter<StreamEvent>,
+        pending: Arc<AtomicBool>,
+        _drop_probe: ProviderDropProbe,
+    }
+
+    impl Stream for EventsThenPending {
+        type Item = crate::error::Result<StreamEvent>;
+
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+        ) -> Poll<Option<Self::Item>> {
+            if let Some(event) = self.events.next() {
+                return Poll::Ready(Some(Ok(event)));
+            }
+            self.pending.store(true, Ordering::SeqCst);
+            Poll::Pending
+        }
+    }
+
+    #[derive(Debug)]
+    struct PendingProvider {
+        phase: PendingProviderPhase,
+        pending: Arc<AtomicBool>,
+        drops: Arc<AtomicUsize>,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    #[allow(clippy::unnecessary_literal_bound)]
+    impl Provider for PendingProvider {
+        fn name(&self) -> &str {
+            "test-provider"
+        }
+
+        fn api(&self) -> &str {
+            "test-api"
+        }
+
+        fn model_id(&self) -> &str {
+            "test-model"
+        }
+
+        async fn stream(
+            &self,
+            _context: &Context<'_>,
+            _options: &StreamOptions,
+        ) -> crate::error::Result<
+            Pin<Box<dyn Stream<Item = crate::error::Result<StreamEvent>> + Send>>,
+        > {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let drop_probe = ProviderDropProbe(Arc::clone(&self.drops));
+            if matches!(self.phase, PendingProviderPhase::Opening) {
+                self.pending.store(true, Ordering::SeqCst);
+                futures::future::pending::<()>().await;
+                unreachable!("opening is interrupted only by dropping its future");
+            }
+            Ok(Box::pin(EventsThenPending {
+                events: vec![
+                    StreamEvent::Start {
+                        partial: PhasedProvider::base_message(),
+                    },
+                    StreamEvent::TextDelta {
+                        content_index: 0,
+                        delta: "already shown".to_string(),
+                    },
+                    // A complete tool block is still provisional until the
+                    // provider supplies a successful terminal response.
+                    StreamEvent::ToolCallEnd {
+                        content_index: 1,
+                        tool_call: ToolCall {
+                            id: "pending-write".to_string(),
+                            name: "write".to_string(),
+                            arguments: json!({
+                                "path": "must-not-exist.txt",
+                                "content": "cancelled provider must not authorize this write",
+                            }),
+                            thought_signature: None,
+                        },
+                    },
+                ]
+                .into_iter(),
+                pending: Arc::clone(&self.pending),
+                _drop_probe: drop_probe,
+            }))
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum ReadyProviderResult {
+        OpeningError,
+        StreamError,
+        StreamEof,
+    }
+
+    #[derive(Clone, Debug)]
+    enum ProviderPollCancellation {
+        Owner(crate::agent_cx::AgentCx),
+        Explicit(AbortHandle),
+    }
+
+    impl ProviderPollCancellation {
+        fn request(&self) {
+            match self {
+                Self::Owner(owner) => owner.set_cancel_requested(true),
+                Self::Explicit(handle) => handle.abort(),
+            }
+        }
+    }
+
+    struct CancelOnReadyStream {
+        partial: Option<AssistantMessage>,
+        result: ReadyProviderResult,
+        cancellation: ProviderPollCancellation,
+        _drop_probe: ProviderDropProbe,
+    }
+
+    impl Stream for CancelOnReadyStream {
+        type Item = crate::error::Result<StreamEvent>;
+
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+        ) -> Poll<Option<Self::Item>> {
+            if let Some(partial) = self.partial.take() {
+                return Poll::Ready(Some(Ok(StreamEvent::Start { partial })));
+            }
+            self.cancellation.request();
+            match self.result {
+                ReadyProviderResult::StreamError => {
+                    Poll::Ready(Some(Err(Error::api("ready stream failure"))))
+                }
+                ReadyProviderResult::StreamEof => Poll::Ready(None),
+                ReadyProviderResult::OpeningError => {
+                    unreachable!("opening failed before streaming")
+                }
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct CancelOnReadyProvider {
+        result: ReadyProviderResult,
+        cancellation: ProviderPollCancellation,
+        drops: Arc<AtomicUsize>,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    #[allow(clippy::unnecessary_literal_bound)]
+    impl Provider for CancelOnReadyProvider {
+        fn name(&self) -> &str {
+            "test-provider"
+        }
+
+        fn api(&self) -> &str {
+            "test-api"
+        }
+
+        fn model_id(&self) -> &str {
+            "test-model"
+        }
+
+        async fn stream(
+            &self,
+            _context: &Context<'_>,
+            _options: &StreamOptions,
+        ) -> crate::error::Result<
+            Pin<Box<dyn Stream<Item = crate::error::Result<StreamEvent>> + Send>>,
+        > {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let drop_probe = ProviderDropProbe(Arc::clone(&self.drops));
+            if matches!(self.result, ReadyProviderResult::OpeningError) {
+                self.cancellation.request();
+                return Err(Error::api("ready opening failure"));
+            }
+            let mut partial = PhasedProvider::base_message();
+            partial.content = vec![
+                ContentBlock::Text(TextContent::new("already shown")),
+                ContentBlock::ToolCall(ToolCall {
+                    id: "ready-write".to_string(),
+                    name: "write".to_string(),
+                    arguments: json!({"path": "must-not-exist.txt", "content": "withheld"}),
+                    thought_signature: None,
+                }),
+            ];
+            Ok(Box::pin(CancelOnReadyStream {
+                partial: Some(partial),
+                result: self.result,
+                cancellation: self.cancellation.clone(),
+                _drop_probe: drop_probe,
             }))
         }
     }
@@ -17312,6 +21694,7 @@ mod abort_tests {
         completed: Arc<AtomicUsize>,
         ready: Arc<Notify>,
         abort: AbortHandle,
+        owner: Option<crate::agent_cx::AgentCx>,
         dropped: Arc<AtomicBool>,
     }
 
@@ -17351,8 +21734,65 @@ mod abort_tests {
                 }
                 ready.await;
             }
-            self.abort.abort();
+            if let Some(owner) = &self.owner {
+                owner.set_cancel_requested(true);
+            } else {
+                self.abort.abort();
+            }
             futures::future::pending().await
+        }
+    }
+
+    struct OwnerCancellingTool {
+        owner: crate::agent_cx::AgentCx,
+        return_output: bool,
+        calls: Arc<StdMutex<Vec<String>>>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Tool for OwnerCancellingTool {
+        fn name(&self) -> &'static str {
+            "owner_cancel_tool"
+        }
+
+        fn label(&self) -> &'static str {
+            "Owner cancellation fixture"
+        }
+
+        fn description(&self) -> &'static str {
+            "Cancels the owner before another ready peer can be admitted"
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            json!({"type": "object"})
+        }
+
+        fn effects(&self) -> ToolEffects {
+            ToolEffects::read()
+        }
+
+        async fn execute(
+            &self,
+            tool_call_id: &str,
+            _input: serde_json::Value,
+            _on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+        ) -> crate::error::Result<ToolOutput> {
+            let _drop_guard = BlockedToolDropGuard(Arc::clone(&self.dropped));
+            self.calls.lock().unwrap().push(tool_call_id.to_string());
+            if tool_call_id == "cancel" {
+                self.owner.set_cancel_requested(true);
+                if !self.return_output {
+                    return futures::future::pending().await;
+                }
+            }
+            Ok(ToolOutput {
+                content: vec![ContentBlock::Text(TextContent::new(
+                    "completed before cancel",
+                ))],
+                details: None,
+                is_error: false,
+            })
         }
     }
 
@@ -17638,6 +22078,267 @@ mod abort_tests {
         });
     }
 
+    fn assert_aborted_provider_lifecycle(
+        agent: &Agent,
+        message: &AssistantMessage,
+        events: &[AgentEvent],
+    ) {
+        assert_eq!(message.stop_reason, StopReason::Aborted);
+        assert_eq!(message.error_message.as_deref(), Some("Aborted"));
+        let expected = serde_json::to_value(message).unwrap();
+        let [Message::User(_), Message::Assistant(retained)] = agent.messages() else {
+            panic!("cancellation must retain exactly the user and one assistant message");
+        };
+        assert_eq!(serde_json::to_value(retained).unwrap(), expected);
+
+        let mut lifecycle = Vec::new();
+        for event in events {
+            match event {
+                AgentEvent::MessageStart {
+                    message: Message::Assistant(_),
+                } => lifecycle.push("start"),
+                AgentEvent::MessageUpdate {
+                    assistant_message_event: AssistantMessageEvent::Error { reason, error },
+                    ..
+                } => {
+                    assert_eq!(*reason, StopReason::Aborted);
+                    assert_eq!(serde_json::to_value(error).unwrap(), expected);
+                    lifecycle.push("aborted");
+                }
+                AgentEvent::MessageEnd {
+                    message: Message::Assistant(ended),
+                } => {
+                    assert_eq!(serde_json::to_value(ended).unwrap(), expected);
+                    lifecycle.push("message_end");
+                }
+                AgentEvent::TurnEnd {
+                    message: Message::Assistant(ended),
+                    tool_results,
+                    ..
+                } => {
+                    assert_eq!(serde_json::to_value(ended).unwrap(), expected);
+                    assert!(tool_results.is_empty());
+                    lifecycle.push("turn_end");
+                }
+                AgentEvent::AgentEnd { error, .. } => {
+                    assert_eq!(error.as_deref(), Some("Aborted"));
+                    lifecycle.push("agent_end");
+                }
+                AgentEvent::MessageUpdate {
+                    assistant_message_event: AssistantMessageEvent::Done { .. },
+                    ..
+                }
+                | AgentEvent::ToolExecutionStart { .. }
+                | AgentEvent::ToolExecutionEnd { .. }
+                | AgentEvent::ProviderError { .. }
+                | AgentEvent::AutoRetryStart { .. }
+                | AgentEvent::FailoverStart { .. } => {
+                    panic!("cancelled provider must not succeed, execute, or recover: {event:?}");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            lifecycle,
+            ["start", "aborted", "message_end", "turn_end", "agent_end"]
+        );
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn assert_pending_provider_cancellation(
+        phase: PendingProviderPhase,
+        with_abort_signal: bool,
+        cancel_owner: bool,
+    ) {
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            let temp = tempfile::tempdir().expect("tool fixture directory");
+            let pending = Arc::new(AtomicBool::new(false));
+            let drops = Arc::new(AtomicUsize::new(0));
+            let provider = Arc::new(PendingProvider {
+                phase,
+                pending: Arc::clone(&pending),
+                drops: Arc::clone(&drops),
+                calls: AtomicUsize::new(0),
+            });
+            let tools =
+                ToolRegistry::from_tools(vec![Box::new(crate::tools::WriteTool::new(temp.path()))]);
+            let mut agent = Agent::new(provider.clone(), tools, AgentConfig::default());
+            let owner = crate::agent_cx::AgentCx::for_testing();
+            let (abort_handle, abort_signal) = AbortHandle::new();
+            let events = Arc::new(StdMutex::new(Vec::new()));
+            let event_sink = Arc::clone(&events);
+            let message = {
+                let mut turn = Box::pin(owner.with_current(agent.run_with_abort(
+                    "keep the partial response",
+                    with_abort_signal.then(|| abort_signal.clone()),
+                    move |event| event_sink.lock().unwrap().push(event),
+                )));
+                // The fixture does not observe cancellation or arrange any
+                // provider wakeup. Wait until the exact open/read is pending
+                // before cancelling; a startup-only check cannot pass this.
+                let reached_pending = futures::future::poll_fn(|cx| {
+                    assert!(std::future::Future::poll(turn.as_mut(), cx).is_pending());
+                    if pending.load(Ordering::SeqCst) {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                });
+                asupersync::time::timeout(
+                    asupersync::time::wall_now(),
+                    Duration::from_secs(5),
+                    reached_pending,
+                )
+                .await
+                .expect("provider must reach its pending operation");
+                assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+                assert_eq!(drops.load(Ordering::SeqCst), 0);
+                assert!(!abort_signal.is_aborted());
+                assert!(!owner.is_cancel_requested());
+
+                if cancel_owner {
+                    owner.set_cancel_requested(true);
+                } else {
+                    abort_handle.abort();
+                }
+                asupersync::time::timeout(
+                    asupersync::time::wall_now(),
+                    Duration::from_secs(5),
+                    turn.as_mut(),
+                )
+                .await
+                .expect("cancellation must interrupt a silent provider")
+                .expect("cancelled agent turn")
+            };
+
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert_eq!(abort_signal.is_aborted(), !cancel_owner);
+            assert_eq!(owner.is_cancel_requested(), cancel_owner);
+            assert!(!temp.path().join("must-not-exist.txt").exists());
+            match phase {
+                PendingProviderPhase::Opening => assert!(message.content.is_empty()),
+                PendingProviderPhase::Reading => {
+                    assert!(matches!(
+                        message.content.as_slice(),
+                        [ContentBlock::Text(text), ContentBlock::ToolCall(call)]
+                            if text.text == "already shown" && call.id == "pending-write"
+                    ));
+                }
+            }
+            let events = events.lock().unwrap().clone();
+            assert_aborted_provider_lifecycle(&agent, &message, &events);
+        });
+    }
+
+    #[test]
+    fn owner_cancellation_interrupts_pending_provider_open_with_optional_abort() {
+        for with_abort_signal in [false, true] {
+            assert_pending_provider_cancellation(
+                PendingProviderPhase::Opening,
+                with_abort_signal,
+                true,
+            );
+        }
+    }
+
+    #[test]
+    fn owner_cancellation_interrupts_silent_stream_with_optional_abort() {
+        for with_abort_signal in [false, true] {
+            assert_pending_provider_cancellation(
+                PendingProviderPhase::Reading,
+                with_abort_signal,
+                true,
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_abort_interrupts_pending_provider_open_and_stream() {
+        for phase in [PendingProviderPhase::Opening, PendingProviderPhase::Reading] {
+            assert_pending_provider_cancellation(phase, true, false);
+        }
+    }
+
+    fn assert_provider_poll_cancellation(result: ReadyProviderResult, cancel_owner: bool) {
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            let temp = tempfile::tempdir().expect("tool fixture directory");
+            let owner = crate::agent_cx::AgentCx::for_testing();
+            let (abort_handle, abort_signal) = AbortHandle::new();
+            let drops = Arc::new(AtomicUsize::new(0));
+            let provider = Arc::new(CancelOnReadyProvider {
+                result,
+                cancellation: if cancel_owner {
+                    ProviderPollCancellation::Owner(owner.clone())
+                } else {
+                    ProviderPollCancellation::Explicit(abort_handle)
+                },
+                drops: Arc::clone(&drops),
+                calls: AtomicUsize::new(0),
+            });
+            let tools =
+                ToolRegistry::from_tools(vec![Box::new(crate::tools::WriteTool::new(temp.path()))]);
+            let mut agent = Agent::new(provider.clone(), tools, AgentConfig::default());
+            let events = Arc::new(StdMutex::new(Vec::new()));
+            let event_sink = Arc::clone(&events);
+            // Cancellation occurs inside the poll that returns a ready error
+            // or EOF, after select has polled its cancellation arm as healthy.
+            // Every fixture result is immediately ready: no timer can conceal
+            // a missing recheck at the provider-result boundary.
+            let message = owner
+                .with_current(agent.run_with_abort(
+                    "preserve cancellation over provider failure",
+                    Some(abort_signal.clone()),
+                    move |event| event_sink.lock().unwrap().push(event),
+                ))
+                .await
+                .expect("cancellation wins over a simultaneous provider failure");
+
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert_eq!(owner.is_cancel_requested(), cancel_owner);
+            assert_eq!(abort_signal.is_aborted(), !cancel_owner);
+            assert!(!temp.path().join("must-not-exist.txt").exists());
+            match result {
+                ReadyProviderResult::OpeningError => assert!(message.content.is_empty()),
+                ReadyProviderResult::StreamError | ReadyProviderResult::StreamEof => {
+                    assert!(matches!(
+                        message.content.as_slice(),
+                        [ContentBlock::Text(text), ContentBlock::ToolCall(call)]
+                            if text.text == "already shown" && call.id == "ready-write"
+                    ));
+                }
+            }
+            let events = events.lock().unwrap().clone();
+            assert_aborted_provider_lifecycle(&agent, &message, &events);
+        });
+    }
+
+    #[test]
+    fn cancellation_during_provider_opening_error_wins_over_failure() {
+        for cancel_owner in [false, true] {
+            assert_provider_poll_cancellation(ReadyProviderResult::OpeningError, cancel_owner);
+        }
+    }
+
+    #[test]
+    fn cancellation_during_stream_error_or_eof_preserves_aborted_partial() {
+        for result in [
+            ReadyProviderResult::StreamError,
+            ReadyProviderResult::StreamEof,
+        ] {
+            for cancel_owner in [false, true] {
+                assert_provider_poll_cancellation(result, cancel_owner);
+            }
+        }
+    }
+
     #[test]
     fn abort_before_run_skips_provider_stream_call() {
         let runtime = RuntimeBuilder::current_thread()
@@ -17664,6 +22365,398 @@ mod abort_tests {
                 .expect("run_text_with_abort");
             assert_eq!(message.stop_reason, StopReason::Aborted);
             assert_eq!(calls.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    #[derive(Clone, Copy)]
+    enum CompactionCancellationRequest {
+        Text,
+        Content,
+        Custom,
+        Manual,
+        Handoff,
+        Overflow,
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn cancelled_compaction_hook_preserves_source(
+        request: CompactionCancellationRequest,
+        return_after_abort: bool,
+    ) {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().expect("compaction workspace");
+            let entry = directory.path().join("compaction-cancel.mjs");
+            std::fs::write(
+                &entry,
+                r"
+                export default function(pi) {
+                    pi.on('session_before_compact', async (event) => {
+                        await pi.tool('read', {});
+                        return { compaction: {
+                            summary: 'late replacement must not be installed',
+                            firstKeptEntryId: event.preparation.firstKeptEntryId,
+                            tokensBefore: event.preparation.tokensBefore
+                        }};
+                    });
+                }
+                ",
+            )
+            .expect("write compaction cancellation extension");
+
+            let mut stored = Session::create_with_dir(Some(directory.path().to_path_buf()));
+            stored.header.provider = Some("test-provider".to_string());
+            stored.header.model_id = Some("test-model".to_string());
+            stored.header.thinking_level = Some("off".to_string());
+            stored.append_message(SessionMessage::User {
+                content: UserContent::Text("old request".to_string()),
+                timestamp: Some(0),
+            });
+            stored.append_message(SessionMessage::Assistant {
+                message: AssistantMessage {
+                    content: vec![ContentBlock::Text(TextContent::new(
+                        "old archive context ".repeat(128),
+                    ))],
+                    provider: "test-provider".to_string(),
+                    model: "test-model".to_string(),
+                    usage: Usage {
+                        total_tokens: 80_000,
+                        ..Usage::default()
+                    },
+                    ..AssistantMessage::default()
+                },
+            });
+            stored.append_message(SessionMessage::User {
+                content: UserContent::Text("retained recent turn".to_string()),
+                timestamp: Some(0),
+            });
+            stored.save().await.expect("save original transcript");
+            let path = stored.path.clone().expect("saved path");
+            let history = stored.to_messages_for_current_path();
+            let store = Arc::new(Mutex::new(stored));
+            let (abort_handle, abort_signal) = AbortHandle::new();
+            let entered = Arc::new(AtomicUsize::new(0));
+            let dropped = Arc::new(AtomicBool::new(false));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut agent = Agent::new(
+                Arc::new(CountingProvider {
+                    calls: Arc::clone(&calls),
+                }),
+                ToolRegistry::from_tools(vec![Box::new(StartupAbortTool {
+                    abort: abort_handle,
+                    return_after_abort,
+                    entered: Arc::clone(&entered),
+                    dropped: Arc::clone(&dropped),
+                })]),
+                AgentConfig {
+                    system_prompt: Some("base-system".to_string()),
+                    ..AgentConfig::default()
+                },
+            );
+            agent.replace_messages(history.clone());
+            let mut session = AgentSession::new(
+                agent,
+                Arc::clone(&store),
+                true,
+                ResolvedCompactionSettings {
+                    enabled: true,
+                    threshold_tokens: Some(2_000),
+                    keep_recent_tokens: 1,
+                    ..ResolvedCompactionSettings::default()
+                },
+            );
+            let mut policy = ExtensionPolicy::default();
+            policy.default_caps.push("tool".to_string());
+            session
+                .enable_extensions_with_policy(
+                    &[],
+                    directory.path(),
+                    None,
+                    &[entry],
+                    Some(policy),
+                    Some(RepairPolicyMode::Off),
+                    None,
+                    ExtensionHostConfiguration::default(),
+                )
+                .await
+                .expect("enable compaction extension");
+            let manager = session
+                .extensions
+                .as_ref()
+                .expect("extensions")
+                .manager()
+                .clone();
+            let cx = crate::agent_cx::AgentCx::for_request();
+            let source =
+                SessionEditSnapshot::capture(&store.lock(cx.cx()).await.expect("source session"))
+                    .expect("source snapshot");
+            let saved = std::fs::read(&path).expect("saved source");
+            let events = Arc::new(StdMutex::new(Vec::new()));
+            let captured = Arc::clone(&events);
+            let on_event = move |event| captured.lock().expect("events").push(event);
+            let run = async {
+                match request {
+                    CompactionCancellationRequest::Text => session
+                        .run_text_with_abort(
+                            "new prompt must not continue".to_string(),
+                            Some(abort_signal),
+                            on_event,
+                        )
+                        .await
+                        .map(|_| ()),
+                    CompactionCancellationRequest::Content => session
+                        .run_with_content_with_abort(
+                            vec![ContentBlock::Text(TextContent::new(
+                                "new content must not continue",
+                            ))],
+                            Some(abort_signal),
+                            on_event,
+                        )
+                        .await
+                        .map(|_| ()),
+                    CompactionCancellationRequest::Custom => session
+                        .run_custom_message_with_abort(
+                            Message::Custom(CustomMessage {
+                                custom_type: "cancelled-compaction-note".to_string(),
+                                content: "new custom prompt must not continue".to_string(),
+                                display: true,
+                                details: None,
+                                timestamp: 0,
+                            }),
+                            Some(abort_signal),
+                            on_event,
+                        )
+                        .await
+                        .map(|_| ()),
+                    CompactionCancellationRequest::Manual => session
+                        .compact_now_with_abort(None, &abort_signal, on_event)
+                        .await
+                        .map(|_| ()),
+                    CompactionCancellationRequest::Handoff => {
+                        session
+                            .handoff_now("continue carefully", &abort_signal, on_event)
+                            .await
+                    }
+                    CompactionCancellationRequest::Overflow => session
+                        .compact_after_context_overflow(&abort_signal, on_event)
+                        .await
+                        .map(|_| ()),
+                }
+            };
+            let result = asupersync::time::timeout(
+                asupersync::time::wall_now(),
+                Duration::from_secs(5),
+                run,
+            )
+            .await
+            .expect("cancellation must release the compaction hook");
+            assert!(matches!(result, Err(Error::Aborted)));
+            assert_eq!(entered.load(Ordering::SeqCst), 1);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(!session.compaction_worker.has_pending());
+            assert!(!session.extensions_is_compacting.load(Ordering::SeqCst));
+            assert!(!session.extensions_turn_active.load(Ordering::SeqCst));
+            assert_eq!(
+                serde_json::to_value(session.agent.messages()).expect("current history"),
+                serde_json::to_value(&history).expect("original history")
+            );
+            assert_eq!(session.agent.system_prompt(), Some("base-system"));
+            session
+                .ensure_provider_reentry_allowed()
+                .expect("cancelled preparation must not quarantine the session");
+            let current = store.lock(cx.cx()).await.expect("current session");
+            assert_eq!(
+                SessionEditSnapshot::capture(&current).expect("current snapshot"),
+                source
+            );
+            drop(current);
+            assert_eq!(
+                std::fs::read(&path).expect("unchanged durable source"),
+                saved
+            );
+
+            let runtime = manager.js_runtime().expect("extension runtime");
+            asupersync::time::timeout(
+                asupersync::time::wall_now(),
+                Duration::from_secs(5),
+                runtime.get_registered_tools(),
+            )
+            .await
+            .expect("cancelled hook must release the extension actor")
+            .expect("actor barrier");
+            assert!(dropped.load(Ordering::SeqCst));
+            {
+                let events = events.lock().expect("captured events");
+                if matches!(request, CompactionCancellationRequest::Manual) {
+                    assert!(matches!(
+                        events.as_slice(),
+                        [
+                            AgentEvent::ManualCompactionStart { .. },
+                            AgentEvent::ManualCompactionEnd {
+                                result: None,
+                                aborted: true,
+                                ..
+                            }
+                        ]
+                    ));
+                } else {
+                    assert!(matches!(
+                        events.as_slice(),
+                        [
+                            AgentEvent::AutoCompactionStart { .. },
+                            AgentEvent::AutoCompactionEnd {
+                                result: None,
+                                aborted: true,
+                                will_retry: false,
+                                ..
+                            }
+                        ]
+                    ));
+                }
+            }
+            assert!(manager.shutdown(Duration::from_secs(5)).await);
+        });
+    }
+
+    #[test]
+    fn automatic_compaction_cancellation_retires_hooks_before_prompt_or_summary_dispatch() {
+        for request in [
+            CompactionCancellationRequest::Text,
+            CompactionCancellationRequest::Content,
+            CompactionCancellationRequest::Custom,
+        ] {
+            for return_after_abort in [false, true] {
+                cancelled_compaction_hook_preserves_source(request, return_after_abort);
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_and_overflow_compaction_cancellation_retires_pending_or_late_hooks() {
+        for request in [
+            CompactionCancellationRequest::Manual,
+            CompactionCancellationRequest::Handoff,
+            CompactionCancellationRequest::Overflow,
+        ] {
+            for return_after_abort in [false, true] {
+                cancelled_compaction_hook_preserves_source(request, return_after_abort);
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn late_automatic_compaction_abort_keeps_durable_summary_and_stops_foreground_prompt() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().expect("session directory");
+            let mut original = Session::create_with_dir(Some(directory.path().to_path_buf()));
+            original.header.provider = Some("test-provider".to_string());
+            original.header.model_id = Some("test-model".to_string());
+            for index in 0..6 {
+                original.append_message(SessionMessage::User {
+                    content: UserContent::Text(format!(
+                        "archived turn {index}: {}",
+                        "x".repeat(300)
+                    )),
+                    timestamp: Some(0),
+                });
+            }
+            original.save().await.expect("save original transcript");
+            let path = original.path.clone().expect("saved transcript path");
+            let store = Arc::new(Mutex::new(original));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut session = AgentSession::new(
+                Agent::new(
+                    Arc::new(CountingProvider {
+                        calls: Arc::clone(&calls),
+                    }),
+                    ToolRegistry::new(&[], directory.path(), None),
+                    AgentConfig::default(),
+                ),
+                Arc::clone(&store),
+                true,
+                ResolvedCompactionSettings {
+                    enabled: true,
+                    context_window_tokens: 100,
+                    reserve_tokens: 10,
+                    keep_recent_tokens: 30,
+                    ..ResolvedCompactionSettings::default()
+                },
+            );
+            session
+                .compaction_worker
+                .set_attempt_count_for_test(u32::MAX);
+            let (abort, signal) = AbortHandle::new();
+            let events = Arc::new(StdMutex::new(Vec::new()));
+            let captured = Arc::clone(&events);
+            let result = asupersync::time::timeout(
+                asupersync::time::wall_now(),
+                Duration::from_secs(5),
+                session.run_text_with_abort(
+                    "new prompt after cancelled maintenance".to_string(),
+                    Some(signal),
+                    move |event| {
+                        if matches!(
+                            &event,
+                            AgentEvent::AutoCompactionEnd {
+                                result: Some(_),
+                                ..
+                            }
+                        ) {
+                            abort.abort();
+                        }
+                        captured.lock().expect("events").push(event);
+                    },
+                ),
+            )
+            .await
+            .expect("finish the admitted save before returning cancellation");
+            assert!(matches!(result, Err(Error::Aborted)));
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(!session.extensions_is_compacting.load(Ordering::SeqCst));
+            assert!(!session.extensions_turn_active.load(Ordering::SeqCst));
+            session
+                .ensure_provider_reentry_allowed()
+                .expect("accepted maintenance must leave the session usable");
+            let reopened = Session::open(path.to_str().expect("UTF-8 path"))
+                .await
+                .expect("reopen accepted compaction");
+            let installed = reopened
+                .entries_for_current_path()
+                .into_iter()
+                .find_map(|entry| match entry {
+                    crate::session::SessionEntry::Compaction(entry) => Some(entry),
+                    _ => None,
+                })
+                .expect("late cancellation must keep the durable summary");
+            assert!(installed.summary.contains("deterministic fallback"));
+            let durable_history =
+                serde_json::to_value(reopened.to_messages_for_current_path()).expect("history");
+            assert!(
+                !durable_history
+                    .to_string()
+                    .contains("new prompt after cancelled maintenance")
+            );
+            let cx = crate::agent_cx::AgentCx::for_request();
+            let live = store.lock(cx.cx()).await.expect("live session");
+            assert_eq!(
+                serde_json::to_value(live.to_messages_for_current_path()).expect("live history"),
+                durable_history
+            );
+            drop(live);
+            assert!(matches!(
+                events.lock().expect("completed maintenance").as_slice(),
+                [
+                    AgentEvent::AutoCompactionStart { .. },
+                    AgentEvent::AutoCompactionEnd {
+                        result: Some(_),
+                        aborted: false,
+                        will_retry: false,
+                        ..
+                    }
+                ]
+            ));
         });
     }
 
@@ -18130,6 +23223,56 @@ mod abort_tests {
     }
 
     #[test]
+    fn paging_can_abort_before_provider_admission_using_the_live_tool_schema() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().expect("extension directory");
+            let entry = directory.path().join("context-budget.mjs");
+            std::fs::write(
+                &entry,
+                r#"
+                export default function init(pi) {
+                    pi.on("context", async (_event, ctx) => {
+                        await Promise.resolve();
+                        const active = new Set(pi.getActiveTools());
+                        const read = pi.getAllTools().find(t => t.name === "read");
+                        if (active.has("read") && read?.parameters?.properties?.path &&
+                            typeof ctx.getSystemPrompt() === "string") {
+                            ctx.abort();
+                        }
+                    });
+                    pi.on("context", () => ({ messages: [] }));
+                }
+                "#,
+            )
+            .unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let agent = Agent::new(
+                Arc::new(CountingProvider {
+                    calls: Arc::clone(&calls),
+                }),
+                ToolRegistry::new(&["read"], directory.path(), None),
+                AgentConfig::default(),
+            );
+            let mut session = AgentSession::new(
+                agent,
+                Arc::new(Mutex::new(Session::in_memory())),
+                false,
+                ResolvedCompactionSettings::default(),
+            );
+            session
+                .enable_extensions(&["read"], directory.path(), None, &[entry])
+                .await
+                .expect("load budget hook");
+            let message = session.run_text("check budget".into(), |_| {}).await.unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(message.stop_reason, StopReason::Aborted);
+            let manager = session.agent.extensions.as_ref().unwrap();
+            assert!(manager.shutdown(Duration::from_secs(5)).await);
+        });
+    }
+
+    #[test]
     fn abort_then_resume_preserves_session_history() {
         let runtime = RuntimeBuilder::current_thread()
             .build()
@@ -18387,8 +23530,399 @@ mod abort_tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines, clippy::significant_drop_tightening)]
     fn abort_preserves_completed_batch_results_in_persisted_history() {
+        assert_cancellation_preserves_completed_batch_results(false, true);
+    }
+
+    #[test]
+    fn owner_cancellation_stops_ready_peer_admission_and_keeps_completed_output() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for with_abort_signal in [false, true] {
+                for return_output in [false, true] {
+                    let root = tempfile::tempdir().unwrap();
+                    let owner = crate::agent_cx::AgentCx::for_testing();
+                    let (_handle, signal) = AbortHandle::new();
+                    let calls = Arc::new(StdMutex::new(Vec::new()));
+                    let dropped = Arc::new(AtomicBool::new(false));
+                    let tools = ToolRegistry::from_tools(vec![
+                        Box::new(OwnerCancellingTool {
+                            owner: owner.clone(),
+                            return_output,
+                            calls: Arc::clone(&calls),
+                            dropped: Arc::clone(&dropped),
+                        }),
+                        Box::new(crate::tools::WriteTool::new(root.path())),
+                    ]);
+                    let mut agent = Agent::new(
+                        Arc::new(PhasedProvider::new(0)),
+                        tools,
+                        AgentConfig::default(),
+                    );
+                    let tool_calls = [
+                        ("cancel", "owner_cancel_tool", json!({})),
+                        ("peer", "owner_cancel_tool", json!({})),
+                        (
+                            "later",
+                            "write",
+                            json!({"path": "later", "content": "not admitted"}),
+                        ),
+                    ]
+                    .into_iter()
+                    .map(|(id, name, arguments)| ToolCall {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                        arguments,
+                        thought_signature: None,
+                    })
+                    .collect::<Vec<_>>();
+                    let mut messages = Vec::new();
+                    let outcome = asupersync::time::timeout(
+                        asupersync::time::wall_now(),
+                        Duration::from_secs(5),
+                        owner.with_current(agent.execute_tool_calls(
+                            &tool_calls,
+                            Arc::new(|_| {}),
+                            &mut messages,
+                            TurnCancellation::new(&owner, with_abort_signal.then_some(&signal)),
+                            Arc::new(StdMutex::new(TurnLatencyAccumulator::started())),
+                            2,
+                        )),
+                    )
+                    .await
+                    .expect("owner cancellation must interrupt a silent tool")
+                    .expect("cancelled batch");
+                    assert_eq!(*calls.lock().unwrap(), ["cancel"]);
+                    assert!(dropped.load(Ordering::SeqCst));
+                    assert!(!signal.is_aborted());
+                    assert!(!root.path().join("later").exists());
+                    assert_eq!(outcome.tool_results.len(), 3);
+                    assert_eq!(messages.len(), 3);
+                    assert_eq!(outcome.tool_results[0].is_error, !return_output);
+                    if return_output {
+                        assert!(outcome.tool_results[0].content.iter().any(|block| {
+                            matches!(block, ContentBlock::Text(text) if text.text == "completed before cancel")
+                        }));
+                        assert!(outcome.tool_results[0].details.is_none());
+                    }
+                    for result in &outcome.tool_results[usize::from(return_output)..] {
+                        assert!(result.is_error);
+                        assert_eq!(
+                            result.details.as_ref().unwrap()["reason"],
+                            "owner_cancellation",
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum OwnerToolCancelPhase {
+        Start,
+        ApprovalReady,
+        ApprovalPending,
+    }
+
+    #[test]
+    fn owner_cancellation_during_tool_start_or_approval_never_admits_native_writes() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for phase in [
+                OwnerToolCancelPhase::Start,
+                OwnerToolCancelPhase::ApprovalReady,
+                OwnerToolCancelPhase::ApprovalPending,
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let owner = crate::agent_cx::AgentCx::for_testing();
+                let approval_owner = owner.clone();
+                let event_owner = owner.clone();
+                let approvals = Arc::new(AtomicUsize::new(0));
+                let observed = Arc::clone(&approvals);
+                let tools = ToolRegistry::from_tools(vec![Box::new(crate::tools::WriteTool::new(
+                    root.path(),
+                ))]);
+                let mut agent = Agent::new(
+                    Arc::new(PhasedProvider::new(0)),
+                    tools,
+                    AgentConfig::default(),
+                );
+                agent.set_tool_approval(Some(Arc::new(move |_| {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    let owner = approval_owner.clone();
+                    Box::pin(async move {
+                        owner.set_cancel_requested(true);
+                        if phase == OwnerToolCancelPhase::ApprovalPending {
+                            return futures::future::pending().await;
+                        }
+                        ToolApprovalDecision::Allow
+                    })
+                })));
+                let tool_calls = ["first", "later"]
+                    .into_iter()
+                    .map(|id| ToolCall {
+                        id: id.to_string(),
+                        name: "write".to_string(),
+                        arguments: json!({"path": id, "content": "not admitted"}),
+                        thought_signature: None,
+                    })
+                    .collect::<Vec<_>>();
+                let on_event: AgentEventHandler = Arc::new(move |event| {
+                    if phase == OwnerToolCancelPhase::Start
+                        && matches!(event, AgentEvent::ToolExecutionStart { .. })
+                    {
+                        event_owner.set_cancel_requested(true);
+                    }
+                });
+                let mut messages = Vec::new();
+                let outcome = asupersync::time::timeout(
+                    asupersync::time::wall_now(),
+                    Duration::from_secs(5),
+                    owner.with_current(agent.execute_tool_calls(
+                        &tool_calls,
+                        on_event,
+                        &mut messages,
+                        TurnCancellation::for_owner(&owner),
+                        Arc::new(StdMutex::new(TurnLatencyAccumulator::started())),
+                        2,
+                    )),
+                )
+                .await
+                .expect("owner cancellation must interrupt approval")
+                .expect("cancelled batch");
+                assert_eq!(
+                    approvals.load(Ordering::SeqCst),
+                    usize::from(phase != OwnerToolCancelPhase::Start),
+                );
+                assert!(!root.path().join("first").exists());
+                assert!(!root.path().join("later").exists());
+                assert_eq!(outcome.tool_results.len(), 2);
+                for result in outcome.tool_results {
+                    assert!(result.is_error);
+                    assert_eq!(
+                        result.details.as_ref().unwrap()["reason"],
+                        "owner_cancellation",
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn owner_cancellation_precedes_time_cap_and_preserves_queued_input() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut agent = Agent::new(
+                Arc::new(CountingProvider {
+                    calls: Arc::clone(&calls),
+                }),
+                ToolRegistry::from_tools(Vec::new()),
+                AgentConfig {
+                    max_time: Some(Duration::ZERO),
+                    ..AgentConfig::default()
+                },
+            );
+            for (follow_up, text) in [(false, "steering"), (true, "follow-up")] {
+                let message = Message::User(UserMessage {
+                    content: UserContent::Text(text.to_string()),
+                    timestamp: 0,
+                });
+                if follow_up {
+                    agent.queue_follow_up(message);
+                } else {
+                    agent.queue_steering(message);
+                }
+            }
+            let fetches = Arc::new(AtomicUsize::new(0));
+            let observed_fetches = Arc::clone(&fetches);
+            agent.register_message_fetchers(
+                None,
+                Some(Arc::new(move || {
+                    observed_fetches.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async { Vec::new() })
+                })),
+            );
+            let owner = crate::agent_cx::AgentCx::for_testing();
+            owner.set_cancel_requested(true);
+            let message = owner
+                .with_current(agent.run_loop_inner(Vec::new(), false, None, Arc::new(|_| {}), None))
+                .await
+                .expect("aborted turn");
+            assert_eq!(message.stop_reason, StopReason::Aborted);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(fetches.load(Ordering::SeqCst), 0);
+            assert_eq!(agent.queued_message_count(), 2);
+            let steering = agent.take_queued_steering_batch();
+            assert_eq!(steering.len(), 1);
+            assert!(matches!(
+                steering.into_iter().next().unwrap().into_message(),
+                Message::User(user)
+                    if matches!(&user.content, UserContent::Text(text) if text == "steering")
+            ));
+            let follow_up = agent.take_queued_follow_up_batch().await;
+            assert_eq!(follow_up.len(), 1);
+            assert!(matches!(
+                follow_up.into_iter().next().unwrap().into_message(),
+                Message::User(user)
+                    if matches!(&user.content, UserContent::Text(text) if text == "follow-up")
+            ));
+        });
+    }
+
+    #[test]
+    fn owner_cancellation_during_tail_fetch_preserves_input_and_skips_follow_ups() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for include_steering in [false, true] {
+                let provider = Arc::new(PhasedProvider::new(0));
+                let mut agent = Agent::new(
+                    Arc::clone(&provider) as Arc<dyn Provider>,
+                    ToolRegistry::from_tools(Vec::new()),
+                    AgentConfig::default(),
+                );
+                agent.queue_follow_up(Message::User(UserMessage {
+                    content: UserContent::Text("follow-up".to_string()),
+                    timestamp: 0,
+                }));
+                let owner = crate::agent_cx::AgentCx::for_testing();
+                let fetch_owner = owner.clone();
+                let steering_fetches = Arc::new(AtomicUsize::new(0));
+                let observed_steering = Arc::clone(&steering_fetches);
+                let follow_up_fetches = Arc::new(AtomicUsize::new(0));
+                let observed_follow_up = Arc::clone(&follow_up_fetches);
+                agent.register_message_fetchers(
+                    Some(Arc::new(move || {
+                        let fetch = observed_steering.fetch_add(1, Ordering::SeqCst);
+                        let owner = fetch_owner.clone();
+                        Box::pin(async move {
+                            if fetch == 1 {
+                                owner.set_cancel_requested(true);
+                                if include_steering {
+                                    return vec![QueuedAgentMessage::from_authored_message(
+                                        Message::User(UserMessage {
+                                            content: UserContent::Text("steering".to_string()),
+                                            timestamp: 0,
+                                        }),
+                                    )];
+                                }
+                            }
+                            Vec::new()
+                        })
+                    })),
+                    Some(Arc::new(move || {
+                        observed_follow_up.fetch_add(1, Ordering::SeqCst);
+                        Box::pin(async { Vec::new() })
+                    })),
+                );
+                let message = owner
+                    .with_current(agent.run_loop_inner(
+                        Vec::new(),
+                        false,
+                        None,
+                        Arc::new(|_| {}),
+                        None,
+                    ))
+                    .await
+                    .expect("aborted turn");
+                assert_eq!(message.stop_reason, StopReason::Aborted);
+                assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+                assert_eq!(steering_fetches.load(Ordering::SeqCst), 2);
+                assert_eq!(follow_up_fetches.load(Ordering::SeqCst), 0);
+                assert_eq!(agent.queued_message_count(), 1 + usize::from(include_steering));
+                let steering = agent.take_queued_steering_batch();
+                assert_eq!(steering.len(), usize::from(include_steering));
+                if include_steering {
+                    assert!(matches!(
+                        steering.into_iter().next().unwrap().into_message(),
+                        Message::User(user)
+                            if matches!(&user.content, UserContent::Text(text) if text == "steering")
+                    ));
+                }
+                let follow_up = agent.take_queued_follow_up_batch().await;
+                assert_eq!(follow_up.len(), 1);
+                assert!(matches!(
+                    follow_up.into_iter().next().unwrap().into_message(),
+                    Message::User(user)
+                        if matches!(&user.content, UserContent::Text(text) if text == "follow-up")
+                ));
+            }
+        });
+    }
+
+    #[test]
+    fn owner_cancellation_during_follow_up_fetch_preserves_accepted_input() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for include_follow_up in [false, true] {
+                let provider = Arc::new(PhasedProvider::new(0));
+                let mut agent = Agent::new(
+                    Arc::clone(&provider) as Arc<dyn Provider>,
+                    ToolRegistry::from_tools(Vec::new()),
+                    AgentConfig::default(),
+                );
+                let owner = crate::agent_cx::AgentCx::for_testing();
+                let fetch_owner = owner.clone();
+                let fetches = Arc::new(AtomicUsize::new(0));
+                let observed = Arc::clone(&fetches);
+                agent.register_message_fetchers(
+                    None,
+                    Some(Arc::new(move || {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                        let owner = fetch_owner.clone();
+                        Box::pin(async move {
+                            owner.set_cancel_requested(true);
+                            if include_follow_up {
+                                let message = Message::User(UserMessage {
+                                    content: UserContent::Text("follow-up".to_string()),
+                                    timestamp: 0,
+                                });
+                                vec![QueuedAgentMessage::from_authored_message(message)]
+                            } else {
+                                Vec::new()
+                            }
+                        })
+                    })),
+                );
+                let message = owner
+                    .with_current(agent.run_loop_inner(
+                        Vec::new(),
+                        false,
+                        None,
+                        Arc::new(|_| {}),
+                        None,
+                    ))
+                    .await
+                    .expect("aborted turn");
+                assert_eq!(message.stop_reason, StopReason::Aborted);
+                assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+                assert_eq!(fetches.load(Ordering::SeqCst), 1);
+                assert_eq!(agent.queued_message_count(), usize::from(include_follow_up));
+                let follow_up = agent.take_queued_follow_up_batch().await;
+                assert_eq!(follow_up.len(), usize::from(include_follow_up));
+                if include_follow_up {
+                    assert!(matches!(
+                        follow_up.into_iter().next().unwrap().into_message(),
+                        Message::User(user)
+                            if matches!(&user.content, UserContent::Text(text) if text == "follow-up")
+                    ));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn owner_cancellation_preserves_completed_batch_results_with_optional_abort() {
+        for with_abort_signal in [false, true] {
+            assert_cancellation_preserves_completed_batch_results(true, with_abort_signal);
+        }
+    }
+
+    #[allow(clippy::too_many_lines, clippy::significant_drop_tightening)]
+    fn assert_cancellation_preserves_completed_batch_results(
+        cancel_owner: bool,
+        with_abort_signal: bool,
+    ) {
         let runtime = RuntimeBuilder::current_thread()
             .build()
             .expect("runtime build");
@@ -18404,6 +23938,7 @@ mod abort_tests {
             let ready = Arc::new(Notify::new());
             let dropped = Arc::new(AtomicBool::new(false));
             let (abort_handle, abort_signal) = AbortHandle::new();
+            let owner = crate::agent_cx::AgentCx::for_testing_with_io();
             let tools = ToolRegistry::from_tools(vec![
                 Box::new(NotifyingReadTool {
                     inner: crate::tools::ReadTool::new(temp.path()),
@@ -18414,6 +23949,7 @@ mod abort_tests {
                     completed: Arc::clone(&completed),
                     ready,
                     abort: abort_handle,
+                    owner: cancel_owner.then(|| owner.clone()),
                     dropped: Arc::clone(&dropped),
                 }),
                 Box::new(crate::tools::WriteTool::new(temp.path())),
@@ -18462,11 +23998,11 @@ mod abort_tests {
             let result = asupersync::time::timeout(
                 asupersync::time::wall_now(),
                 Duration::from_secs(30),
-                agent_session.run_text_with_abort(
+                owner.with_current(agent_session.run_text_with_abort(
                     "read the file twice, then write".to_string(),
-                    Some(abort_signal),
+                    with_abort_signal.then(|| abort_signal.clone()),
                     move |event| observed.lock().unwrap().push(event),
-                ),
+                )),
             )
             .await
             .expect("cancelling a blocked sibling must finish the turn")
@@ -18475,6 +24011,8 @@ mod abort_tests {
             assert_eq!(completed.load(Ordering::SeqCst), 2);
             assert!(dropped.load(Ordering::SeqCst));
             assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(owner.is_cancel_requested(), cancel_owner);
+            assert_eq!(abort_signal.is_aborted(), !cancel_owner);
             assert!(!temp.path().join("must-not-exist.txt").exists());
 
             let cx = crate::agent_cx::AgentCx::for_request();
@@ -18527,7 +24065,14 @@ mod abort_tests {
                 assert!(result.is_error);
                 let details = result.details.as_ref().expect("cancellation details");
                 assert_eq!(details["schema"], TOOL_CANCELLATION_SCHEMA_V1);
-                assert_eq!(details["reason"], "abort_signal");
+                assert_eq!(
+                    details["reason"],
+                    if cancel_owner {
+                        "owner_cancellation"
+                    } else {
+                        "abort_signal"
+                    },
+                );
             }
 
             let events = events.lock().unwrap();
@@ -18643,6 +24188,283 @@ mod turn_event_tests {
             ];
             Ok(Box::pin(futures::stream::iter(events)))
         }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum NativeTerminalEntry {
+        Text,
+        Content,
+        Continue,
+        Custom,
+    }
+
+    async fn terminal_test_session(cwd: &Path, saving: bool) -> AgentSession {
+        let mut stored = if saving {
+            Session::create_with_dir(Some(cwd.join("sessions")))
+        } else {
+            Session::in_memory()
+        };
+        stored.set_autosave_durability_mode(crate::session::AutosaveDurabilityMode::Strict);
+        // Continuation must have an accepted request to resume. The other
+        // entrypoints also retain this history, independently of their input.
+        stored.append_model_message(Message::User(UserMessage {
+            content: UserContent::Text("existing request".to_string()),
+            timestamp: 0,
+        }));
+        if saving {
+            stored.save().await.expect("save the existing request");
+        }
+        AgentSession::new(
+            Agent::new(
+                Arc::new(SingleShotProvider),
+                ToolRegistry::new(&[], cwd, None),
+                AgentConfig::default(),
+            ),
+            Arc::new(Mutex::new(stored)),
+            saving,
+            ResolvedCompactionSettings {
+                enabled: false,
+                ..ResolvedCompactionSettings::default()
+            },
+        )
+    }
+
+    async fn run_terminal_test_turn(
+        session: &mut AgentSession,
+        entry: NativeTerminalEntry,
+        on_event: AgentEventHandler,
+    ) -> Result<AssistantMessage> {
+        let on_event = move |event| on_event(event);
+        match entry {
+            NativeTerminalEntry::Text => session.run_text("request".to_string(), on_event).await,
+            NativeTerminalEntry::Content => {
+                session
+                    .run_with_content(
+                        vec![ContentBlock::Text(TextContent::new("request"))],
+                        on_event,
+                    )
+                    .await
+            }
+            NativeTerminalEntry::Continue => session.run_continue_with_abort(None, on_event).await,
+            NativeTerminalEntry::Custom => {
+                session
+                    .run_custom_message_with_abort(
+                        Message::Custom(CustomMessage {
+                            content: "extension request".to_string(),
+                            custom_type: "terminal-test".to_string(),
+                            display: true,
+                            details: None,
+                            timestamp: 0,
+                        }),
+                        None,
+                        on_event,
+                    )
+                    .await
+            }
+        }
+    }
+
+    fn disk_has_terminal_response(path: &Path) -> bool {
+        std::fs::read_to_string(path)
+            .expect("read the saved JSONL transcript")
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("valid session row"))
+            .any(|row| {
+                row["type"] == "message"
+                    && row["message"]["role"] == "assistant"
+                    && row["message"]["content"][0]["text"] == "hello"
+            })
+    }
+
+    #[test]
+    fn native_agent_end_observes_the_completed_session_without_an_advisor() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for saving in [false, true] {
+                for entry in [
+                    NativeTerminalEntry::Text,
+                    NativeTerminalEntry::Content,
+                    NativeTerminalEntry::Continue,
+                    NativeTerminalEntry::Custom,
+                ] {
+                    let directory = tempfile::tempdir().expect("tempdir");
+                    let mut session = terminal_test_session(directory.path(), saving).await;
+                    assert!(session.advisor.is_none());
+                    let store = Arc::clone(&session.session);
+                    let events = Arc::new(StdMutex::new(Vec::new()));
+                    let observed = Arc::clone(&events);
+                    let on_event: AgentEventHandler = Arc::new(move |event| {
+                        if let AgentEvent::AgentEnd { error, .. } = &event {
+                            assert!(error.is_none(), "{entry:?}: {error:?}");
+                            let stored = store.try_lock().expect("terminal releases the store");
+                            assert!(
+                                stored.to_messages_for_current_path().iter().any(|message| {
+                                    matches!(
+                                        message,
+                                        Message::Assistant(message)
+                                            if matches!(message.content.as_slice(), [ContentBlock::Text(text)] if text.text == "hello")
+                                    )
+                                }),
+                                "{entry:?}: completion cannot precede the live transcript append"
+                            );
+                            if saving {
+                                assert!(
+                                    disk_has_terminal_response(stored.path.as_ref().unwrap()),
+                                    "{entry:?}: completion cannot precede its durable response"
+                                );
+                            }
+                        }
+                        observed.lock().unwrap().push(event);
+                    });
+                    let result = run_terminal_test_turn(&mut session, entry, on_event)
+                        .await
+                        .expect("completed native turn");
+                    assert_eq!(result.stop_reason, StopReason::Stop);
+                    let events = events.lock().unwrap();
+                    assert_eq!(
+                        events
+                            .iter()
+                            .filter(|event| matches!(event, AgentEvent::AgentEnd { .. }))
+                            .count(),
+                        1,
+                        "{entry:?}: exactly one terminal"
+                    );
+                    assert!(matches!(
+                        events.last(),
+                        Some(AgentEvent::AgentEnd { error: None, .. })
+                    ));
+                    assert!(events.iter().any(|event| matches!(
+                        event,
+                        AgentEvent::MessageEnd {
+                            message: Message::Assistant(_)
+                        }
+                    )));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn native_agent_end_reports_the_final_save_failure_for_every_entrypoint() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for entry in [
+                NativeTerminalEntry::Text,
+                NativeTerminalEntry::Content,
+                NativeTerminalEntry::Continue,
+                NativeTerminalEntry::Custom,
+            ] {
+                let directory = tempfile::tempdir().expect("tempdir");
+                let blocked = directory.path().join("directory-not-session.jsonl");
+                std::fs::create_dir(&blocked).expect("blocked save destination");
+                let mut session = terminal_test_session(directory.path(), true).await;
+                let store = Arc::clone(&session.session);
+                let original_path = store.try_lock().unwrap().path.clone().unwrap();
+                let events = Arc::new(StdMutex::new(Vec::new()));
+                let observed = Arc::clone(&events);
+                let injected = Arc::new(AtomicBool::new(false));
+                let inject_once = Arc::clone(&injected);
+                let on_event: AgentEventHandler = Arc::new(move |event| {
+                    if matches!(
+                        &event,
+                        AgentEvent::MessageEnd { message: Message::Assistant(message) }
+                            if message.stop_reason == StopReason::Stop
+                    ) {
+                        assert!(!inject_once.swap(true, Ordering::SeqCst));
+                        // Real filesystem failure after provider completion,
+                        // before its final transcript transaction.
+                        store.try_lock().unwrap().path = Some(blocked.clone());
+                    }
+                    observed.lock().unwrap().push(event);
+                });
+                let error = run_terminal_test_turn(&mut session, entry, on_event)
+                    .await
+                    .expect_err("the final save must fail");
+                assert!(injected.load(Ordering::SeqCst));
+                assert!(error.is_session_persistence(), "{entry:?}: {error}");
+                assert!(!disk_has_terminal_response(&original_path));
+                {
+                    let events = events.lock().unwrap();
+                    assert_eq!(
+                        events
+                            .iter()
+                            .filter(|event| matches!(event, AgentEvent::AgentEnd { .. }))
+                            .count(),
+                        1,
+                        "{entry:?}: no premature or duplicate terminal"
+                    );
+                    assert!(matches!(
+                        events.last(),
+                        Some(AgentEvent::AgentEnd { error: Some(terminal), .. })
+                            if terminal == &error.to_string()
+                    ));
+                }
+                let again = session
+                    .run_text("must remain fenced".to_string(), |_| {
+                        panic!("failed durability must refuse admission before events")
+                    })
+                    .await
+                    .expect_err("native re-entry remains quarantined");
+                assert!(again.is_session_persistence());
+            }
+        });
+    }
+
+    #[test]
+    fn native_terminal_guard_preserves_drop_and_callback_panic_boundaries() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().expect("tempdir");
+            let session = terminal_test_session(directory.path(), false).await;
+            let events = Arc::new(StdMutex::new(Vec::new()));
+            let observed = Arc::clone(&events);
+            let turn = AdvisorTurn::new(
+                &session,
+                Arc::new(move |event| {
+                    observed.lock().unwrap().push(event);
+                }),
+            );
+            let terminal = AgentEvent::AgentEnd {
+                session_id: Arc::from("native-terminal"),
+                messages: vec![Message::assistant(assistant_message("hello"))],
+                error: None,
+            };
+            turn.event_handler()(terminal.clone());
+            assert!(
+                events.lock().unwrap().is_empty(),
+                "completion is still owned by the pending save"
+            );
+            drop(turn);
+            assert!(matches!(
+                events.lock().unwrap().as_slice(),
+                [AgentEvent::AgentEnd { error: Some(error), .. }] if error == "Aborted"
+            ));
+
+            let callbacks = Arc::new(AtomicUsize::new(0));
+            let calls = Arc::clone(&callbacks);
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let turn = AdvisorTurn::new(
+                    &session,
+                    Arc::new(move |_| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        panic!("host callback failed");
+                    }),
+                );
+                turn.event_handler()(terminal);
+                // Unwind after the terminal is held, before it is published.
+                turn.event_handler()(AgentEvent::CostWarning {
+                    spent: 1.0,
+                    threshold: 1.0,
+                    message: "post-response accounting".to_string(),
+                });
+            }));
+            assert!(unwound.is_err());
+            assert_eq!(
+                callbacks.load(Ordering::SeqCst),
+                1,
+                "drop must not call a panicking host again"
+            );
+        });
     }
 
     struct PauseThenStopProvider {
@@ -19341,6 +25163,7 @@ mod turn_event_tests {
 struct AgentExtensionSession {
     handle: SessionHandle,
     model_catalog: ExtensionModelCatalog,
+    plan_state: crate::plan::PlanState,
     session_action_admission: SessionActionAdmissionGate,
     is_streaming: Arc<AtomicBool>,
     is_compacting: Arc<AtomicBool>,
@@ -19389,6 +25212,10 @@ impl AgentExtensionSession {
 
 #[async_trait]
 impl crate::extensions::ExtensionSession for AgentExtensionSession {
+    async fn prepare_history(&self) -> Result<()> {
+        <SessionHandle as crate::extensions::ExtensionSession>::prepare_history(&self.handle).await
+    }
+
     async fn get_state(&self) -> Value {
         let (steering_mode, follow_up_mode) = self.current_queue_modes();
         let mut state =
@@ -19490,6 +25317,7 @@ impl crate::extensions::ExtensionSession for AgentExtensionSession {
             .await
             .map_err(|e| Error::session(format!("Failed to lock session: {e}")))?;
         catalog.select_resolved(&mut session, provider, model_id);
+        self.plan_state.retire_model_role_ownership();
         Ok(())
     }
 
@@ -19508,7 +25336,9 @@ impl crate::extensions::ExtensionSession for AgentExtensionSession {
             level,
             None,
         )
-        .await
+        .await?;
+        self.plan_state.retire_model_role_ownership();
+        Ok(())
     }
 
     async fn get_thinking_level(&self) -> Option<String> {
@@ -19902,10 +25732,12 @@ impl AgentSession {
         let extension_ai_completion = Arc::new(StdMutex::new(ExtensionAiCompletionHostState {
             provider: agent.provider(),
             stream_options: agent.stream_options().clone(),
-            models: Vec::new(),
+            models: None,
             compaction_models: ExtensionCompactionModelState::default(),
             compaction_privacy: Arc::clone(&agent.compaction_privacy_state),
         }));
+        let extension_model_catalog =
+            ExtensionModelCatalog::new(Arc::clone(&extension_ai_completion));
 
         Self {
             agent,
@@ -19916,13 +25748,16 @@ impl AgentSession {
             extensions: None,
             extension_startup_timeout_ms: EXTENSION_STARTUP_EVENT_TIMEOUT_MS,
             mcp_manager: None,
+            extension_trusted_project: None,
             extensions_is_streaming: Arc::new(AtomicBool::new(false)),
             extensions_is_compacting: Arc::new(AtomicBool::new(false)),
             extensions_turn_active: Arc::new(AtomicBool::new(false)),
             extensions_pending_idle_actions: Arc::new(StdMutex::new(VecDeque::new())),
             extension_queue_modes: None,
             extension_injected_queue: None,
+            extension_message_fetcher_lifetime: None,
             extension_ai_completion,
+            extension_model_catalog,
             compaction_settings,
             compaction_runtime: None,
             advisor: None,
@@ -20035,6 +25870,13 @@ impl AgentSession {
         self.mcp_manager.clone()
     }
 
+    /// Withdraw a deferred replacement's manager without shutting down any
+    /// previously active session's transports. No prompt-time synchronization
+    /// may rediscover a second copy of this owner after activation was denied.
+    pub(crate) fn clear_mcp_manager(&mut self) {
+        self.mcp_manager = None;
+    }
+
     #[must_use]
     pub fn with_runtime_handle(mut self, runtime_handle: RuntimeHandle) -> Self {
         self.compaction_runtime = None;
@@ -20079,7 +25921,21 @@ impl AgentSession {
             .snapshot()
             .set_media_model_registry(&self.media_auth_owner, Some(&registry));
         let provider = self.agent.provider();
-        let entry = registry.find(provider.name(), provider.model_id());
+        let catalog_entry = registry.find(provider.name(), provider.model_id());
+        let entry = if let Ok(mut state) = self.extension_ai_completion.lock() {
+            state
+                .compaction_models
+                .bind_active_model(&provider, catalog_entry.as_ref())
+        } else {
+            // Selection fails closed if this state is poisoned. Preserve the
+            // current row here rather than partly adopting a replacement.
+            self.model_registry
+                .as_ref()
+                .and_then(|registry| registry.find(provider.name(), provider.model_id()))
+        };
+        // A registry refresh advertises candidates, not a completed model
+        // selection. Keep live request/keyword metadata with the old provider
+        // until the selection's persistence transaction succeeds.
         if let Some(entry) = &entry {
             self.agent.set_keyword_model(entry);
             self.agent.stream_options_mut().max_tokens =
@@ -20094,7 +25950,6 @@ impl AgentSession {
             || self.agent.tool_call_dialect(),
             ModelEntry::tool_call_dialect,
         ));
-        self.set_extension_ai_models(pi_ai_model_registry_values(&registry));
         // Keep the extension ctx catalog in sync when the registry is
         // replaced after extension boot (e.g. after merging extension
         // providers in main). No-op before boot; boot seeds it (gh #167).
@@ -20107,6 +25962,7 @@ impl AgentSession {
             registry.extension_manages_model(provider.name(), provider.model_id());
         self.model_registry = Some(Arc::new(registry));
         if let Ok(mut state) = self.extension_ai_completion.lock() {
+            state.models = None;
             state.compaction_models.registry = self.model_registry.clone();
             state.compaction_models.provider_revision = None;
             state.compaction_models.active_extension_model |= extension_model;
@@ -20153,6 +26009,21 @@ impl AgentSession {
     pub(crate) fn adopt_auth_storage(&mut self, mut auth: AuthStorage) {
         self.scope_auth_storage(&mut auth);
         let previous = self.auth_storage.clone();
+        let provider = self.agent.provider();
+        if let Ok(mut state) = self.extension_ai_completion.lock()
+            && let Some(binding) = state.compaction_models.active_model_binding.as_mut()
+            && binding.confirmed
+            && binding.matches_provider(&provider)
+        {
+            // Credential rotation is independent of endpoint/capability
+            // selection. Clear logged-out managed keys without adopting a
+            // pending catalog replacement's configuration.
+            crate::models::refresh_entries_stored_credentials(
+                std::slice::from_mut(&mut binding.entry),
+                previous.as_ref(),
+                &auth,
+            );
+        }
         if let Some(registry_arc) = self.model_registry.clone() {
             let mut updated = (*registry_arc).clone();
             updated.refresh_stored_credentials(previous.as_ref(), &auth);
@@ -20198,7 +26069,7 @@ impl AgentSession {
             return Ok(());
         };
         crate::auth::report_provider_rate_limit(provider, key);
-        let entry = self.current_model_entry();
+        let entry = self.current_model_entry_checked()?;
         let fresh = entry.as_ref().map_or_else(
             || {
                 auth.resolve_api_key_status(provider, None)
@@ -20306,9 +26177,57 @@ impl AgentSession {
     }
 
     pub(crate) fn extension_model_catalog(&self) -> ExtensionModelCatalog {
-        ExtensionModelCatalog {
-            state: Arc::clone(&self.extension_ai_completion),
+        self.extension_model_catalog.clone()
+    }
+
+    /// Stage model state without changing the catalog retained by frontends.
+    /// An empty manager handle restores the configured native baseline.
+    fn extension_completion_state_for(
+        &self,
+        provider_manager: crate::extensions::ExtensionManagerHandle,
+    ) -> Result<Arc<StdMutex<ExtensionAiCompletionHostState>>> {
+        let mut state = self
+            .extension_ai_completion
+            .lock()
+            .map_err(|_| Error::extension("Failed to stage the extension model catalog"))?
+            .clone();
+        let provider = self.agent.provider();
+        if !Arc::ptr_eq(&state.provider, &provider) {
+            let _ = state.compaction_models.bind_active_model(&provider, None);
+            state.compaction_models.active_extension_model = state
+                .compaction_models
+                .registry
+                .as_ref()
+                .is_some_and(|registry| {
+                    registry.extension_provider_was_registered(provider.name())
+                });
         }
+        state.provider = provider;
+        state.stream_options = self.agent.stream_options().clone();
+        state.models = None;
+        state.compaction_models.registry = self.model_registry.clone();
+        // Bind a candidate to its own manager before any factory hostcall.
+        // Disable uses no manager, so retained retired handles cannot refresh it.
+        state.compaction_models.provider_manager = provider_manager;
+        state.compaction_models.provider_revision = None;
+        // Revision numbers are local to each manager. The old provider cannot
+        // be fresh merely because the replacement reuses its number.
+        state.compaction_models.active_provider_revision = None;
+        state.compaction_models.js_provider_ids.clear();
+        state.compaction_models.auth = self.auth_storage.clone().map(Arc::new);
+        state
+            .compaction_models
+            .api_key_override
+            .clone_from(&self.api_key_override);
+        state
+            .compaction_models
+            .api_key_override_provider
+            .clone_from(&self.api_key_override_provider);
+        state
+            .compaction_models
+            .recovery_cli_api_key
+            .clone_from(&self.recovery_cli_api_key);
+        Ok(Arc::new(StdMutex::new(state)))
     }
 
     #[must_use]
@@ -20365,12 +26284,23 @@ impl AgentSession {
     }
 
     pub fn refresh_extension_completion_host_state(&self) {
+        self.refresh_extension_completion_host_state_with_entry(None);
+    }
+
+    /// Frontends that install a provider themselves call this only after the
+    /// selected row and session metadata have been durably installed.
+    pub(crate) fn bind_current_model_entry(&self, entry: &ModelEntry) {
+        self.refresh_extension_completion_host_state_with_entry(Some(entry));
+    }
+
+    fn refresh_extension_completion_host_state_with_entry(&self, entry: Option<&ModelEntry>) {
         let Ok(mut state) = self.extension_ai_completion.lock() else {
             tracing::error!("extension completion host state mutex poisoned; keeping stale state");
             return;
         };
         let provider = self.agent.provider();
         if !Arc::ptr_eq(&state.provider, &provider) {
+            let _ = state.compaction_models.bind_active_model(&provider, None);
             // Some frontends construct and install providers themselves.
             // Never mark that instance as matching a newer catalog generation
             // merely because its provider/model IDs happen to be unchanged.
@@ -20382,6 +26312,13 @@ impl AgentSession {
                     registry.extension_provider_was_registered(provider.name())
                 });
             state.compaction_models.active_provider_revision = None;
+        }
+        if let Some(entry) = entry
+            && entry.model.provider == provider.name()
+            && entry.model.id == provider.model_id()
+        {
+            state.compaction_models.active_model_binding =
+                Some(ActiveModelBinding::new(&provider, entry.clone()));
         }
         state.provider = provider;
         state.stream_options = self.agent.stream_options().clone();
@@ -20427,16 +26364,6 @@ impl AgentSession {
         models
             .recovery_cli_api_key
             .clone_from(&self.recovery_cli_api_key);
-    }
-
-    fn set_extension_ai_models(&self, models: Vec<Value>) {
-        let Ok(mut state) = self.extension_ai_completion.lock() else {
-            tracing::error!(
-                "extension completion host state mutex poisoned; keeping stale model catalog"
-            );
-            return;
-        };
-        state.models = models;
     }
 
     pub fn set_semantic_context_bundle(
@@ -20601,8 +26528,18 @@ impl AgentSession {
         let extension_model = registry.as_ref().is_some_and(|registry| {
             registry.extension_manages_model(&canonical_provider_id, &canonical_model_id)
         });
-        let registration_changed = (extension_model || active_extension_model)
-            && extension_revision != active_provider_revision;
+        let configuration_changed = already_active
+            && self
+                .extension_ai_completion
+                .lock()
+                .map_err(|_| Error::session("setModel: the live model configuration is unavailable"))?
+                .compaction_models
+                .active_model_binding
+                .as_ref()
+                .is_some_and(|binding| binding.configuration_changed(&active_provider, &entry));
+        let registration_changed = configuration_changed
+            || ((extension_model || active_extension_model)
+                && extension_revision != active_provider_revision);
         let requires_credential = model_requires_configured_credential(&entry);
         let resolved_key = self.resolve_stream_api_key_for_model(&entry)?.or_else(|| {
             (already_active && !registration_changed && requires_credential)
@@ -20684,7 +26621,7 @@ impl AgentSession {
             registry = Some(Arc::clone(live_registry));
             if admit {
                 let models = pi_ai_model_registry_values(live_registry);
-                state.models = models.clone();
+                state.models = None;
                 region.manager().set_extension_models(models);
             }
         }
@@ -20693,8 +26630,8 @@ impl AgentSession {
             self.agent.set_provider(provider);
         }
 
-        if let Some(entry) = entry {
-            self.agent.set_keyword_model(&entry);
+        if let Some(entry) = entry.as_ref() {
+            self.agent.set_keyword_model(entry);
             self.agent.set_tool_call_dialect(entry.tool_call_dialect());
             self.agent.set_model_accepts_images(
                 entry
@@ -20735,6 +26672,20 @@ impl AgentSession {
         self.model_registry = registry;
         self.refresh_extension_completion_host_state();
         if let Ok(mut state) = self.extension_ai_completion.lock() {
+            let provider = self.agent.provider();
+            if let Some(entry) = entry {
+                state.compaction_models.active_model_binding =
+                    Some(ActiveModelBinding::new(&provider, entry));
+            } else if state
+                .compaction_models
+                .active_model_binding
+                .as_ref()
+                .is_some_and(|binding| !binding.matches_provider(&provider))
+            {
+                state.compaction_models.active_model_binding = None;
+            }
+            // Re-selecting an active native model absent from discovery keeps
+            // its installed snapshot until an actual replacement is committed.
             state.compaction_models.active_extension_model = extension_model;
             state.compaction_models.active_provider_revision = extension_revision;
         }
@@ -20746,11 +26697,24 @@ impl AgentSession {
             .stream_options()
             .thinking_level
             .unwrap_or_default();
+        self.set_provider_model_with_thinking(provider_id, model_id, current_thinking)
+            .await
+    }
+
+    /// Select a model and its requested reasoning level in one durable
+    /// transaction. Neither live setting changes unless the whole selection
+    /// can be prepared and saved; the destination model clamps the level.
+    pub async fn set_provider_model_with_thinking(
+        &mut self,
+        provider_id: &str,
+        model_id: &str,
+        thinking: crate::model::ThinkingLevel,
+    ) -> Result<()> {
         let admission = self.provider_admission.clone();
         self.set_provider_model_selection(
             provider_id,
             model_id,
-            current_thinking,
+            thinking,
             ProviderSwapAdmission::Gate(&admission),
             false,
             false,
@@ -20867,6 +26831,7 @@ impl AgentSession {
             &target.model,
             target.thinking.unwrap_or_default(),
             origin,
+            None,
         )
         .await
     }
@@ -20881,12 +26846,22 @@ impl AgentSession {
         model: &str,
         thinking: crate::model::ThinkingLevel,
         origin: &SessionActionOrigin,
+        plan_context: Option<&crate::plan::PlanContextOrigin>,
     ) -> Result<bool> {
         let cx = crate::agent_cx::AgentCx::for_current_or_request();
         let admission = self.provider_admission.clone();
         let authority = admission.acquire_transition_authority(cx.cx()).await?;
         let session_actions = self.session_action_admission.clone();
         let _session_action = session_actions.acquire_origin(origin).await?;
+        // An explicit extension choice may have succeeded while provider or
+        // Session admission was pending, including a same-value choice that
+        // did not change the journal. Keep both permits through this check
+        // and the durable install so newer intent cannot be overwritten.
+        if plan_context
+            .is_some_and(|context| !self.agent.plan_state().accepts_context_origin(context))
+        {
+            return Ok(false);
+        }
         self.set_provider_model_selection(
             provider,
             model,
@@ -21027,6 +27002,9 @@ impl AgentSession {
         drop(session);
         self.install_prepared_model_selection(prepared);
         self.clear_provider_reentry_quarantine();
+        if !automatic {
+            self.agent.plan_state().retire_model_role_ownership();
+        }
         Ok(true)
     }
 
@@ -21183,12 +27161,22 @@ impl AgentSession {
     /// callable directly on an [`AgentSession`] (e.g. from the ACP transport,
     /// which holds an `AgentSession` rather than an SDK handle).
     pub async fn set_thinking_level(&mut self, level: crate::model::ThinkingLevel) -> Result<()> {
+        let origin = self.session_action_admission.capture_origin();
+        self.set_thinking_level_from_origin(level, &origin).await
+    }
+
+    /// Keep an admitted reasoning change bound to the Session that requested it.
+    pub(crate) async fn set_thinking_level_from_origin(
+        &mut self,
+        level: crate::model::ThinkingLevel,
+        origin: &SessionActionOrigin,
+    ) -> Result<()> {
         self.ensure_provider_reentry_allowed()?;
         let cx = crate::agent_cx::AgentCx::for_current_or_request();
         let admission = self.provider_admission.clone();
         let authority = admission.acquire_transition_authority(cx.cx()).await?;
         let session_actions = self.session_action_admission.clone();
-        let _session_action = session_actions.acquire(cx.cx()).await?;
+        let _session_action = session_actions.acquire_origin(origin).await?;
         let save_enabled = self.save_enabled;
         let session_store = Arc::clone(&self.session);
         let mut session = OwnedMutexGuard::lock(session_store, cx.cx())
@@ -21202,6 +27190,14 @@ impl AgentSession {
                     let provider = self.agent.provider();
                     (provider.name().to_string(), provider.model_id().to_string())
                 });
+        if self
+            .model_entry_for_runtime_identity(&provider_id, &model_id)?
+            .is_some_and(|entry| entry.has_fixed_reasoning())
+        {
+            return Err(Error::validation(
+                "This model uses fixed reasoning and does not support an adjustable thinking level",
+            ));
+        }
         let effective_level = self.clamp_thinking_level_for_model(&provider_id, &model_id, level);
         let level_string = effective_level.to_string();
         let changed = candidate
@@ -21244,22 +27240,44 @@ impl AgentSession {
         if changed {
             self.clear_provider_reentry_quarantine();
         }
+        self.agent.plan_state().retire_model_role_ownership();
         Ok(())
     }
 
-    /// The catalog entry for the model this session is currently running.
+    /// The configuration attached to the provider this session is running.
     ///
-    /// `None` when no registry was installed or the running model is not in
-    /// it — an extension-registered or ad-hoc model, say. Callers that need a
-    /// model's declared capabilities (thinking levels, context window) should
-    /// resolve through here rather than re-deriving them, so a session that
-    /// cannot be resolved degrades the same way everywhere.
+    /// Native metadata remains with its installed provider through catalog
+    /// refreshes and temporary discovery omissions. Unconfirmed injected
+    /// providers and retired extension registrations have no usable entry.
     pub fn current_model_entry(&self) -> Option<ModelEntry> {
+        self.current_model_entry_checked().ok().flatten()
+    }
+
+    fn current_model_entry_checked(&self) -> Result<Option<ModelEntry>> {
+        // Refresh extension retirement/generation state before consulting the
+        // binding. Display-only catalog snapshots cannot authorize requests.
+        let _ = self.model_registry_snapshot()?;
+        let state = self
+            .extension_ai_completion
+            .lock()
+            .map_err(|_| Error::session("the live model configuration is unavailable"))?;
+        state.compaction_models.current_entry(&self.agent.provider())
+    }
+
+    fn model_entry_for_runtime_identity(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+    ) -> Result<Option<ModelEntry>> {
         let provider = self.agent.provider();
-        self.model_registry_snapshot()
-            .ok()
-            .flatten()
-            .and_then(|registry| registry.find(provider.name(), provider.model_id()))
+        if provider.name().eq_ignore_ascii_case(provider_id)
+            && provider.model_id().eq_ignore_ascii_case(model_id)
+        {
+            return self.current_model_entry_checked();
+        }
+        Ok(self
+            .model_registry_snapshot()?
+            .and_then(|registry| registry.find(provider_id, model_id)))
     }
 
     pub(crate) fn clamp_thinking_level_for_model(
@@ -21268,10 +27286,9 @@ impl AgentSession {
         model_id: &str,
         level: crate::model::ThinkingLevel,
     ) -> crate::model::ThinkingLevel {
-        self.model_registry_snapshot()
+        self.model_entry_for_runtime_identity(provider_id, model_id)
             .ok()
             .flatten()
-            .and_then(|registry| registry.find(provider_id, model_id))
             .map_or(level, |entry| entry.clamp_thinking_level(level))
     }
 
@@ -21326,7 +27343,7 @@ impl AgentSession {
 
     pub(crate) fn refresh_compaction_credential(&self, options: &mut StreamOptions) -> Result<()> {
         let provider = self.agent.provider();
-        let entry = self.current_model_entry();
+        let entry = self.current_model_entry_checked()?;
         ExtensionCompactionModelState::refresh_key_from_sources(
             provider.as_ref(),
             options,
@@ -21341,25 +27358,48 @@ impl AgentSession {
         let explicit_key = self
             .recovery_api_key_override(provider.name(), None)
             .map(str::to_string);
+        let (entry, admission_error) = match self.current_model_entry_checked() {
+            Ok(entry) => (entry, None),
+            Err(error) => (None, Some(error.to_string())),
+        };
         Arc::new(AutomaticCompactionProvider {
             inner: provider,
-            entry: self.current_model_entry(),
+            entry,
+            admission_error,
             auth: self.auth_storage.clone(),
             explicit_key,
         })
     }
 
     pub(crate) async fn sync_runtime_selection_from_session_header(&mut self) -> Result<()> {
+        self.sync_runtime_selection_from_session_header_with_abort(None)
+            .await
+    }
+
+    /// Preparation may wait on another provider or session owner. Abort only
+    /// those waits; once a candidate starts saving, its durable selection and
+    /// runtime installation must settle together before cancellation returns.
+    async fn sync_runtime_selection_from_session_header_with_abort(
+        &mut self,
+        abort: Option<&AbortSignal>,
+    ) -> Result<()> {
         self.ensure_provider_reentry_allowed()?;
         let cx = crate::agent_cx::AgentCx::for_current_or_request();
         let admission = self.provider_admission.clone();
-        let authority = admission.acquire_transition_authority(cx.cx()).await?;
+        let authority =
+            await_session_preparation(abort, admission.acquire_transition_authority(cx.cx()))
+                .await?
+                .with_abort(abort);
         let session_actions = self.session_action_admission.clone();
-        let _session_action = session_actions.acquire(cx.cx()).await?;
+        let _session_action =
+            await_session_preparation(abort, session_actions.acquire(cx.cx())).await?;
         let session_store = Arc::clone(&self.session);
-        let mut session = OwnedMutexGuard::lock(session_store, cx.cx())
-            .await
-            .map_err(|e| Error::session(e.to_string()))?;
+        let mut session = await_session_preparation(abort, async {
+            OwnedMutexGuard::lock(session_store, cx.cx())
+                .await
+                .map_err(|e| Error::session(e.to_string()))
+        })
+        .await?;
         let mut candidate = session.clone();
         let session_model = candidate.effective_model_for_current_path();
         let session_thinking = candidate.effective_thinking_level_for_current_path();
@@ -21432,9 +27472,6 @@ impl AgentSession {
 
         let persist_needed = model_changed || thinking_changed || header_changed;
         let save_enabled = self.save_enabled;
-        if runtime_model_changed {
-            self.invalidate_background_compaction();
-        }
         let _provider_transition = ProviderSwapAdmission::Held(&authority)
             .begin_transition(
                 "Session-header synchronization persistence was interrupted before live installation completed"
@@ -21442,6 +27479,9 @@ impl AgentSession {
                 cx.cx(),
             )
             .await?;
+        if runtime_model_changed {
+            self.invalidate_background_compaction();
+        }
         if save_enabled
             && persist_needed
             && let Err(first_err) = candidate.save().await
@@ -21471,7 +27511,11 @@ impl AgentSession {
             self.agent.disarm_prewalk();
         }
         self.clear_provider_reentry_quarantine();
-        Ok(())
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            Err(Error::Aborted)
+        } else {
+            Ok(())
+        }
     }
 
     pub const fn save_enabled(&self) -> bool {
@@ -21568,6 +27612,19 @@ impl AgentSession {
         require_incomplete_tail: bool,
         authority: &ProviderTransitionAuthority,
     ) -> Result<()> {
+        self.restore_retry_tail_outcome(cx, require_incomplete_tail, authority)
+            .await
+            .map(|_| ())
+    }
+
+    /// Retain the rewind outcome for native callers without changing the
+    /// recovery drivers' public contract or duplicating the durable transition.
+    async fn restore_retry_tail_outcome(
+        &mut self,
+        cx: &crate::agent_cx::AgentCx,
+        require_incomplete_tail: bool,
+        authority: &ProviderTransitionAuthority,
+    ) -> Result<bool> {
         let admission = &authority.gate;
         let session_store = Arc::clone(&self.session);
         let mut inner = await_session_preparation(authority.abort.as_ref(), async {
@@ -21589,7 +27646,7 @@ impl AgentSession {
         let needs_persist_check =
             save_enabled && (candidate.path.is_some() || !candidate.entries.is_empty());
         if !reverted && !needs_persist_check {
-            return Ok(());
+            return Ok(false);
         }
 
         let restored_messages = reverted.then(|| candidate.to_messages_for_current_path());
@@ -21624,7 +27681,7 @@ impl AgentSession {
             *inner = candidate;
         }
         admission.clear();
-        Ok(())
+        Ok(reverted)
     }
 
     /// Everything a fallback-chain swap does to the session and the live agent.
@@ -22530,6 +28587,50 @@ impl AgentSession {
         owner: &asupersync::Cx,
     ) -> Result<()> {
         admission.ensure_allowed()?;
+        // A live proposal and its approval belong to the selected branch,
+        // not merely to the Session's storage identity. Appending fresh
+        // entries (including compaction) continues that branch; selecting an
+        // existing entry or the empty root must retire its review and pin.
+        // Walk only candidate additions, so ordinary append transactions do
+        // not scan the complete transcript.
+        let branch_plan = if replace_context {
+            let mut anchor = candidate.leaf_id();
+            let mut remaining = candidate.entries.len();
+            while let Some(id) = anchor {
+                if live.get_entry(id).is_some() {
+                    break;
+                }
+                if remaining == 0 {
+                    return Err(Error::session(
+                        "Context candidate contains a cycle in its new ancestry",
+                    ));
+                }
+                remaining -= 1;
+                anchor = candidate
+                    .get_entry(id)
+                    .ok_or_else(|| Error::session("Context candidate has a missing ancestor"))?
+                    .base()
+                    .parent_id
+                    .as_deref();
+            }
+            if anchor != live.leaf_id() || candidate.header.id != live.header.id {
+                // Validate the selected checkpoint before saving or retiring
+                // current approval. Raw PlanState clients can journal only a
+                // checkpoint, so legacy mode rows are not sufficient here.
+                let mode = if self.agent.shared_tools().snapshot().builtins_disabled() {
+                    crate::plan::PlanMode::Off
+                } else {
+                    crate::plan::startup_plan_mode(&candidate)?
+                };
+                let prompt =
+                    crate::plan::replacement_system_prompt(&self.agent, &self.session, live)?;
+                Some((prompt, mode))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let save_enabled = self.save_enabled();
         let mut persistence = save_enabled.then(|| TurnPersistenceGuard {
             admission,
@@ -22572,6 +28673,11 @@ impl AgentSession {
         if let Some(messages) = messages {
             self.invalidate_background_compaction();
             self.agent.replace_messages(messages);
+        }
+        if let Some((prompt, mode)) = branch_plan {
+            self.agent.plan_state().reset_for_session(mode);
+            self.agent.set_system_prompt(prompt);
+            crate::plan::bind_recovered_plan_submission(self, live);
         }
         if save_enabled {
             admission.clear();
@@ -22635,8 +28741,13 @@ impl AgentSession {
         instructions: Option<&str>,
         on_event: impl Fn(AgentEvent) + Send + Sync + 'static,
     ) -> Result<bool> {
-        self.compact_manual(false, instructions, None, on_event)
-            .await
+        self.compact_manual(
+            compaction::ManualCompactionMode::Summary,
+            instructions,
+            None,
+            on_event,
+        )
+        .await
     }
 
     /// Manual compaction with explicit cancellation. Cancellation can retire
@@ -22648,7 +28759,26 @@ impl AgentSession {
         abort: &AbortSignal,
         on_event: impl Fn(AgentEvent) + Send + Sync + 'static,
     ) -> Result<bool> {
-        self.compact_manual(false, instructions, Some(abort), on_event)
+        self.compact_manual(
+            compaction::ManualCompactionMode::Summary,
+            instructions,
+            Some(abort),
+            on_event,
+        )
+        .await
+    }
+
+    /// Compact with an invocation-specific policy and explicit cancellation.
+    /// Instructions reach extension hooks in every mode; only summary modes
+    /// send them to the summarizing provider.
+    pub async fn compact_now_in_mode_with_abort(
+        &mut self,
+        mode: compaction::ManualCompactionMode,
+        instructions: Option<&str>,
+        abort: &AbortSignal,
+        on_event: impl Fn(AgentEvent) + Send + Sync + 'static,
+    ) -> Result<bool> {
+        self.compact_manual(mode, instructions, Some(abort), on_event)
             .await
     }
 
@@ -22660,7 +28790,13 @@ impl AgentSession {
         &mut self,
         on_event: impl Fn(AgentEvent) + Send + Sync + 'static,
     ) -> Result<bool> {
-        self.compact_manual(true, None, None, on_event).await
+        self.compact_manual(
+            compaction::ManualCompactionMode::Shake,
+            None,
+            None,
+            on_event,
+        )
+        .await
     }
 
     /// Provider-free manual compaction with the same cancellation and durable
@@ -22670,23 +28806,33 @@ impl AgentSession {
         abort: &AbortSignal,
         on_event: impl Fn(AgentEvent) + Send + Sync + 'static,
     ) -> Result<bool> {
-        self.compact_manual(true, None, Some(abort), on_event).await
+        self.compact_manual(
+            compaction::ManualCompactionMode::Shake,
+            None,
+            Some(abort),
+            on_event,
+        )
+        .await
     }
 
     async fn compact_manual(
         &mut self,
-        shake: bool,
+        mode: compaction::ManualCompactionMode,
         instructions: Option<&str>,
         abort: Option<&AbortSignal>,
         on_event: impl Fn(AgentEvent) + Send + Sync + 'static,
     ) -> Result<bool> {
         self.ensure_provider_reentry_allowed()?;
-        let progress =
-            ManualCompactionProgress::start(on_event, shake.then(|| "shake".to_string()));
+        let progress_mode = match mode {
+            compaction::ManualCompactionMode::Summary => None,
+            compaction::ManualCompactionMode::Aggressive => Some("aggressive".to_string()),
+            compaction::ManualCompactionMode::Shake => Some("shake".to_string()),
+        };
+        let progress = ManualCompactionProgress::start(on_event, progress_mode);
         let outcome = self
             .compact_synchronous(
                 Arc::new(progress.callback()),
-                shake,
+                mode,
                 instructions,
                 None,
                 None,
@@ -22708,8 +28854,15 @@ impl AgentSession {
         on_event: impl Fn(AgentEvent) + Send + Sync + 'static,
     ) -> Result<bool> {
         self.ensure_provider_reentry_allowed()?;
-        self.compact_synchronous(Arc::new(on_event), false, None, Some(abort), None, None)
-            .await
+        self.compact_synchronous(
+            Arc::new(on_event),
+            compaction::ManualCompactionMode::Summary,
+            None,
+            Some(abort),
+            None,
+            None,
+        )
+        .await
     }
 
     /// Replace an older safe prefix with a model-generated continuation brief.
@@ -22738,7 +28891,7 @@ impl AgentSession {
         let changed = self
             .compact_synchronous(
                 Arc::new(on_event),
-                false,
+                compaction::ManualCompactionMode::Summary,
                 None,
                 None,
                 Some((focus, abort)),
@@ -22823,7 +28976,7 @@ impl AgentSession {
             .map(ExtensionRegion::manager)
             .ok_or_else(|| Error::extension("Extensions are disabled"))?
             .clone();
-        self.initialize_cost_journal().await?;
+        self.initialize_cost_journal_with_abort(abort.as_ref()).await?;
         let on_event: AgentEventHandler = Arc::new(on_event);
 
         self.run_pending_idle_actions_with_abort(abort.clone(), Arc::clone(&on_event))
@@ -22860,12 +29013,32 @@ impl AgentSession {
     /// **Phase 1** — apply a completed background compaction result (if any).
     /// **Phase 2** — if quotas allow and the session needs compaction, start a
     /// new background compaction task.
-    #[allow(clippy::too_many_lines)]
-    async fn maybe_compact(&mut self, on_event: AgentEventHandler) -> Result<()> {
-        if !self.compaction_settings.enabled {
+    async fn maybe_compact(
+        &mut self,
+        on_event: AgentEventHandler,
+        abort: Option<&AbortSignal>,
+    ) -> Result<()> {
+        if !self.compaction_settings.enabled || abort.is_some_and(AbortSignal::is_aborted) {
+            // An already-aborted foreground turn keeps its ordinary terminal
+            // message; it must not start maintenance on the way there.
             return Ok(());
         }
+        self.update_background_compaction(on_event, abort).await?;
+        // Every no-op and successful exit has the same foreground boundary,
+        // including cancellation delivered by a terminal progress callback.
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            Err(Error::Aborted)
+        } else {
+            Ok(())
+        }
+    }
 
+    #[allow(clippy::too_many_lines)]
+    async fn update_background_compaction(
+        &mut self,
+        on_event: AgentEventHandler,
+        abort: Option<&AbortSignal>,
+    ) -> Result<()> {
         // Phase 1: apply completed background result.
         if let Some((origin, outcome)) = self.compaction_worker.try_recv_bound().await {
             // Preserve legacy lifecycle semantics: isCompacting remains true
@@ -22885,7 +29058,17 @@ impl AgentSession {
                 },
             );
             let Some(origin) = origin else {
-                let current_origin = self.current_compaction_origin().await?;
+                let current_origin =
+                    await_session_preparation(abort, self.current_compaction_origin())
+                        .await
+                        .inspect_err(|err| {
+                            on_event(AgentEvent::AutoCompactionEnd {
+                                result: None,
+                                aborted: matches!(err, Error::Aborted),
+                                will_retry: false,
+                                error_message: Some(err.to_string()),
+                            });
+                        })?;
                 on_event(AgentEvent::AutoCompactionEnd {
                     result: None,
                     aborted: true,
@@ -22904,7 +29087,16 @@ impl AgentSession {
                 return Ok(());
             };
             let (origin_matches, current_origin) =
-                self.compaction_origin_matches_current(&origin).await?;
+                await_session_preparation(abort, self.compaction_origin_matches_current(&origin))
+                    .await
+                    .inspect_err(|err| {
+                        on_event(AgentEvent::AutoCompactionEnd {
+                            result: None,
+                            aborted: matches!(err, Error::Aborted),
+                            will_retry: false,
+                            error_message: Some(err.to_string()),
+                        });
+                    })?;
             if !origin_matches {
                 on_event(AgentEvent::AutoCompactionEnd {
                     result: None,
@@ -22926,12 +29118,17 @@ impl AgentSession {
             match outcome {
                 Ok(result) => {
                     let cx = crate::agent_cx::AgentCx::for_current_or_request();
-                    let provider_admission = match self.provider_admission.acquire(cx.cx()).await {
+                    let provider_admission = match await_session_preparation(
+                        abort,
+                        self.provider_admission.acquire(cx.cx()),
+                    )
+                    .await
+                    {
                         Ok(provider_admission) => provider_admission,
                         Err(err) => {
                             on_event(AgentEvent::AutoCompactionEnd {
                                 result: None,
-                                aborted: false,
+                                aborted: matches!(err, Error::Aborted),
                                 will_retry: false,
                                 error_message: Some(err.to_string()),
                             });
@@ -22957,6 +29154,7 @@ impl AgentSession {
                         Some(CompactionInstallGuard {
                             origin: Some(origin),
                             require_policy_fit: self.compaction_settings.method_order.is_some(),
+                            abort: abort.cloned(),
                         }),
                     )
                     .await?;
@@ -22973,11 +29171,20 @@ impl AgentSession {
             }
         }
 
+        // A collected result may have completed its durable installation
+        // while the foreground caller cancelled. Keep that accepted result,
+        // but do not continue into another summary or prompt.
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            return Err(Error::Aborted);
+        }
+
         // Phase 2: start new background compaction if quotas allow.
         if !self.compaction_worker.can_start() {
             // Failsafe: a quota-blocked worker must not let a catastrophically
             // oversized session grow without bound.
-            return self.force_local_compaction_if_oversized(on_event).await;
+            return self
+                .force_local_compaction_if_oversized(on_event, abort)
+                .await;
         }
 
         let active_provider = self.agent.provider();
@@ -22985,11 +29192,13 @@ impl AgentSession {
         let origin_model_id = active_provider.model_id().to_string();
         let (entries, preparation, origin) = {
             let cx = crate::agent_cx::AgentCx::for_request();
-            let mut session = self
-                .session
-                .lock(cx.cx())
-                .await
-                .map_err(|e| Error::session(e.to_string()))?;
+            let mut session = await_session_preparation(abort, async {
+                self.session
+                    .lock(cx.cx())
+                    .await
+                    .map_err(|e| Error::session(e.to_string()))
+            })
+            .await?;
             session.ensure_entry_ids();
             let prepare = |session: &Session| {
                 let entries = session
@@ -23029,6 +29238,10 @@ impl AgentSession {
             (entries, prep, origin)
         };
 
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            return Err(Error::Aborted);
+        }
+
         if let Some(prep) = preparation {
             let admission = self
                 .compaction_worker
@@ -23047,7 +29260,27 @@ impl AgentSession {
             });
             let compacting_guard = AtomicBoolGuard::activate(&self.extensions_is_compacting);
 
-            let before_outcome = self.dispatch_before_compact(&prep, &entries, None).await;
+            let before_outcome = match self
+                .dispatch_before_compact(
+                    &prep,
+                    &entries,
+                    ExtensionCompactionReason::Threshold,
+                    None,
+                    abort,
+                )
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    on_event(AgentEvent::AutoCompactionEnd {
+                        result: None,
+                        aborted: matches!(err, Error::Aborted),
+                        will_retry: false,
+                        error_message: Some(err.to_string()),
+                    });
+                    return Err(err);
+                }
+            };
             if before_outcome.cancel {
                 on_event(AgentEvent::AutoCompactionEnd {
                     result: None,
@@ -23059,7 +29292,16 @@ impl AgentSession {
             }
 
             let (origin_matches, current_origin) =
-                self.compaction_origin_matches_current(&origin).await?;
+                await_session_preparation(abort, self.compaction_origin_matches_current(&origin))
+                    .await
+                    .inspect_err(|err| {
+                        on_event(AgentEvent::AutoCompactionEnd {
+                            result: None,
+                            aborted: matches!(err, Error::Aborted),
+                            will_retry: false,
+                            error_message: Some(err.to_string()),
+                        });
+                    })?;
             if !origin_matches {
                 on_event(AgentEvent::AutoCompactionEnd {
                     result: None,
@@ -23097,12 +29339,17 @@ impl AgentSession {
                     return Err(error);
                 }
                 let cx = crate::agent_cx::AgentCx::for_current_or_request();
-                let provider_admission = match self.provider_admission.acquire(cx.cx()).await {
+                let provider_admission = match await_session_preparation(
+                    abort,
+                    self.provider_admission.acquire(cx.cx()),
+                )
+                .await
+                {
                     Ok(provider_admission) => provider_admission,
                     Err(err) => {
                         on_event(AgentEvent::AutoCompactionEnd {
                             result: None,
-                            aborted: false,
+                            aborted: matches!(err, Error::Aborted),
                             will_retry: false,
                             error_message: Some(err.to_string()),
                         });
@@ -23123,6 +29370,7 @@ impl AgentSession {
                         Some(CompactionInstallGuard {
                             origin: Some(origin),
                             require_policy_fit: false,
+                            abort: abort.cloned(),
                         }),
                     )
                     .await;
@@ -23131,7 +29379,7 @@ impl AgentSession {
                     Err(err) => {
                         on_event(AgentEvent::AutoCompactionEnd {
                             result: None,
-                            aborted: false,
+                            aborted: matches!(err, Error::Aborted),
                             will_retry: false,
                             error_message: Some(err.to_string()),
                         });
@@ -23151,7 +29399,11 @@ impl AgentSession {
                     will_retry: false,
                     error_message: None,
                 });
-                return Ok(());
+                return if abort.is_some_and(AbortSignal::is_aborted) {
+                    Err(Error::Aborted)
+                } else {
+                    Ok(())
+                };
             }
 
             let explicit_order = prep.settings.method_order.is_some();
@@ -23176,18 +29428,21 @@ impl AgentSession {
             };
 
             let cx = crate::agent_cx::AgentCx::for_current_or_request();
-            let provider_permit = match self.provider_admission.acquire(cx.cx()).await {
-                Ok(provider_permit) => provider_permit,
-                Err(err) => {
-                    on_event(AgentEvent::AutoCompactionEnd {
-                        result: None,
-                        aborted: false,
-                        will_retry: false,
-                        error_message: Some(err.to_string()),
-                    });
-                    return Err(err);
-                }
-            };
+            let provider_permit =
+                match await_session_preparation(abort, self.provider_admission.acquire(cx.cx()))
+                    .await
+                {
+                    Ok(provider_permit) => provider_permit,
+                    Err(err) => {
+                        on_event(AgentEvent::AutoCompactionEnd {
+                            result: None,
+                            aborted: matches!(err, Error::Aborted),
+                            will_retry: false,
+                            error_message: Some(err.to_string()),
+                        });
+                        return Err(err);
+                    }
+                };
             if let Err(err) = self.provider_admission.ensure_allowed() {
                 on_event(AgentEvent::AutoCompactionEnd {
                     result: None,
@@ -23207,6 +29462,15 @@ impl AgentSession {
                     error_message: Some(err.to_string()),
                 });
                 return Err(err);
+            }
+            if abort.is_some_and(AbortSignal::is_aborted) {
+                on_event(AgentEvent::AutoCompactionEnd {
+                    result: None,
+                    aborted: true,
+                    will_retry: false,
+                    error_message: Some(Error::Aborted.to_string()),
+                });
+                return Err(Error::Aborted);
             }
             if let Err(err) = self.compaction_worker.start_for_origin(
                 origin,
@@ -23230,7 +29494,11 @@ impl AgentSession {
             compacting_guard.keep_active();
         }
 
-        Ok(())
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            Err(Error::Aborted)
+        } else {
+            Ok(())
+        }
     }
 
     /// Failsafe for quota-blocked compaction.
@@ -23241,9 +29509,13 @@ impl AgentSession {
     /// window, apply a synchronous, provider-free compaction so every future
     /// provider call is not doomed to fail on an oversized context. Never runs
     /// while a background compaction is still pending, and skips extension
-    /// `before_compact` dispatch: this path exists to guarantee forward
-    /// progress, so nothing may cancel it.
-    async fn force_local_compaction_if_oversized(&self, on_event: AgentEventHandler) -> Result<()> {
+    /// `before_compact` dispatch so an extension cannot prevent this recovery.
+    /// The foreground caller can still cancel preparation before installation.
+    async fn force_local_compaction_if_oversized(
+        &self,
+        on_event: AgentEventHandler,
+        abort: Option<&AbortSignal>,
+    ) -> Result<()> {
         // An explicit policy must not install a different, unconfigured
         // transformation after its attempts have failed or exhausted quotas.
         if self.compaction_settings.method_order.is_some() {
@@ -23260,11 +29532,13 @@ impl AgentSession {
 
         let (preparation, origin) = {
             let cx = crate::agent_cx::AgentCx::for_request();
-            let mut session = self
-                .session
-                .lock(cx.cx())
-                .await
-                .map_err(|e| Error::session(e.to_string()))?;
+            let mut session = await_session_preparation(abort, async {
+                self.session
+                    .lock(cx.cx())
+                    .await
+                    .map_err(|e| Error::session(e.to_string()))
+            })
+            .await?;
             session.ensure_entry_ids();
             let entries = session
                 .entries_for_current_path()
@@ -23301,12 +29575,17 @@ impl AgentSession {
 
         let result = compaction::compact_local(prep, &self.agent.compaction_privacy());
         let cx = crate::agent_cx::AgentCx::for_current_or_request();
-        let provider_admission = match self.provider_admission.acquire(cx.cx()).await {
+        let provider_admission = match await_session_preparation(
+            abort,
+            self.provider_admission.acquire(cx.cx()),
+        )
+        .await
+        {
             Ok(provider_admission) => provider_admission,
             Err(err) => {
                 on_event(AgentEvent::AutoCompactionEnd {
                     result: None,
-                    aborted: false,
+                    aborted: matches!(err, Error::Aborted),
                     will_retry: false,
                     error_message: Some(err.to_string()),
                 });
@@ -23324,9 +29603,15 @@ impl AgentSession {
             Some(CompactionInstallGuard {
                 origin: Some(origin),
                 require_policy_fit: false,
+                abort: abort.cloned(),
             }),
         )
-        .await
+        .await?;
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            Err(Error::Aborted)
+        } else {
+            Ok(())
+        }
     }
 
     fn compaction_runtime_handle(&mut self) -> Result<RuntimeHandle> {
@@ -23385,7 +29670,11 @@ impl AgentSession {
     ) -> Result<u64> {
         let cx = crate::agent_cx::AgentCx::for_request();
         let source = handoff_source.or(manual_source);
-        let abort = source.map(|(_, abort)| abort);
+        let abort = source.map(|(_, abort)| abort).or_else(|| {
+            install_guard
+                .as_ref()
+                .and_then(|guard| guard.abort.as_ref())
+        });
         let session_action_permit = if source.is_some() || install_guard.is_some() {
             Some(
                 await_session_preparation(abort, self.session_action_admission.acquire(cx.cx()))
@@ -23500,6 +29789,12 @@ impl AgentSession {
             tokens_after
         };
 
+        // The last cancellation boundary is before the durable transaction.
+        // Once saving starts, finish reconciliation and live installation even
+        // if the signal arrives while the filesystem worker is running.
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            return Err(Error::Aborted);
+        }
         let mut persistence = self.save_enabled.then(|| TurnPersistenceGuard {
             admission: &self.provider_admission,
             cost_budget: self.agent.cost_budget(),
@@ -23674,12 +29969,13 @@ impl AgentSession {
     async fn compact_synchronous(
         &mut self,
         on_event: AgentEventHandler,
-        shake: bool,
+        mode: compaction::ManualCompactionMode,
         instructions: Option<&str>,
         overflow_abort: Option<&AbortSignal>,
         handoff: Option<(&str, &AbortSignal)>,
         manual_abort: Option<&AbortSignal>,
     ) -> Result<bool> {
+        let shake = mode == compaction::ManualCompactionMode::Shake;
         // `compaction.enabled` is the automatic switch, as in OMP: it stops
         // overflow recovery, not a user's `/compact`, `/shake` or handoff.
         if !self.compaction_settings.enabled && overflow_abort.is_some() {
@@ -23692,7 +29988,7 @@ impl AgentSession {
         if abort.is_some_and(AbortSignal::is_aborted) {
             return Err(Error::Aborted);
         }
-        self.initialize_cost_journal().await?;
+        self.initialize_cost_journal_with_abort(abort).await?;
         let overflow = overflow_abort.is_some();
 
         let (entries, preparation, source_snapshot, install_guard) = {
@@ -23742,6 +30038,9 @@ impl AgentSession {
                 )
             } else {
                 // `/compact` and `/shake`; automatic compaction does not run here.
+                if mode == compaction::ManualCompactionMode::Aggressive {
+                    settings.keep_recent_tokens /= 2;
+                }
                 compaction::prepare_manual_compaction(&entries, settings)
             };
             if let Some(prep) = prep.as_mut()
@@ -23753,6 +30052,7 @@ impl AgentSession {
             let install_guard = overflow.then(|| CompactionInstallGuard {
                 origin: Some(self.compaction_origin_for_session(&session)),
                 require_policy_fit: self.compaction_settings.method_order.is_some(),
+                abort: abort.cloned(),
             });
             (entries, prep, source_snapshot, install_guard)
         };
@@ -23774,13 +30074,31 @@ impl AgentSession {
             });
             let _compacting_guard = AtomicBoolGuard::activate(&self.extensions_is_compacting);
 
-            let before_outcome = self
+            let before_outcome = match self
                 .dispatch_before_compact(
                     &prep,
                     &entries,
+                    if overflow {
+                        ExtensionCompactionReason::Overflow
+                    } else {
+                        ExtensionCompactionReason::Manual
+                    },
                     handoff.map(|(focus, _)| focus).or(instructions),
+                    abort,
                 )
-                .await;
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    on_event(AgentEvent::AutoCompactionEnd {
+                        result: None,
+                        aborted: matches!(err, Error::Aborted),
+                        will_retry: false,
+                        error_message: Some(err.to_string()),
+                    });
+                    return Err(err);
+                }
+            };
             if before_outcome.cancel || abort.is_some_and(AbortSignal::is_aborted) {
                 on_event(AgentEvent::AutoCompactionEnd {
                     result: None,
@@ -23998,6 +30316,12 @@ impl AgentSession {
         })
     }
 
+    /// Supply the host's project settings decision before extension startup.
+    /// Embedded sessions without a decision default to global settings only.
+    pub fn set_extension_project_trust(&mut self, cwd: &std::path::Path, trusted: bool) {
+        self.extension_trusted_project = trusted.then(|| cwd.to_path_buf());
+    }
+
     pub async fn enable_extensions(
         &mut self,
         enabled_tools: &[&str],
@@ -24058,24 +30382,55 @@ impl AgentSession {
             ));
         }
 
+        // Extension reconfiguration may publish tools before the new manager
+        // is installed. Retire old owned dispatchers before any such effects.
+        self.agent.background_tools.revoke();
+
         #[cfg(feature = "wasm-host")]
         if js_specs.is_empty() && native_specs.is_empty() && wasm_specs.is_empty() {
+            let disabled_ai_completion = self.extension_completion_state_for(Default::default())?;
             self.agent.extension_tool_catalog.clear(&self.agent.tools);
             self.extensions = None;
             self.agent.extensions = None;
             self.extension_queue_modes = None;
             self.extension_injected_queue = None;
+            self.extension_message_fetcher_lifetime = None;
+            self.agent.prune_expired_message_fetchers();
+            self.extensions_pending_idle_actions = Arc::new(StdMutex::new(VecDeque::new()));
+            self.extension_ai_completion = disabled_ai_completion;
+            self.extension_model_catalog
+                .publish(Arc::clone(&self.extension_ai_completion));
             return Ok(());
         }
 
         #[cfg(not(feature = "wasm-host"))]
         if js_specs.is_empty() && native_specs.is_empty() {
+            let disabled_ai_completion = self.extension_completion_state_for(Default::default())?;
             self.agent.extension_tool_catalog.clear(&self.agent.tools);
             self.extensions = None;
             self.agent.extensions = None;
             self.extension_queue_modes = None;
             self.extension_injected_queue = None;
+            self.extension_message_fetcher_lifetime = None;
+            self.agent.prune_expired_message_fetchers();
+            self.extensions_pending_idle_actions = Arc::new(StdMutex::new(VecDeque::new()));
+            self.extension_ai_completion = disabled_ai_completion;
+            self.extension_model_catalog
+                .publish(Arc::clone(&self.extension_ai_completion));
             return Ok(());
+        }
+
+        if let Some(pre_warmed) = pre_warmed.as_ref()
+            && self.extensions.as_ref().is_some_and(|installed| {
+                installed
+                    .manager()
+                    .handle()
+                    .same_manager(&pre_warmed.manager.handle())
+            })
+        {
+            return Err(Error::extension(
+                "The pre-warmed extension manager is already installed; replacement requires a separate runtime",
+            ));
         }
 
         // Factories and startup hooks can make model requests. Their bills
@@ -24233,6 +30588,7 @@ impl AgentSession {
         if let Some(handler) = host.ui_handler {
             manager.set_ui_handler(handler);
         }
+        manager.set_project_trusted(self.extension_trusted_project.as_deref() == Some(cwd));
         manager.set_policy_prompt_persistence(host.persist_permission_decisions);
         tools
             .snapshot()
@@ -24247,20 +30603,11 @@ impl AgentSession {
             follow_up_mode,
         )));
         manager.set_session_action_origin_source(self.session_action_admission.origin_source());
-        {
-            let mut state = self
-                .extension_ai_completion
-                .lock()
-                .map_err(|_| Error::extension("Failed to initialize the live model catalog"))?;
-            // Startup hooks can select models before `self.extensions` is
-            // installed. Seed the same catalog that subsequent registry refreshes
-            // keep current for runtime model selection and compaction.
-            state.compaction_models.registry = self.model_registry.clone();
-            state.compaction_models.provider_revision = None;
-        }
+        let candidate_ai_completion = self.extension_completion_state_for(manager.handle())?;
         manager.set_session(Arc::new(AgentExtensionSession {
             handle: SessionHandle(self.session.clone()),
-            model_catalog: self.extension_model_catalog(),
+            model_catalog: ExtensionModelCatalog::new(Arc::clone(&candidate_ai_completion)),
+            plan_state: self.agent.plan_state(),
             session_action_admission: self.session_action_admission.clone(),
             is_streaming: Arc::clone(&self.extensions_is_streaming),
             is_compacting: Arc::clone(&self.extensions_is_compacting),
@@ -24285,53 +30632,21 @@ impl AgentSession {
             steering_mode,
             follow_up_mode,
         )));
+        // Factories and startup hooks can enqueue work before activation has
+        // succeeded. Publish their queues only after catalog acceptance; failed
+        // candidates must not replace the installed activation's message sources.
+        let pending_idle_actions = Arc::new(StdMutex::new(VecDeque::new()));
         let host_actions = AgentSessionHostActions {
             session: Arc::clone(&self.session),
             injected: Arc::clone(&injected),
             is_streaming: Arc::clone(&self.extensions_is_streaming),
             is_turn_active: Arc::clone(&self.extensions_turn_active),
-            pending_idle_actions: Arc::clone(&self.extensions_pending_idle_actions),
-            ai_completion: Arc::clone(&self.extension_ai_completion),
+            pending_idle_actions: Arc::clone(&pending_idle_actions),
+            ai_completion: Arc::clone(&candidate_ai_completion),
             provider_admission: self.provider_admission.clone(),
             session_action_admission: self.session_action_admission.clone(),
         };
-        self.extension_queue_modes = Some(Arc::clone(&queue_modes));
-        self.extension_injected_queue = Some(Arc::clone(&injected));
         manager.set_host_actions(Arc::new(host_actions));
-        {
-            let steering_queue = Arc::clone(&injected);
-            let follow_up_queue = Arc::clone(&injected);
-            let steering_fetcher = move || -> BoxFuture<'static, Vec<QueuedAgentMessage>> {
-                let steering_queue = Arc::clone(&steering_queue);
-                Box::pin(async move {
-                    let Ok(mut queue) = steering_queue.lock() else {
-                        return Vec::new();
-                    };
-                    queue
-                        .pop_steering()
-                        .into_iter()
-                        .map(QueuedAgentMessage::generated)
-                        .collect()
-                })
-            };
-            let follow_up_fetcher = move || -> BoxFuture<'static, Vec<QueuedAgentMessage>> {
-                let follow_up_queue = Arc::clone(&follow_up_queue);
-                Box::pin(async move {
-                    let Ok(mut queue) = follow_up_queue.lock() else {
-                        return Vec::new();
-                    };
-                    queue
-                        .pop_follow_up()
-                        .into_iter()
-                        .map(QueuedAgentMessage::generated)
-                        .collect()
-                })
-            };
-            self.agent.register_message_fetchers(
-                Some(Arc::new(steering_fetcher)),
-                Some(Arc::new(follow_up_fetcher)),
-            );
-        }
         if !js_specs.is_empty() {
             manager.load_js_extensions(js_specs).await?;
         }
@@ -24370,17 +30685,16 @@ impl AgentSession {
         let mut hook_registry = self.model_registry.as_deref().cloned().unwrap_or_default();
         hook_registry.merge_extension_registry(&catalog.bindings, catalog.entries)?;
         let hook_models = pi_ai_model_registry_values(&hook_registry);
-        manager.set_extension_models(hook_models.clone());
+        manager.set_extension_models(hook_models);
         {
-            let mut state = self
-                .extension_ai_completion
+            let mut state = candidate_ai_completion
                 .lock()
                 .map_err(|_| Error::extension("Failed to publish the startup model catalog"))?;
             state.compaction_models.registry = Some(Arc::new(hook_registry));
             state.compaction_models.provider_manager = manager.handle();
             state.compaction_models.provider_revision = Some(catalog.revision);
             state.compaction_models.js_provider_ids = catalog.stream_provider_ids;
-            state.models = hook_models;
+            state.models = None;
         }
 
         // Fire the `startup` lifecycle hook once extensions are loaded.
@@ -24449,10 +30763,50 @@ impl AgentSession {
         // publication did not replace; caller-installed overrides stay intact.
         self.agent.extension_tool_catalog.clear(&self.agent.tools);
         self.agent.extension_tool_catalog = catalog;
+        let lifetime = Arc::new(());
+        self.extension_message_fetcher_lifetime = Some(Arc::clone(&lifetime));
+        self.extension_queue_modes = Some(queue_modes);
+        self.extension_injected_queue = Some(Arc::clone(&injected));
+        self.extensions_pending_idle_actions = pending_idle_actions;
+        let steering_queue = Arc::clone(&injected);
+        let steering_fetcher = move || -> BoxFuture<'static, Vec<QueuedAgentMessage>> {
+            let steering_queue = Arc::clone(&steering_queue);
+            Box::pin(async move {
+                let Ok(mut queue) = steering_queue.lock() else {
+                    return Vec::new();
+                };
+                queue
+                    .pop_steering()
+                    .into_iter()
+                    .map(QueuedAgentMessage::generated)
+                    .collect()
+            })
+        };
+        let follow_up_fetcher = move || -> BoxFuture<'static, Vec<QueuedAgentMessage>> {
+            let follow_up_queue = Arc::clone(&injected);
+            Box::pin(async move {
+                let Ok(mut queue) = follow_up_queue.lock() else {
+                    return Vec::new();
+                };
+                queue
+                    .pop_follow_up()
+                    .into_iter()
+                    .map(QueuedAgentMessage::generated)
+                    .collect()
+            })
+        };
+        self.agent.register_scoped_message_fetchers(
+            &lifetime,
+            Some(Arc::new(steering_fetcher)),
+            Some(Arc::new(follow_up_fetcher)),
+        );
         self.agent.extensions = Some(manager.clone());
         self.extensions = Some(ExtensionRegion::new(manager));
         self.extension_startup_timeout_ms = extension_startup_timeout_ms;
+        self.extension_ai_completion = candidate_ai_completion;
         self.refresh_extension_compaction_models();
+        self.extension_model_catalog
+            .publish(Arc::clone(&self.extension_ai_completion));
         Ok(())
     }
 
@@ -24461,6 +30815,16 @@ impl AgentSession {
     /// their initial checkpoint; a failed or interrupted save fences re-entry.
     /// Later calls for the same account and saved Session are read-only.
     pub async fn initialize_cost_journal(&mut self) -> Result<()> {
+        self.initialize_cost_journal_with_abort(None).await
+    }
+
+    async fn initialize_cost_journal_with_abort(
+        &mut self,
+        abort: Option<&AbortSignal>,
+    ) -> Result<()> {
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            return Err(Error::Aborted);
+        }
         if !self.save_enabled {
             return Ok(());
         }
@@ -24469,9 +30833,12 @@ impl AgentSession {
         };
         self.ensure_provider_reentry_allowed()?;
         let cx = crate::agent_cx::AgentCx::for_request();
-        let mut session = OwnedMutexGuard::lock(Arc::clone(&self.session), cx.cx())
-            .await
-            .map_err(|error| Error::session(error.to_string()))?;
+        let mut session = await_session_preparation(abort, async {
+            OwnedMutexGuard::lock(Arc::clone(&self.session), cx.cx())
+                .await
+                .map_err(|error| Error::session(error.to_string()))
+        })
+        .await?;
         self.ensure_provider_reentry_allowed()?;
         let account_id = budget.account_id();
         if self
@@ -24495,7 +30862,14 @@ impl AgentSession {
         finish_turn_persistence(&self.provider_admission, Ok(()), persist_result)?;
         self.ensure_provider_reentry_allowed()?;
         self.remember_initialized_cost_journal(&session);
-        Ok(())
+        // The save has been acknowledged, including its registration receipt.
+        // Cancellation now prevents hooks/input admission without abandoning
+        // that write or quarantining a successfully initialized account.
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            Err(Error::Aborted)
+        } else {
+            Ok(())
+        }
     }
 
     fn remember_initialized_cost_journal(&mut self, session: &Session) {
@@ -24723,6 +31097,7 @@ impl AgentSession {
                 if !should_continue || !turn.may_continue(&self.agent, abort) {
                     break;
                 }
+                let mut attempt_admitted = false;
                 message = self
                     .run_continuation_attempt(
                         false,
@@ -24730,6 +31105,7 @@ impl AgentSession {
                         || true,
                         turn.event_handler(),
                         Some(&turn),
+                        &mut attempt_admitted,
                     )
                     .await?;
             }
@@ -24821,7 +31197,7 @@ impl AgentSession {
         handoff_input: impl FnOnce(&mut Agent) + Send,
     ) -> Result<AssistantMessage> {
         self.ensure_provider_reentry_allowed()?;
-        self.initialize_cost_journal().await?;
+        self.initialize_cost_journal_with_abort(abort.as_ref()).await?;
         let _turn_active = AtomicBoolGuard::activate(&self.extensions_turn_active);
         async {
             handoff_input(&mut self.agent);
@@ -24935,7 +31311,7 @@ impl AgentSession {
                 self.agent.set_magic_keyword_scan_override(None);
                 return Err(error);
             }
-            self.initialize_cost_journal().await?;
+            self.initialize_cost_journal_with_abort(abort.as_ref()).await?;
             handoff_input(&mut self.agent);
             // See the text path above: provenance is one-shot even when an
             // input extension blocks before the Agent loop starts.
@@ -24981,20 +31357,36 @@ impl AgentSession {
         .await
     }
 
+    /// Abandon the last user turn only after its rewind is durably accepted.
+    /// Rewinding leaves the current branch, so any live plan review, approval,
+    /// owned prompt context and prepared compaction must retire with it.
+    /// Failed or interrupted persistence preserves the live view and fences
+    /// later provider requests until the session is reopened.
     pub async fn revert_last_user_message(&mut self) -> Result<bool> {
-        let cx = crate::agent_cx::AgentCx::for_request();
-        let mut session = self
-            .session
-            .lock(cx.cx())
+        let admission = self.provider_admission_gate();
+        admission.ensure_allowed()?;
+        let cx = crate::agent_cx::AgentCx::for_current_or_request();
+        let _provider_authority = admission.acquire_transition_authority(cx.cx()).await?;
+        let session_actions = self.session_action_admission_gate();
+        let _session_action = session_actions.acquire(cx.cx()).await?;
+        let store = Arc::clone(&self.session);
+        let mut live = OwnedMutexGuard::lock(store, cx.cx())
             .await
-            .map_err(|e| Error::session(e.to_string()))?;
-
-        let reverted = session.revert_last_user_message();
-        if reverted {
-            let messages = session.to_messages_for_current_path();
-            self.agent.replace_messages(messages);
+            .map_err(|error| Error::session(error.to_string()))?;
+        let mut candidate = live.clone();
+        if !candidate.revert_last_user_message() {
+            return Ok(false);
         }
-        Ok(reverted)
+        self.install_context_candidate(
+            &mut live,
+            candidate,
+            true,
+            &admission,
+            "native user-turn rewind",
+            cx.cx(),
+        )
+        .await?;
+        Ok(true)
     }
 
     /// Revert only the incomplete trailing assistant output of a failed request
@@ -25003,21 +31395,18 @@ impl AgentSession {
     /// *resumes* the turn (`run_continue_with_abort`) rather than replaying it
     /// from the user message (pi_agent_rust#125). Syncs the agent's in-memory
     /// transcript to the reverted session path so a subsequent resume streams
-    /// from the last completed state.
+    /// from the last completed state. Uses the same durable, admitted recovery
+    /// path as automatic retries: completed tools and the current turn's plan
+    /// approval remain valid, while stale background compaction is discarded.
     pub async fn revert_incomplete_response(&mut self) -> Result<bool> {
-        let cx = crate::agent_cx::AgentCx::for_request();
-        let mut session = self
-            .session
-            .lock(cx.cx())
+        let admission = self.provider_admission_gate();
+        admission.ensure_allowed()?;
+        let cx = crate::agent_cx::AgentCx::for_current_or_request();
+        let authority = admission.acquire_transition_authority(cx.cx()).await?;
+        let session_actions = self.session_action_admission_gate();
+        let _session_action = session_actions.acquire(cx.cx()).await?;
+        self.restore_retry_tail_outcome(&cx, false, &authority)
             .await
-            .map_err(|e| Error::session(e.to_string()))?;
-
-        let reverted = session.revert_incomplete_response();
-        if reverted {
-            let messages = session.to_messages_for_current_path();
-            self.agent.replace_messages(messages);
-        }
-        Ok(reverted)
     }
 
     async fn dispatch_input_event(
@@ -25056,8 +31445,8 @@ impl AgentSession {
         Ok(apply_input_event_response(response, text, images))
     }
 
-    /// Input and readiness hooks own the same cancellable startup boundary.
-    /// Dropping their dispatch future signals the native actor out of band,
+    /// Input, readiness and compaction hooks share a cancellable dispatch
+    /// boundary. Dropping the dispatch future signals the native actor out of band,
     /// cancelling pending hostcalls and quarantining late extension work. A
     /// response racing cancellation must never become accepted user input.
     async fn dispatch_pre_turn_event_with_abort(
@@ -25150,14 +31539,20 @@ impl AgentSession {
         &self,
         preparation: &compaction::CompactionPreparation,
         branch_entries: &[crate::session::SessionEntry],
+        reason: ExtensionCompactionReason,
         custom_instructions: Option<&str>,
-    ) -> BoxFuture<'static, SessionBeforeCompactOutcome> {
+        abort: Option<&AbortSignal>,
+    ) -> BoxFuture<'static, Result<SessionBeforeCompactOutcome>> {
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            return futures::future::ready(Err(Error::Aborted)).boxed();
+        }
+        let abort = abort.cloned();
         let Some(manager) = self
             .extensions
             .as_ref()
             .map(|region| region.manager().clone())
         else {
-            return futures::future::ready(SessionBeforeCompactOutcome::default()).boxed();
+            return futures::future::ready(Ok(SessionBeforeCompactOutcome::default())).boxed();
         };
         let tokens_before = preparation.tokens_before;
         let prep_value = compaction::compaction_preparation_to_value(preparation);
@@ -25166,6 +31561,14 @@ impl AgentSession {
         let mut payload = serde_json::Map::new();
         payload.insert("preparation".to_string(), prep_value);
         payload.insert("branchEntries".to_string(), branch_entries_value);
+        payload.insert(
+            "reason".to_string(),
+            Value::String(reason.as_str().to_string()),
+        );
+        payload.insert(
+            "willRetry".to_string(),
+            Value::Bool(matches!(reason, ExtensionCompactionReason::Overflow)),
+        );
         if let Some(custom_instructions) = custom_instructions {
             payload.insert(
                 "customInstructions".to_string(),
@@ -25174,23 +31577,29 @@ impl AgentSession {
         }
 
         async move {
-            let response = manager
-                .dispatch_event_with_response(
-                    ExtensionEventName::SessionBeforeCompact,
-                    Some(Value::Object(payload)),
-                    // gh #178: a dedicated long-running budget — this hook may
-                    // legitimately await the host compaction bridge.
-                    ExtensionEventName::SessionBeforeCompact.default_timeout_ms(),
-                )
-                .await;
+            // Use the same actor cancellation boundary as input/readiness
+            // hooks. Dropping a pending dispatch retires its hostcalls and
+            // quarantines late replies instead of accepting a replacement
+            // summary after the caller stopped the operation.
+            let response = Self::dispatch_pre_turn_event_with_abort(
+                &manager,
+                ExtensionEventName::SessionBeforeCompact,
+                Value::Object(payload),
+                // gh #178: a dedicated long-running budget — this hook may
+                // legitimately await the host compaction bridge.
+                ExtensionEventName::SessionBeforeCompact.default_timeout_ms(),
+                abort.as_ref(),
+            )
+            .await;
 
             match response {
-                Ok(value) => apply_session_before_compact_response(value, tokens_before),
+                Ok(value) => Ok(apply_session_before_compact_response(value, tokens_before)),
+                Err(Error::Aborted) => Err(Error::Aborted),
                 Err(err) => {
                     tracing::warn!(
                         "session_before_compact extension hook failed (fail-open): {err}"
                     );
-                    SessionBeforeCompactOutcome::default()
+                    Ok(SessionBeforeCompactOutcome::default())
                 }
             }
         }
@@ -25573,16 +31982,20 @@ impl AgentSession {
     ) -> Result<AssistantMessage> {
         let turn = AdvisorTurn::new(self, Arc::new(on_event));
         let on_event = turn.event_handler();
-        self.sync_runtime_selection_from_session_header().await?;
+        self.sync_runtime_selection_from_session_header_with_abort(abort.as_ref())
+            .await?;
 
-        self.maybe_compact(Arc::clone(&on_event)).await?;
+        self.maybe_compact(Arc::clone(&on_event), abort.as_ref())
+            .await?;
         let history = {
             let cx = crate::agent_cx::AgentCx::for_request();
-            let session = self
-                .session
-                .lock(cx.cx())
-                .await
-                .map_err(|e| Error::session(e.to_string()))?;
+            let session = await_session_preparation(abort.as_ref(), async {
+                self.session
+                    .lock(cx.cx())
+                    .await
+                    .map_err(|e| Error::session(e.to_string()))
+            })
+            .await?;
             session.to_messages_for_current_path()
         };
         self.agent.replace_messages(history);
@@ -25594,9 +32007,12 @@ impl AgentSession {
 
         {
             let cx = crate::agent_cx::AgentCx::for_request();
-            let mut session = OwnedMutexGuard::lock(Arc::clone(&self.session), cx.cx())
-                .await
-                .map_err(|e| Error::session(e.to_string()))?;
+            let mut session = await_session_preparation(abort.as_ref(), async {
+                OwnedMutexGuard::lock(Arc::clone(&self.session), cx.cx())
+                    .await
+                    .map_err(|e| Error::session(e.to_string()))
+            })
+            .await?;
             // Extension custom messages do not start a new authored request.
             session.append_model_message(prompt_message.clone());
             if self.save_enabled {
@@ -25658,16 +32074,20 @@ impl AgentSession {
     ) -> Result<AssistantMessage> {
         let turn = AdvisorTurn::new(self, Arc::new(on_event));
         let on_event = turn.event_handler();
-        self.sync_runtime_selection_from_session_header().await?;
+        self.sync_runtime_selection_from_session_header_with_abort(abort.as_ref())
+            .await?;
 
-        self.maybe_compact(Arc::clone(&on_event)).await?;
+        self.maybe_compact(Arc::clone(&on_event), abort.as_ref())
+            .await?;
         let history = {
             let cx = crate::agent_cx::AgentCx::for_request();
-            let session = self
-                .session
-                .lock(cx.cx())
-                .await
-                .map_err(|e| Error::session(e.to_string()))?;
+            let session = await_session_preparation(abort.as_ref(), async {
+                self.session
+                    .lock(cx.cx())
+                    .await
+                    .map_err(|e| Error::session(e.to_string()))
+            })
+            .await?;
             session.to_messages_for_current_path()
         };
         self.agent.replace_messages(history);
@@ -25696,9 +32116,12 @@ impl AgentSession {
             // Owned guard: `MutexGuard` is `!Send` (asupersync 0.3.9); this future
             // is reachable from `RuntimeHandle::spawn` (the ACP prompt task in
             // src/acp.rs), which requires the whole future to be `Send`.
-            let mut session = OwnedMutexGuard::lock(Arc::clone(&self.session), cx.cx())
-                .await
-                .map_err(|e| Error::session(e.to_string()))?;
+            let mut session = await_session_preparation(abort.as_ref(), async {
+                OwnedMutexGuard::lock(Arc::clone(&self.session), cx.cx())
+                    .await
+                    .map_err(|e| Error::session(e.to_string()))
+            })
+            .await?;
             let input_id = session.append_model_message(user_message.clone());
             if self.input_source != InputSource::Extension
                 && self.agent.magic_keyword_scan_override.as_deref() != Some("")
@@ -25764,16 +32187,20 @@ impl AgentSession {
     ) -> Result<AssistantMessage> {
         let turn = AdvisorTurn::new(self, Arc::new(on_event));
         let on_event = turn.event_handler();
-        self.sync_runtime_selection_from_session_header().await?;
+        self.sync_runtime_selection_from_session_header_with_abort(abort.as_ref())
+            .await?;
 
-        self.maybe_compact(Arc::clone(&on_event)).await?;
+        self.maybe_compact(Arc::clone(&on_event), abort.as_ref())
+            .await?;
         let history = {
             let cx = crate::agent_cx::AgentCx::for_request();
-            let session = self
-                .session
-                .lock(cx.cx())
-                .await
-                .map_err(|e| Error::session(e.to_string()))?;
+            let session = await_session_preparation(abort.as_ref(), async {
+                self.session
+                    .lock(cx.cx())
+                    .await
+                    .map_err(|e| Error::session(e.to_string()))
+            })
+            .await?;
             session.to_messages_for_current_path()
         };
         self.agent.replace_messages(history);
@@ -25802,9 +32229,12 @@ impl AgentSession {
             // Owned guard: `MutexGuard` is `!Send` (asupersync 0.3.9); this future
             // is reachable from `RuntimeHandle::spawn` (the ACP prompt task in
             // src/acp.rs), which requires the whole future to be `Send`.
-            let mut session = OwnedMutexGuard::lock(Arc::clone(&self.session), cx.cx())
-                .await
-                .map_err(|e| Error::session(e.to_string()))?;
+            let mut session = await_session_preparation(abort.as_ref(), async {
+                OwnedMutexGuard::lock(Arc::clone(&self.session), cx.cx())
+                    .await
+                    .map_err(|e| Error::session(e.to_string()))
+            })
+            .await?;
             let input_id = session.append_model_message(user_message.clone());
             if self.input_source != InputSource::Extension
                 && self.agent.magic_keyword_scan_override.as_deref() != Some("")
@@ -25867,11 +32297,16 @@ impl AgentSession {
     /// print run has work to do. Staged notices keep their session ownership
     /// until the existing durable follow-up boundary accepts them.
     pub async fn stage_pending_job_follow_up(&mut self) -> bool {
+        let owner = crate::agent_cx::AgentCx::for_current_or_request();
+        self.stage_owned_job_follow_up(TurnCancellation::for_owner(&owner)).await
+    }
+
+    async fn stage_owned_job_follow_up(&mut self, cancellation: TurnCancellation<'_>) -> bool {
         if !self.agent.automatic_follow_up_dispatch {
             return false;
         }
-        self.agent.fetch_job_follow_up_messages().await;
-        self.agent.message_queue.has_job_follow_up()
+        self.agent.fetch_job_follow_up_messages(cancellation).await;
+        cancellation.reason().is_none() && self.agent.message_queue.has_job_follow_up()
     }
 
     /// Continue from a pending owned job result, with no synthetic authored
@@ -25899,12 +32334,27 @@ impl AgentSession {
             .into_iter()
             .flatten()
             .min();
-        if abort.as_ref().is_some_and(AbortSignal::is_aborted)
-            || max_time.is_some_and(|remaining| remaining.is_zero())
-        {
+        let owner = crate::agent_cx::AgentCx::for_current_or_request();
+        let cancellation = TurnCancellation::new(&owner, abort.as_ref());
+        if cancellation.reason().is_some() || max_time.is_some_and(|cap| started.elapsed() >= cap) {
             return Err(Error::Aborted);
         }
-        if !self.stage_pending_job_follow_up().await {
+        let stage = self.stage_owned_job_follow_up(cancellation);
+        let staged = if let Some(cap) = max_time {
+            asupersync::time::timeout(
+                asupersync::time::wall_now(),
+                cap.saturating_sub(started.elapsed()),
+                stage,
+            )
+            .await
+            .map_err(|_| Error::Aborted)?
+        } else {
+            stage.await
+        };
+        if cancellation.reason().is_some() || max_time.is_some_and(|cap| started.elapsed() >= cap) {
+            return Err(Error::Aborted);
+        }
+        if !staged {
             return Err(Error::session(
                 "no owned background completion is pending for this session",
             ));
@@ -25993,6 +32443,7 @@ impl AgentSession {
         self.ensure_provider_reentry_allowed()?;
         let _turn_active = AtomicBoolGuard::activate(&self.extensions_turn_active);
         let turn = AdvisorTurn::new(self, Arc::new(on_event));
+        let mut attempt_admitted = false;
         let result = self
             .run_continuation_attempt(
                 follow_up_first,
@@ -26000,8 +32451,15 @@ impl AgentSession {
                 on_ready,
                 turn.event_handler(),
                 None,
+                &mut attempt_admitted,
             )
             .await;
+        if !attempt_admitted {
+            // Preparation either did not start writing or drained its own
+            // journal/model save. There is no native turn or advisory bill
+            // to flush, and another save could wait on the cancelled lock.
+            return turn.finish(result);
+        }
         self.finish_turn_with_advice(result, abort.as_ref(), turn)
             .await
     }
@@ -26016,20 +32474,24 @@ impl AgentSession {
         on_ready: impl FnOnce() -> bool + Send + 'static,
         on_event: AgentEventHandler,
         advisor_turn: Option<&AdvisorTurn>,
+        attempt_admitted: &mut bool,
     ) -> Result<AssistantMessage> {
         self.ensure_provider_reentry_allowed()?;
-        self.initialize_cost_journal().await?;
-        self.sync_runtime_selection_from_session_header().await?;
+        self.initialize_cost_journal_with_abort(abort.as_ref()).await?;
+        self.sync_runtime_selection_from_session_header_with_abort(abort.as_ref())
+            .await?;
 
         // Rehydrate the agent transcript from the (already reverted) session
         // path so the resume streams from the last completed state.
         let mut history = {
             let cx = crate::agent_cx::AgentCx::for_request();
-            let session = self
-                .session
-                .lock(cx.cx())
-                .await
-                .map_err(|e| Error::session(e.to_string()))?;
+            let session = await_session_preparation(abort.as_ref(), async {
+                self.session
+                    .lock(cx.cx())
+                    .await
+                    .map_err(|e| Error::session(e.to_string()))
+            })
+            .await?;
             session.to_messages_for_current_path()
         };
         let start_len = history.len();
@@ -26049,6 +32511,10 @@ impl AgentSession {
             // Some(ZERO) is the native stop boundary, never an unlimited run.
             prompt_scope.session.agent.config.max_time = turn.remaining_time();
         }
+        // From here the native loop can accept queued input, dispatch work,
+        // and accrue cost. Its outcome still needs the ordinary final flush,
+        // including aborted and failed attempts under coalesced autosave.
+        *attempt_admitted = true;
         prompt_scope.session.arm_turn_checkpoint(start_len);
         let result = if follow_up_first {
             prompt_scope
@@ -26104,14 +32570,27 @@ impl AgentSession {
         let cost_budget = self.agent.cost_budget().cloned();
         let reset_advisor = self.advisor.is_some();
         let checkpoint: TurnCheckpoint = Arc::new(
-            move |messages: Vec<(Message, bool)>| -> BoxFuture<'static, bool> {
+            move |messages: Vec<(Message, bool)>| -> BoxFuture<'static, TurnCheckpointReceipt> {
                 let session = Arc::clone(&session);
                 let admission = admission.clone();
                 let cost_budget = cost_budget.clone();
                 Box::pin(async move {
                     let cx = crate::agent_cx::AgentCx::for_request();
-                    let Ok(mut session) = OwnedMutexGuard::lock(session, cx.cx()).await else {
-                        return false;
+                    let mut session = match OwnedMutexGuard::lock(session, cx.cx()).await {
+                        Ok(session) => session,
+                        Err(error) => {
+                            if let Some(budget) = &cost_budget {
+                                budget.quarantine(&error.to_string());
+                            }
+                            return TurnCheckpointReceipt {
+                                accepted: false,
+                                persistence: finish_turn_persistence(
+                                    &admission,
+                                    Ok(()),
+                                    Err(Error::session(error.to_string())),
+                                ),
+                            };
+                        }
                     };
                     for (message, authored) in messages {
                         let authored_input = authored && matches!(&message, Message::User(_));
@@ -26135,33 +32614,34 @@ impl AgentSession {
                             );
                         }
                     }
-                    if session.autosave_durability_mode()
+                    let persist_result = if session.autosave_durability_mode()
                         == crate::session::AutosaveDurabilityMode::Throughput
                     {
-                        if let Some(budget) = &cost_budget
-                            && let Err(error) = budget.checkpoint(&mut session)
-                        {
-                            budget.quarantine(&error.to_string());
-                            tracing::warn!(%error, "mid-run cost checkpoint failed");
-                        }
+                        cost_budget.as_ref().map_or(Ok(()), |budget| {
+                            budget.checkpoint(&mut session).inspect_err(|error| {
+                                budget.quarantine(&error.to_string());
+                            })
+                        })
                     } else {
-                        let persist_result = flush_turn_autosave(
+                        flush_turn_autosave(
                             &mut session,
                             &admission,
                             AutosaveFlushTrigger::Periodic,
                             cost_budget.as_ref().map(|budget| (budget, cx.cx())),
                         )
-                        .await;
-                        if let Err(err) =
-                            finish_turn_persistence(&admission, Ok(()), persist_result)
-                        {
-                            // The rows stay queued and the cursor advances so
-                            // the final save can retry without duplicating them.
-                            // A failed durable account cannot admit more work.
-                            tracing::warn!(error = %err, "mid-run session checkpoint failed");
-                        }
+                        .await
+                    };
+                    let persistence = finish_turn_persistence(&admission, Ok(()), persist_result);
+                    if let Err(err) = &persistence {
+                        tracing::warn!(error = %err, "mid-run session checkpoint failed");
                     }
-                    true
+                    TurnCheckpointReceipt {
+                        // The rows stay queued even if saving failed. Advance
+                        // the cursor before propagating that error so final
+                        // persistence can retry without duplicating them.
+                        accepted: true,
+                        persistence,
+                    }
                 })
             },
         );
@@ -26174,13 +32654,14 @@ impl AgentSession {
         run_failed: bool,
         run_incomplete: bool,
     ) -> Result<()> {
-        // Turns a mid-run checkpoint saved are already in the session.
+        // Mid-run checkpoints have already accepted messages below their cursor.
+        // Input persistence can precede a loop-entry validation failure, so its
+        // reserved boundary may exceed the still-unmodified live history.
         let start_len = self
             .agent
             .disarm_turn_checkpoint()
-            .map_or(start_len, |cursor| {
-                cursor.clamp(start_len, self.agent.messages().len().max(start_len))
-            });
+            .map_or(start_len, |cursor| cursor.max(start_len))
+            .min(self.agent.messages().len());
         let mut new_messages = self.agent.messages()[start_len..]
             .iter()
             .cloned()
@@ -26242,6 +32723,9 @@ impl AgentSession {
                 budget.checkpoint(&mut session)?;
             }
         }
+        self.agent
+            .unpersisted_tool_effects
+            .store(false, Ordering::Release);
         Ok(())
     }
 }

@@ -236,10 +236,25 @@ pub(super) async fn load(
             super::mcp::mount(agent.session_mut(), mcp_state);
         }
         state.mcp = mcp_state;
+        super::planning::restore(&mut state, cx)
+            .await
+            .map_err(|error| {
+                HistoryError::internal(format!("Cannot restore session planning state: {error}"))
+            })?;
+        super::planning::initialize_launch(&mut state, options, cx)
+            .await
+            .map_err(|error| {
+                HistoryError::invalid(format!("Cannot initialize session planning: {error}"))
+            })?;
         super::boot_acp_extensions(&mut state, options)
             .await
             .map_err(|error| {
                 HistoryError::internal(format!("Cannot load ACP extensions: {error}"))
+            })?;
+        super::planning::initialize_models(&mut state, cx)
+            .await
+            .map_err(|error| {
+                HistoryError::invalid(format!("Cannot select session planning model: {error}"))
             })?;
         super::arm_acp_prewalk(&mut state, options)
             .await
@@ -314,7 +329,7 @@ pub(super) async fn fork(
     let servers = super::mcp::parse_servers(params, &cwd, options.launch.no_mcp)
         .map_err(HistoryError::invalid)?
         .unwrap_or_default();
-    if out.prompt_is_active(id)
+    if out.session_is_busy(id)
         || out.shared.files.has_write(id)
         || out.shared.terminals.has_unsettled(id)
     {
@@ -447,6 +462,9 @@ pub(super) async fn fork(
     let (mut candidate, save_enabled) =
         super::new_acp_session(options.session_dir.as_ref(), &options.config, &cwd);
     candidate.init_from_fork_plan(plan);
+    crate::plan::inherit_fork_checkpoint(&mut candidate, &source.header.id).map_err(|error| {
+        HistoryError::invalid(format!("Cannot inherit fork planning state: {error}"))
+    })?;
     // A new session receives exactly the request's workspace authority. ACP
     // does not currently offer additional roots, even if a terminal source did.
     candidate.set_additional_roots(&[]);
@@ -489,10 +507,25 @@ pub(super) async fn fork(
     if let (Some(agent), Some(mcp)) = (state.agent_session.as_mut(), state.mcp.as_ref()) {
         super::mcp::mount(agent.session_mut(), mcp);
     }
+    super::planning::restore(&mut state, cx)
+        .await
+        .map_err(|error| {
+            HistoryError::internal(format!("Cannot restore fork planning state: {error}"))
+        })?;
+    super::planning::initialize_launch(&mut state, &options, cx)
+        .await
+        .map_err(|error| {
+            HistoryError::invalid(format!("Cannot initialize fork planning: {error}"))
+        })?;
     super::boot_acp_extensions(&mut state, &options)
         .await
         .map_err(|error| {
             HistoryError::internal(format!("Cannot load fork ACP extensions: {error}"))
+        })?;
+    super::planning::initialize_models(&mut state, cx)
+        .await
+        .map_err(|error| {
+            HistoryError::invalid(format!("Cannot select fork planning model: {error}"))
         })?;
     super::arm_acp_prewalk(&mut state, &options)
         .await
@@ -1194,7 +1227,11 @@ mod tests {
                 assert_eq!(plans.len(), 1);
                 assert_eq!(plans[0]["params"]["sessionId"], saved.header.id);
                 assert_eq!(plans[0]["params"]["update"], expected);
-                assert_eq!(notifications.len(), if replay { 4 } else { 1 });
+                assert_eq!(notifications.len(), if replay { 5 } else { 2 });
+                assert_eq!(
+                    notifications.last().unwrap()["params"]["update"]["sessionUpdate"],
+                    "available_commands_update"
+                );
                 assert!(
                     !serde_json::to_string(&notifications)
                         .unwrap()
@@ -1245,7 +1282,7 @@ mod tests {
             let notifications = rx.try_iter()
                 .map(|line| serde_json::from_str::<Value>(&line).unwrap())
                 .collect::<Vec<_>>();
-            assert_eq!(notifications.len(), 1, "fork restores plan without transcript replay");
+            assert_eq!(notifications.len(), 2, "fork restores plan and native commands without transcript replay");
             assert_eq!(notifications[0]["params"]["sessionId"], fork_id);
             assert_eq!(notifications[0]["params"]["update"], json!({
                 "sessionUpdate": "plan", "entries": [
@@ -1275,7 +1312,7 @@ mod tests {
             let notifications = rx.try_iter()
                 .map(|line| serde_json::from_str::<Value>(&line).unwrap())
                 .collect::<Vec<_>>();
-            assert_eq!(notifications.len(), 1);
+            assert_eq!(notifications.len(), 2);
             assert_eq!(notifications[0]["params"]["sessionId"], fork_id);
             assert_eq!(notifications[0]["params"]["update"], json!({
                 "sessionUpdate": "plan", "entries": [],
@@ -1639,7 +1676,20 @@ mod tests {
                 Some("off")
             );
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
-            assert!(rx.try_recv().is_err(), "fork does not replay old messages");
+            let updates = rx
+                .try_iter()
+                .map(|line| serde_json::from_str::<Value>(&line).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                updates.len(),
+                1,
+                "fork publishes configuration, not replayed messages"
+            );
+            assert_eq!(updates[0]["params"]["sessionId"], id);
+            assert_eq!(
+                updates[0]["params"]["update"]["sessionUpdate"],
+                "available_commands_update"
+            );
         }));
     }
 
@@ -1904,6 +1954,8 @@ mod tests {
                     agent_session: None,
                     cwd: cwd.clone(),
                     config: Arc::new(crate::config::Config::default()),
+                    plan_auto_approve: false,
+                    plan_models: crate::acp::planning::ModelRoles::default(),
                     global_dir: root.path().to_path_buf(),
                     mcp: None,
                     available_models: Vec::new(),
@@ -1979,16 +2031,18 @@ mod tests {
             }
             Box::pin(super::super::run(options, in_rx, out_tx)).await.unwrap();
             let messages = out_rx.try_iter().map(|line| serde_json::from_str::<Value>(&line).unwrap()).collect::<Vec<_>>();
-            assert_eq!(messages.len(), 6);
+            assert_eq!(messages.len(), 8);
             assert_eq!(messages[0]["result"]["agentCapabilities"]["loadSession"], true);
             assert_eq!(messages[1]["id"], 2);
             assert_eq!(messages[1]["result"]["sessions"][0]["sessionId"], saved.header.id);
             assert_eq!(messages[2]["params"]["update"]["sessionUpdate"], "user_message_chunk");
             assert_eq!(messages[3]["params"]["update"]["sessionUpdate"], "agent_message_chunk");
-            assert_eq!(messages[4]["id"], 3);
-            assert_eq!(messages[4]["result"]["configOptions"][1]["currentValue"], "off");
-            assert_eq!(messages[5]["id"], 4);
-            assert_eq!(messages[5]["result"]["resumed"], true);
+            assert_eq!(messages[4]["params"]["update"]["sessionUpdate"], "available_commands_update");
+            assert_eq!(messages[5]["id"], 3);
+            assert_eq!(messages[5]["result"]["configOptions"][1]["currentValue"], "off");
+            assert_eq!(messages[6]["params"]["update"]["sessionUpdate"], "available_commands_update");
+            assert_eq!(messages[7]["id"], 4);
+            assert_eq!(messages[7]["result"]["resumed"], true);
             assert!(messages.iter().all(|message| message["method"] != "session/request_permission"));
             assert_eq!(std::fs::read(saved.path.as_ref().unwrap()).unwrap(), before);
         });
@@ -2483,7 +2537,7 @@ mod tests {
                 .try_iter()
                 .map(|line| serde_json::from_str::<Value>(&line).unwrap())
                 .collect::<Vec<_>>();
-            assert_eq!(lines.len(), 3);
+            assert_eq!(lines.len(), 4);
             assert_eq!(
                 lines[0]["params"]["update"]["sessionUpdate"],
                 "user_message_chunk"
@@ -2492,7 +2546,11 @@ mod tests {
                 lines[1]["params"]["update"]["sessionUpdate"],
                 "agent_message_chunk"
             );
-            assert_eq!(lines[2]["id"], 7);
+            assert_eq!(
+                lines[2]["params"]["update"]["sessionUpdate"],
+                "available_commands_update"
+            );
+            assert_eq!(lines[3]["id"], 7);
             let first = sessions
                 .lock(&cx)
                 .await
@@ -2503,7 +2561,15 @@ mod tests {
             load(&params, &options, &client, &sessions, &cx, &tx, false)
                 .await
                 .unwrap();
-            assert!(rx.try_recv().is_err());
+            let resume_updates = rx
+                .try_iter()
+                .map(|line| serde_json::from_str::<Value>(&line).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(resume_updates.len(), 1);
+            assert_eq!(
+                resume_updates[0]["params"]["update"]["sessionUpdate"],
+                "available_commands_update"
+            );
             let second = sessions
                 .lock(&cx)
                 .await

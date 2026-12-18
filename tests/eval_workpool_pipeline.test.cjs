@@ -17,6 +17,7 @@ function fixture(settings = {}) {
     const pool = {
         id: null,
         concurrency: settings.concurrency ?? 2,
+        maxBatchSize: settings.maxBatchSize ?? 1,
         async push(tasks) {
             state.events.push('push');
             assert.equal(sealed, false);
@@ -110,6 +111,42 @@ test('streams bounded async inputs and reduces out-of-order full native results'
     assert.deepEqual(f.state.options, {agent: 'reviewer', concurrency: 2});
 });
 
+test('grouped admission fills bounded worker batches without exceeding the item limit', async () => {
+    for (const [concurrency,maxBatchSize,maxItems,count,window] of [
+        [1,4,32,12,4], [2,3,32,13,6], [8,8,7,7,7], [8,8,32,32,32],
+    ]) {
+        const f = fixture({concurrency,maxBatchSize});
+        let pulled = 0;
+        async function* inputs() {
+            for (let index=0; index<count; index++) {
+                assert.ok(pulled-f.state.reduced<window,'input demand must stay inside the grouped window');
+                pulled++;
+                yield `file-${index}`;
+            }
+        }
+        const result = await f.run(inputs(),mapper,reduction(f),[],{maxItems});
+        assert.equal(f.state.highWater,window);
+        assert.equal(result.completed,count);
+        assert.equal(result.status,'completed');
+        assert.deepEqual(plain(result.cursor.itemIds),Array.from({length:count},(_,i)=>i+1));
+        assert.equal(f.state.factoryCalls,1);
+        assert.equal(f.state.closeCalls,0);
+    }
+});
+
+test('invalid native grouped limits fail before pulling or admitting an input', async () => {
+    for (const value of [0,9,true,1.5,undefined]) {
+        const f = fixture();
+        f.pool.maxBatchSize=value;
+        let pulled=0;
+        function* inputs() { pulled++; yield 'unadmitted'; }
+        const error=await f.run(inputs(),mapper,reduction(f),[]).catch(error=>error);
+        assert.match(error.cause.message,/EVAL_PIPELINE_PROTOCOL/);
+        assert.equal(pulled,0);
+        assert.equal(f.state.tasks.length,0);
+    }
+});
+
 test('empty input creates no native pool, finish request or child', async () => {
     const f = fixture();
     const initial = {count: 0};
@@ -173,6 +210,37 @@ test('carrier failure cannot become success just because all items have results'
     const error = await f.run(['a'], mapper, reduction(f), []).catch(error => error);
     assert.match(error.cause.message, /POOL_FAILED/);
     assert.equal(error.progress.completed, 1);
+});
+
+test('early reductions wait for physical completion and preserve a later carrier failure', async () => {
+    for (const carrierFailure of [false,true]) {
+        const f = fixture({maxBatchSize:4,carrierFailure});
+        const drain = f.pool.drain.bind(f.pool);
+        f.pool.drain = async options => {
+            const page = await drain(options);
+            if (page.items.length) {
+                page.items[0].result.details.workerBatch = {yielded:true};
+                return {...page,done:false,status:'draining'};
+            }
+            assert.equal(f.state.reduced,1,'reduce before physical completion');
+            return page;
+        };
+        const value = await f.run(['ready'],mapper,reduction(f),[],{
+            pool:{maxBatchSize:4,yieldResults:true},
+        }).catch(error=>error);
+        assert.equal(f.state.drains.length,2,'all yielded items still owe a terminal carrier result');
+        assert.equal(f.state.reduced,1,'terminal polling must not reduce an item again');
+        assert.deepEqual(f.state.options,{maxBatchSize:4,yieldResults:true});
+        if (carrierFailure) {
+            assert.match(value.cause.message,/POOL_FAILED/);
+            assert.equal(value.progress.completed,1);
+            assert.deepEqual(plain(value.cursor.itemIds),[1]);
+        } else {
+            assert.equal(value.status,'completed');
+            assert.equal(value.completed,1);
+            assert.equal(f.state.closeCalls,0);
+        }
+    }
 });
 
 test('exact source capacity succeeds after bounded lookahead', async () => {

@@ -88,9 +88,7 @@ impl Request {
 
     fn deadline(&self, tool: &SubagentTool) -> Result<Deadline> {
         match self {
-            Self::Delegation(request) => {
-                Deadline::for_request(tool.timeout, request.timeout_seconds)
-            }
+            Self::Delegation(request) => tool.request_deadline(request.timeout_seconds),
             Self::Workflow(plan) => plan.deadline(tool),
         }
     }
@@ -164,7 +162,23 @@ pub(super) async fn resolve_session(
     owner: &AgentCx,
     deadline: Deadline,
 ) -> Result<String> {
-    let mut pending = Box::pin(owner.with_current(scope.session_id()));
+    resolve_session_future(scope.session_id(), owner, deadline).await
+}
+
+pub(super) async fn resolve_invocation_session(
+    scope: &crate::jobs::JobSessionScope,
+    owner: &AgentCx,
+    deadline: Deadline,
+) -> Result<String> {
+    resolve_session_future(scope.invocation_session_id(), owner, deadline).await
+}
+
+async fn resolve_session_future(
+    lookup: impl std::future::Future<Output = Result<String>>,
+    owner: &AgentCx,
+    deadline: Deadline,
+) -> Result<String> {
+    let mut pending = Box::pin(owner.with_current(lookup));
     loop {
         owner.checkpoint().map_err(|_| {
             Error::tool(
@@ -243,9 +257,11 @@ pub(super) async fn start(
     // Sample now BEFORE remaining(): this bound may shorten by the sampling
     // interval, never extend the delegation's monotonic deadline.
     let job_deadline = std::time::Instant::now() + deadline.remaining();
-    let session_id = resolve_session(&tool.job_session_scope, &owner, deadline).await?;
+    let session_id = resolve_invocation_session(&tool.job_session_scope, &owner, deadline).await?;
     let admission = crate::jobs::admit_owned_task(&session_id)?.with_deadline(job_deadline);
-    let prepared = request.prepare(tool, deadline)?;
+    let mut invocation_tool = tool.clone();
+    invocation_tool.workspace_privacy = Some(privacy.clone());
+    let prepared = request.prepare(&invocation_tool, deadline)?;
     let mode = prepared.mode();
     if resolve_session(&tool.job_session_scope, &owner, deadline).await? != session_id {
         return Err(Error::tool(
@@ -264,21 +280,29 @@ pub(super) async fn start(
     let artifacts = tool.global_dir.join("tool-output-artifacts");
     let progress_privacy = (mode == "workflow").then(|| privacy.clone());
     let (publish, progress) = futures::channel::oneshot::channel();
-    let job = crate::jobs::spawn_owned_task(
+    let launch = crate::jobs::spawn_owned_task_async(
         admission,
         &format!("subagent {mode}"),
-        owner,
+        owner.clone(),
         timeout,
         Some(&artifacts),
         privacy,
         prepared.run(structured_results, progress),
-    )?;
-    if let Some(privacy) = progress_privacy {
-        // No await after job publication. If cancellation already retired the
-        // receiver, the existing job ID still identifies its terminal outcome;
-        // never submit the graph again to obtain another acknowledgment.
-        let _ = publish.send(workflow::Progress::new(session_id, job.id.clone(), privacy));
+    )
+    .await?;
+    if resolve_session(&tool.job_session_scope, &owner, deadline).await? != session_id {
+        return Err(Error::tool(
+            "subagent",
+            "PI_SUBAGENT_SESSION_CHANGED: owner changed before background acknowledgment",
+        ));
     }
+    let job = launch.snapshot()?;
+    if let Some(privacy) = progress_privacy {
+        // Install progress before native execution is released. There is no
+        // await between this handoff, job publication and acknowledgment.
+        let _ = publish.send(workflow::Progress::new(session_id, job.id, privacy));
+    }
+    let job = launch.publish()?;
     let progress_notice = if mode == "workflow" {
         " Settled-wave progress is in job.result.details.partialResult; cancellation or timeout preserves the last screened checkpoint. Pending nodes there have unresolved outcomes, not guaranteed absence of side effects."
     } else {
@@ -610,6 +634,63 @@ mod tests {
             assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2); // ubs:ignore[rust.panic.assert-macros] -- Ownership must be checked both before and after preparation.
             assert!(crate::jobs::list(&owner).unwrap().is_empty()); // ubs:ignore[rust.panic.assert-macros,rust.ownership.unwrap-expect] -- Session replacement must not publish a ghost job.
             assert!(!root.path().join("launched").exists()); // ubs:ignore[rust.panic.assert-macros] -- Rejected ownership must prevent real child launch.
+        }
+
+        #[test]
+        fn session_switch_after_native_admission_starts_no_background_child() {
+            let _guard = crate::jobs::process_test_guard();
+            let (root, mut tool, owner) = fixture("touch launched");
+            let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let observed = count.clone();
+            let original = owner.clone();
+            let scope = crate::jobs::JobSessionScope::fixed(&owner);
+            scope.bind(std::sync::Arc::new(move || {
+                let id = if observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                    original.clone()
+                } else {
+                    "replacement-owner".to_string()
+                };
+                Box::pin(async move { Some(id) })
+            }));
+            tool.bind_job_session_scope(scope);
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .build()
+                .expect("background admission runtime");
+            let result = runtime.block_on(tool.execute("switch-after-admission", request(), None));
+            runtime
+                .block_on(crate::jobs::kill_session(&owner))
+                .expect("retire test session");
+            let error = result.expect_err("replacement owner cannot acknowledge native admission");
+            assert!(error.to_string().contains("PI_SUBAGENT_SESSION_CHANGED"));
+            assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3);
+            assert!(
+                crate::jobs::list(&owner)
+                    .expect("original owner jobs")
+                    .is_empty()
+            );
+            assert!(crate::jobs::take_completion_notices(&owner).is_empty());
+            assert!(!root.path().join("launched").exists());
+        }
+
+        #[test]
+        fn a_pending_hub_owner_lookup_uses_the_original_delegation_deadline() {
+            let _guard = crate::jobs::process_test_guard();
+            let (root, mut tool, session_id) = fixture("touch launched");
+            tool = tool.with_timeout(Duration::from_millis(50));
+            let scope = crate::jobs::JobSessionScope::fixed(&session_id);
+            scope.bind(std::sync::Arc::new(|| {
+                Box::pin(futures::future::pending::<Option<String>>())
+            }));
+            tool.bind_job_session_scope(scope);
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .build()
+                .expect("bounded scope runtime");
+            let error = runtime
+                .block_on(tool.execute("bounded-lookup", request(), None))
+                .expect_err("a pending scope cannot renew the delegation budget");
+            assert!(error.to_string().contains("PI_SUBAGENT_TIMEOUT"));
+            assert!(crate::jobs::list(&session_id).unwrap().is_empty());
+            assert!(!root.path().join("launched").exists());
         }
 
         #[test]

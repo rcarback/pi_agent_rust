@@ -10,7 +10,7 @@ use regex::Regex;
 use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
@@ -347,10 +347,34 @@ impl ModelEntry {
         provider_is_deepseek || base_is_deepseek
     }
 
+    /// Whether Morse advertises always-on reasoning without configurable effort.
+    ///
+    /// Keep this distinct from providers that disable OpenAI-style effort while
+    /// using another reasoning dialect. The complete null map is the generated
+    /// catalog's explicit absence of selectable effort levels.
+    pub fn has_fixed_reasoning(&self) -> bool {
+        canonical_provider_id(&self.model.provider) == Some("morse")
+            && self.model.reasoning
+            && self.compat.as_ref().is_some_and(|compat| {
+                compat.supports_reasoning_effort == Some(false)
+                    && compat.reasoning_required == Some(true)
+                    && compat.thinking_level_map.as_ref().is_some_and(|map| {
+                        map.len() == 7
+                            && ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+                                .into_iter()
+                                .all(|level| matches!(map.get(level), Some(None)))
+                    })
+            })
+    }
+
     /// Return the thinking levels that should be exposed for this model.
+    /// Fixed reasoning models have no selectable effort levels.
     pub fn available_thinking_levels(&self) -> Vec<crate::model::ThinkingLevel> {
         use crate::model::ThinkingLevel;
 
+        if self.has_fixed_reasoning() {
+            return Vec::new();
+        }
         if !self.model.reasoning {
             return vec![ThinkingLevel::Off];
         }
@@ -387,7 +411,9 @@ impl ModelEntry {
 
     /// Clamp a requested thinking level to the model's capabilities.
     ///
-    /// Non-reasoning models always return `Off`. Models without max support
+    /// Non-reasoning models always return `Off`. Fixed reasoning models also
+    /// use `Off` internally to request no effort parameter, without disabling
+    /// their mandatory reasoning. Models without max support
     /// downgrade `Max` to `XHigh` (or `High` if xhigh is also unsupported);
     /// models without xhigh support downgrade `XHigh` to `High`. Explicit
     /// null mappings remove unsupported tiers. An advertised alias to a stable
@@ -754,6 +780,8 @@ pub(crate) struct PersistedFetchedProvider {
 #[serde(deny_unknown_fields)]
 pub(crate) struct PersistedFetchedModel {
     pub(crate) id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) capabilities: Option<FetchedModelCapabilities>,
     #[serde(
         default,
         rename = "reasoningLevels",
@@ -778,6 +806,22 @@ pub(crate) struct PersistedFetchedModel {
         skip_serializing_if = "Option::is_none"
     )]
     pub(crate) service_tiers: Option<Vec<ServiceTier>>,
+}
+
+/// Provider-advertised model capabilities, without any routing or credentials.
+/// Missing fields retain bundled metadata and defaults, subject to advertised
+/// limits that may require a smaller output budget.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct FetchedModelCapabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) input: Option<Vec<InputType>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) context_window: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) supports_tools: Option<bool>,
 }
 
 fn deserialize_fetched_providers<'de, D>(
@@ -886,7 +930,7 @@ where
     deserializer.deserialize_seq(ModelsVisitor)
 }
 
-/// Effective provider settings used by OpenAI-compatible model discovery.
+/// Effective provider settings used by live model discovery.
 ///
 /// This mirrors the provider-level merge performed for normal inference so a
 /// `models.json` endpoint, credential, header, or auth-header override cannot
@@ -900,8 +944,42 @@ pub(crate) struct ModelCatalogProviderConfig {
     pub(crate) auth_header: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum NativeModelCatalog {
+    Anthropic,
+    Gemini,
+}
+
+impl NativeModelCatalog {
+    pub(crate) fn for_route(provider: &str, api: &str) -> Option<Self> {
+        match (canonical_provider_id(provider)?, api) {
+            ("anthropic", "anthropic-messages") => Some(Self::Anthropic),
+            ("google", "google-generative-ai") => Some(Self::Gemini),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn key_header(self) -> &'static str {
+        match self {
+            Self::Anthropic => "x-api-key",
+            Self::Gemini => "x-goog-api-key",
+        }
+    }
+}
+
+impl ModelCatalogProviderConfig {
+    pub(crate) fn needs_catalog_credential(&self, native: Option<NativeModelCatalog>) -> bool {
+        (self.auth_header || native.is_some())
+            && !has_complete_catalog_header(&self.headers, "authorization")
+            && !native.is_some_and(|protocol| {
+                has_complete_catalog_header(&self.headers, protocol.key_header())
+            })
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct PreparedModelCatalogProviderConfig {
+    native: Option<NativeModelCatalog>,
     route: ModelCatalogProviderConfig,
     fallback_api_key: Option<String>,
     deferred_headers: HashMap<String, String>,
@@ -910,7 +988,7 @@ pub(crate) struct PreparedModelCatalogProviderConfig {
 
 impl PreparedModelCatalogProviderConfig {
     pub(crate) fn requires_runtime_api_key(&self) -> bool {
-        self.route.auth_header && !has_complete_custom_authorization_header(&self.route.headers)
+        self.route.needs_catalog_credential(self.native)
     }
 
     pub(crate) fn into_route(
@@ -1531,6 +1609,119 @@ fn legacy_generated_models() -> &'static [LegacyGeneratedModel] {
         .as_slice()
 }
 
+/// Built-in model pricing lookup (USD per million tokens) from Pi's embedded catalog.
+///
+/// Prefers an exact `(provider, id)` entry with non-zero pricing, then falls back
+/// to the canonical provider's entry for `id` (skipping zero-cost subscription
+/// aliases such as `github-copilot`). Performs no network I/O.
+pub(crate) fn builtin_model_cost(provider: Option<&str>, model_id: &str) -> Option<ModelCost> {
+    static BUILTIN_COST_INDEX: OnceLock<(
+        HashMap<(String, String), ModelCost>,
+        HashMap<String, (u8, ModelCost)>,
+    )> = OnceLock::new();
+
+    let (by_provider_id, by_id) = BUILTIN_COST_INDEX.get_or_init(|| {
+        let mut by_provider_id: HashMap<(String, String), ModelCost> = HashMap::new();
+        let mut by_id: HashMap<String, (u8, ModelCost)> = HashMap::new();
+
+        let mut insert_entry = |prov: &str, id: &str, cost: ModelCost| {
+            if cost.input <= 0.0 && cost.output <= 0.0 {
+                return;
+            }
+            let prov_lower = prov.trim().to_ascii_lowercase();
+            let id_lower = id.trim().to_ascii_lowercase();
+            if prov_lower.is_empty() || id_lower.is_empty() {
+                return;
+            }
+            by_provider_id
+                .entry((prov_lower.clone(), id_lower.clone()))
+                .or_insert_with(|| cost.clone());
+            let is_canonical = (id_lower.starts_with("claude") && prov_lower == "anthropic")
+                || ((id_lower.starts_with("gpt-")
+                    || id_lower.starts_with("o1")
+                    || id_lower.starts_with("o3")
+                    || id_lower.starts_with("o4"))
+                    && prov_lower == "openai")
+                || (id_lower.starts_with("gemini") && prov_lower == "google")
+                || (id_lower.starts_with("command") && prov_lower == "cohere")
+                || (id_lower.starts_with("grok") && prov_lower == "xai")
+                || (id_lower.starts_with("deepseek") && prov_lower == "deepseek");
+            let priority = u8::from(!is_canonical);
+            match by_id.get(&id_lower) {
+                Some((existing_prio, _)) if *existing_prio <= priority => {}
+                _ => {
+                    by_id.insert(id_lower, (priority, cost));
+                }
+            }
+        };
+
+        for legacy in legacy_generated_models() {
+            if let Some(cost) = legacy.cost.clone() {
+                insert_entry(&legacy.provider, &legacy.id, cost);
+            }
+        }
+
+        // Seeded post-snapshot built-in models with explicit list pricing.
+        for (prov, id, input, output, cache_read, cache_write) in [
+            ("openai", "gpt-5.6", 5.0, 30.0, 0.5, 6.25),
+            ("openai", "gpt-5.6-sol", 5.0, 30.0, 0.5, 6.25),
+            ("openai-codex", "gpt-5.6-sol", 5.0, 30.0, 0.5, 0.0),
+            ("openai", "gpt-5.6-terra", 2.0, 12.0, 0.2, 2.5),
+            ("openai-codex", "gpt-5.6-terra", 2.0, 12.0, 0.2, 0.0),
+            ("openai", "gpt-5.6-luna", 0.2, 1.2, 0.02, 0.25),
+            ("openai-codex", "gpt-5.6-luna", 0.2, 1.2, 0.02, 0.0),
+            ("openai", "gpt-audio-1.5", 2.5, 10.0, 0.0, 0.0),
+        ] {
+            insert_entry(
+                prov,
+                id,
+                ModelCost {
+                    input,
+                    output,
+                    cache_read,
+                    cache_write,
+                    audio: None,
+                },
+            );
+        }
+
+        (by_provider_id, by_id)
+    });
+
+    let raw_id = model_id.trim();
+    if raw_id.is_empty() {
+        return None;
+    }
+    let id_lower = raw_id.to_ascii_lowercase();
+    let stripped_id = id_lower
+        .rsplit_once('/')
+        .map_or(id_lower.as_str(), |(_, tail)| tail);
+
+    if let Some(prov) = provider.map(str::trim).filter(|p| !p.is_empty()) {
+        let prov_lower = canonical_provider_id(prov)
+            .unwrap_or(prov)
+            .to_ascii_lowercase();
+        if let Some(cost) = by_provider_id.get(&(prov_lower.clone(), id_lower.clone())) {
+            return Some(cost.clone());
+        }
+        if stripped_id != id_lower
+            && let Some(cost) = by_provider_id.get(&(prov_lower, stripped_id.to_string()))
+        {
+            return Some(cost.clone());
+        }
+    }
+
+    if let Some((_, cost)) = by_id.get(&id_lower) {
+        return Some(cost.clone());
+    }
+    if stripped_id != id_lower
+        && let Some((_, cost)) = by_id.get(stripped_id)
+    {
+        return Some(cost.clone());
+    }
+    None
+}
+
 fn parse_upstream_provider_model_ids() -> HashMap<String, Vec<String>> {
     let parsed: HashMap<String, Vec<String>> =
         match serde_json::from_str(&crate::embedded_assets::provider_upstream_model_ids_json()) {
@@ -1788,6 +1979,9 @@ pub fn resolve_model_key(
     auth: &crate::auth::AuthStorage,
     entry: &ModelEntry,
 ) -> crate::error::Result<Option<String>> {
+    if model_has_gitlab_header_auth(entry)? {
+        return Ok(None);
+    }
     let resolved = auth
         .resolve_api_key_status(&entry.model.provider, cli_api_key)
         .into_result(&entry.model.provider)?;
@@ -1804,6 +1998,9 @@ pub(crate) fn resolve_model_key_after_rate_limit(
     failed_provider: &str,
     failed_key: &str,
 ) -> crate::error::Result<Option<String>> {
+    if model_has_gitlab_header_auth(entry)? {
+        return Ok(None);
+    }
     if !crate::provider_metadata::provider_ids_match(&entry.model.provider, failed_provider) {
         return resolve_model_key(cli_api_key, auth, entry);
     }
@@ -1813,29 +2010,92 @@ pub(crate) fn resolve_model_key_after_rate_limit(
     Ok(normalize_api_key_opt(resolved).or_else(|| normalize_api_key_opt(entry.api_key.clone())))
 }
 
-pub fn model_requires_configured_credential(entry: &ModelEntry) -> bool {
-    let provider = entry.model.provider.as_str();
-    let canonical_provider = canonical_provider_id(provider).unwrap_or(provider);
+/// These adapters resolve structured credentials at request time. Being admitted
+/// without a catalog key does not establish that their credential chain will succeed.
+pub(crate) fn model_uses_request_time_credentials(entry: &ModelEntry) -> bool {
+    matches!(
+        canonical_provider_id(&entry.model.provider),
+        Some("amazon-bedrock" | "sap-ai-core")
+    )
+}
 
-    // These native adapters resolve structured credentials at request time. Requiring a generic
-    // `api_key` here would either reject valid AWS/SAP credential chains before the provider can
-    // consume them or tempt callers to flatten one component into a bogus bearer token.
-    if matches!(canonical_provider, "amazon-bedrock" | "sap-ai-core") {
+/// GitLab can use a complete Authorization header instead of a fallback key.
+/// Inspect the same borrowed layers used by the native adapter. Blank overrides
+/// retain the lower layer; conflicting aliases have no safe precedence.
+fn model_has_gitlab_header_auth(entry: &ModelEntry) -> crate::error::Result<bool> {
+    if canonical_provider_id(&entry.model.provider) != Some("gitlab") {
+        return Ok(false);
+    }
+    let compatibility = entry
+        .compat
+        .as_ref()
+        .and_then(|compat| compat.custom_headers.as_ref());
+    let mut effective: Option<&str> = None;
+    for headers in compatibility
+        .into_iter()
+        .chain(std::iter::once(&entry.headers))
+    {
+        let mut selected: Option<&str> = None;
+        for (name, value) in headers {
+            if !name.eq_ignore_ascii_case("authorization") || value.trim().is_empty() {
+                continue;
+            }
+            if selected.is_some_and(|previous| previous != value.as_str()) {
+                return Err(Error::config(
+                    "Conflicting values for case-insensitive request header \"authorization\"",
+                ));
+            }
+            selected = Some(value);
+        }
+        if selected.is_some() {
+            effective = selected;
+        }
+    }
+    let Some(value) = effective else {
+        return Ok(false);
+    };
+    // Bound the validator's owned copy; complete request admission also
+    // accounts for all other effective headers and generated defaults.
+    if "authorization".len().saturating_add(value.len()) > 64 * 1024 {
+        return Err(Error::config(
+            "GitLab Authorization header exceeds the byte limit",
+        ));
+    }
+    // Reuse the client's exact field-value validation without sending a request.
+    let client = crate::http::client::Client::new();
+    let _validated = client
+        .post("https://gitlab.invalid/")
+        .try_header("authorization", value)
+        .map_err(|_| Error::config("Invalid GitLab Authorization header"))?;
+    Ok(true)
+}
+
+pub fn model_requires_configured_credential(entry: &ModelEntry) -> bool {
+    if model_uses_request_time_credentials(entry)
+        || matches!(model_has_gitlab_header_auth(entry), Ok(true))
+    {
         return false;
     }
 
     entry.auth_header
-        || crate::provider_metadata::provider_metadata(provider)
+        || crate::provider_metadata::provider_metadata(&entry.model.provider)
             .is_some_and(|meta| !meta.auth_env_keys.is_empty())
         || entry.oauth_config.is_some()
 }
 
+pub(crate) fn model_has_resolved_key(entry: &ModelEntry) -> bool {
+    entry
+        .api_key
+        .as_ref()
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
 pub(crate) fn model_entry_is_ready(entry: &ModelEntry) -> bool {
-    !model_requires_configured_credential(entry)
-        || entry
-            .api_key
-            .as_ref()
-            .is_some_and(|value| !value.trim().is_empty())
+    match model_has_gitlab_header_auth(entry) {
+        Ok(true) => true,
+        Ok(false) => !model_requires_configured_credential(entry) || model_has_resolved_key(entry),
+        Err(_) => false,
+    }
 }
 
 pub(crate) fn refresh_entries_stored_credentials(
@@ -1846,6 +2106,10 @@ pub(crate) fn refresh_entries_stored_credentials(
     let mut prev_cache: HashMap<String, Option<String>> = HashMap::new();
     let mut next_cache: HashMap<String, Option<String>> = HashMap::new();
     for entry in entries {
+        if !matches!(model_has_gitlab_header_auth(entry), Ok(false)) {
+            entry.api_key = None;
+            continue;
+        }
         let provider = entry.model.provider.clone();
         let canonical = canonical_provider_key(&provider);
         let prev_resolved = prev_cache
@@ -1968,8 +2232,14 @@ impl ModelRegistry {
         // provider once so built-in, fetched, and hand-authored entries cannot
         // observe different credentials during one registry load.
         let credential_snapshot = RefCell::new(HashMap::<String, Option<String>>::new());
+        // Resolve GitLab credentials after final configured headers establish
+        // whether a fallback key will be used. Skipped lookups are not cached.
+        let gitlab_credentials_ready = Cell::new(false);
         let stable_resolve_api_key = |provider: &str| {
             let key = canonical_provider_key(provider);
+            if key == "gitlab" && !gitlab_credentials_ready.get() {
+                return None;
+            }
             let cached = credential_snapshot.borrow().get(&key).cloned();
             if let Some(value) = cached {
                 return value;
@@ -2045,13 +2315,29 @@ impl ModelRegistry {
                 // User-authored models.json is intentionally applied last so
                 // every manual provider/model override keeps final authority
                 // over the generated catalog.
+                gitlab_credentials_ready.set(true);
                 apply_custom_models_with_provider_headers(
                     &stable_resolve_api_key,
                     &mut models,
                     &config,
                     path.parent(),
                     manual_provider_headers.as_ref(),
+                    false,
                 );
+            }
+        }
+
+        gitlab_credentials_ready.set(true);
+        for entry in &mut models {
+            if canonical_provider_id(&entry.model.provider) == Some("gitlab") {
+                match model_has_gitlab_header_auth(entry) {
+                    Ok(false) if entry.api_key.is_none() => {
+                        entry.api_key =
+                            normalize_api_key_opt(stable_resolve_api_key(&entry.model.provider));
+                    }
+                    Ok(true) | Err(_) => entry.api_key = None,
+                    Ok(false) => {}
+                }
             }
         }
 
@@ -2237,6 +2523,38 @@ impl ModelRegistry {
 
     /// Admit a supplied catalog without replacing existing routes or metadata.
     /// Declared provider IDs stay distinct even when they are built-in aliases.
+    pub(crate) fn has_missing_entries(&self, entries: &[ModelEntry]) -> bool {
+        if entries.is_empty() {
+            return false;
+        }
+        let key = |entry: &ModelEntry| {
+            (
+                entry.model.provider.trim().to_ascii_lowercase(),
+                entry.model.id.trim().to_ascii_lowercase(),
+            )
+        };
+        let present: HashSet<_> = self.models.iter().map(key).collect();
+        let live_providers: Option<HashSet<_>> =
+            (!self.extension_provider_names.is_empty()).then(|| {
+                self.models
+                    .iter()
+                    .map(|entry| extension_provider_key(&entry.model.provider))
+                    .collect()
+            });
+        entries.iter().any(|entry| {
+            if let Some(live_providers) = &live_providers {
+                let provider = extension_provider_key(&entry.model.provider);
+                if self.extension_provider_names.contains(&provider)
+                    && !self.active_extension_provider_names.contains(&provider)
+                    && !live_providers.contains(&provider)
+                {
+                    return false;
+                }
+            }
+            !present.contains(&key(entry))
+        })
+    }
+
     pub(crate) fn merge_missing_entries(&mut self, entries: Vec<ModelEntry>) {
         let key = |entry: &ModelEntry| {
             (
@@ -3881,7 +4199,7 @@ fn apply_fetched_models(
         })
         .collect::<HashMap<_, _>>();
 
-    apply_custom_models(auth, models, &config, base_dir);
+    apply_custom_models_with_provider_headers(auth, models, &config, base_dir, None, true);
 
     for entry in models
         .iter_mut()
@@ -3892,6 +4210,33 @@ fn apply_fetched_models(
             entry.clone_from(existing);
         }
         if let Some(discovered) = advertised.get(&key) {
+            if let Some(input) = &discovered.input {
+                let input_types = parse_input_types(input);
+                if !input_types.is_empty() {
+                    entry.model.input = input_types;
+                }
+            }
+            if let Some(context_window) = discovered.context_window {
+                entry.model.context_window = context_window;
+            }
+            if let Some(max_tokens) = discovered.max_tokens {
+                entry.model.max_tokens = max_tokens;
+            }
+            if discovered.context_window.is_some() || discovered.max_tokens.is_some() {
+                // A smaller advertised context also constrains an inherited
+                // output default. Manual overrides are applied afterward.
+                entry.model.max_tokens = entry.model.max_tokens.min(entry.model.context_window);
+            }
+            if let Some(supports_tools) = discovered
+                .compat
+                .as_ref()
+                .and_then(|compat| compat.supports_tools)
+            {
+                entry
+                    .compat
+                    .get_or_insert_with(CompatConfig::default)
+                    .supports_tools = Some(supports_tools);
+            }
             if let Some(tiers) = &discovered.service_tiers {
                 entry
                     .compat
@@ -3904,7 +4249,11 @@ fn apply_fetched_models(
             if let Some(levels) = &discovered.thinking_level_map {
                 let compat = entry.compat.get_or_insert_with(CompatConfig::default);
                 compat.thinking_level_map = Some(levels.clone());
-                compat.supports_reasoning_effort = Some(true);
+                compat.supports_reasoning_effort = discovered
+                    .compat
+                    .as_ref()
+                    .and_then(|metadata| metadata.supports_reasoning_effort)
+                    .or(Some(true));
                 compat.reasoning_effort_map = discovered
                     .compat
                     .as_ref()
@@ -3918,13 +4267,14 @@ fn apply_fetched_models(
     }
 }
 
+#[cfg(test)]
 fn apply_custom_models(
     auth: &impl ModelCredentialResolver,
     models: &mut Vec<ModelEntry>,
     config: &ModelsConfig,
     base_dir: Option<&Path>,
 ) {
-    apply_custom_models_with_provider_headers(auth, models, config, base_dir, None);
+    apply_custom_models_with_provider_headers(auth, models, config, base_dir, None, false);
 }
 
 #[allow(clippy::too_many_lines)]
@@ -3934,6 +4284,7 @@ fn apply_custom_models_with_provider_headers(
     config: &ModelsConfig,
     base_dir: Option<&Path>,
     provider_headers_snapshot: Option<&ProviderHeadersSnapshot>,
+    defer_gitlab_credentials: bool,
 ) {
     for (provider_id, provider_cfg) in &config.providers {
         let provider_id_str = provider_id.as_str();
@@ -3953,8 +4304,13 @@ fn apply_custom_models_with_provider_headers(
                 || candidate_canonical.eq_ignore_ascii_case(provider_id_str)
                 || candidate_canonical.eq_ignore_ascii_case(canonical_provider)
         };
-        let managed_key = normalize_api_key_opt(auth.resolve_api_key(canonical_provider, None));
-        let configured_key = if managed_key.is_none() {
+        // GitLab resolves its fallback after final model header overrides.
+        let managed_key = if canonical_provider == "gitlab" {
+            None
+        } else {
+            normalize_api_key_opt(auth.resolve_api_key(canonical_provider, None))
+        };
+        let configured_key = if canonical_provider != "gitlab" && managed_key.is_none() {
             provider_cfg
                 .api_key
                 .as_deref()
@@ -4019,8 +4375,19 @@ fn apply_custom_models_with_provider_headers(
                 if provider_cfg.compat.is_some() {
                     // Field by field, as `modelOverrides` does: an unrelated
                     // provider setting must not erase discovered reasoning tiers.
+                    let replace_fixed_reasoning = entry.has_fixed_reasoning()
+                        && provider_cfg.compat.as_ref().is_some_and(|compat| {
+                            compat.thinking_level_map.is_some()
+                                && compat.supports_reasoning_effort.is_none()
+                        });
                     entry.compat =
                         merge_compat(entry.compat.as_ref(), provider_cfg.compat.as_ref());
+                    if replace_fixed_reasoning {
+                        entry
+                            .compat
+                            .get_or_insert_with(CompatConfig::default)
+                            .supports_reasoning_effort = Some(true);
+                    }
                 }
                 if let Some(limit) = provider_cfg.max_tool_iterations {
                     entry
@@ -4039,6 +4406,9 @@ fn apply_custom_models_with_provider_headers(
                 &provider_matches,
                 base_dir,
             );
+            if !defer_gitlab_credentials {
+                apply_gitlab_header_credentials(auth, models, provider_id, provider_cfg, base_dir);
+            }
             continue;
         }
 
@@ -4203,6 +4573,45 @@ fn apply_custom_models_with_provider_headers(
             &provider_matches,
             base_dir,
         );
+        if !defer_gitlab_credentials {
+            apply_gitlab_header_credentials(auth, models, provider_id, provider_cfg, base_dir);
+        }
+    }
+}
+
+/// Hydrate only final GitLab entries that will send an API token. A mixed
+/// catalog resolves one shared fallback for the models that need it.
+fn apply_gitlab_header_credentials(
+    auth: &impl ModelCredentialResolver,
+    models: &mut [ModelEntry],
+    provider: &str,
+    config: &ProviderConfig,
+    base_dir: Option<&Path>,
+) {
+    if canonical_provider_id(provider) != Some("gitlab") {
+        return;
+    }
+    let mut provider_key: Option<Option<String>> = None;
+    for entry in models
+        .iter_mut()
+        .filter(|entry| canonical_provider_id(&entry.model.provider) == Some("gitlab"))
+    {
+        match model_has_gitlab_header_auth(entry) {
+            Ok(false) => {
+                let key = provider_key.get_or_insert_with(|| {
+                    normalize_api_key_opt(auth.resolve_api_key("gitlab", None)).or_else(|| {
+                        config
+                            .api_key
+                            .as_deref()
+                            .and_then(|value| resolve_value_with_base(value, base_dir))
+                    })
+                });
+                if key.is_some() {
+                    entry.api_key.clone_from(key);
+                }
+            }
+            Ok(true) | Err(_) => entry.api_key = None,
+        }
     }
 }
 
@@ -4280,7 +4689,15 @@ fn apply_model_override_patches(
             provider_matches(&entry.model.provider)
                 && entry.model.id.eq_ignore_ascii_case(&model_id)
         }) {
-            apply_model_override(entry, override_cfg, base_dir);
+            apply_model_override(
+                entry,
+                override_cfg,
+                provider_cfg
+                    .compat
+                    .as_ref()
+                    .and_then(|compat| compat.supports_reasoning_effort),
+                base_dir,
+            );
         }
     }
 }
@@ -4291,8 +4708,21 @@ fn apply_model_override_patches(
 fn apply_model_override(
     entry: &mut ModelEntry,
     override_cfg: &ModelOverrideConfig,
+    provider_supports_reasoning_effort: Option<bool>,
     base_dir: Option<&Path>,
 ) {
+    let replace_fixed_reasoning = entry.has_fixed_reasoning()
+        && (override_cfg.thinking_level_map.is_some()
+            || override_cfg
+                .compat
+                .as_ref()
+                .is_some_and(|compat| compat.thinking_level_map.is_some()))
+        && override_cfg
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.supports_reasoning_effort)
+            .or(provider_supports_reasoning_effort)
+            != Some(false);
     if let Some(name) = &override_cfg.name {
         entry.model.name.clone_from(name);
     }
@@ -4349,6 +4779,12 @@ fn apply_model_override(
             .thinking_level_map
             .get_or_insert_with(HashMap::new)
             .extend(map);
+    }
+    if replace_fixed_reasoning {
+        entry
+            .compat
+            .get_or_insert_with(CompatConfig::default)
+            .supports_reasoning_effort = Some(true);
     }
     if let Some(dialect) = override_cfg.dialect {
         entry
@@ -4504,38 +4940,39 @@ fn resolve_headers_with_base(
     resolved
 }
 
-fn has_complete_custom_authorization_header(headers: &HashMap<String, String>) -> bool {
-    let mut authorization_headers = headers
+fn has_complete_catalog_header(headers: &HashMap<String, String>, header: &str) -> bool {
+    let mut matching = headers
         .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case("Authorization"));
-    let Some((_, value)) = authorization_headers.next() else {
+        .filter(|(name, _)| name.eq_ignore_ascii_case(header));
+    let Some((_, value)) = matching.next() else {
         return false;
     };
-
-    !value.trim().is_empty() && authorization_headers.next().is_none()
+    !value.trim().is_empty() && matching.next().is_none()
 }
 
 fn prepare_model_catalog_headers(
     headers: Option<&HashMap<String, String>>,
     base_dir: Option<&Path>,
+    native: Option<NativeModelCatalog>,
 ) -> (HashMap<String, String>, HashMap<String, String>) {
     let mut deferred = headers.cloned().unwrap_or_default();
-    let mut authorization_names = deferred
-        .keys()
-        .filter(|name| name.eq_ignore_ascii_case("Authorization"));
-    let Some(authorization_name) = authorization_names.next().cloned() else {
-        return (HashMap::new(), deferred);
-    };
-    if authorization_names.next().is_some() {
-        return (HashMap::new(), deferred);
+    let mut resolved = HashMap::new();
+    for auth_name in
+        std::iter::once("authorization").chain(native.map(NativeModelCatalog::key_header))
+    {
+        let mut names = deferred
+            .keys()
+            .filter(|name| name.eq_ignore_ascii_case(auth_name));
+        let Some(name) = names.next().cloned() else {
+            continue;
+        };
+        if names.next().is_none()
+            && let Some(raw) = deferred.remove(&name)
+            && let Some(value) = resolve_value_with_base(&raw, base_dir)
+        {
+            resolved.insert(name, value);
+        }
     }
-
-    let Some(unresolved_value) = deferred.remove(&authorization_name) else {
-        return (HashMap::new(), deferred);
-    };
-    let resolved = resolve_value_with_base(&unresolved_value, base_dir)
-        .map(|value| HashMap::from([(authorization_name, value)]))
-        .unwrap_or_default();
     (resolved, deferred)
 }
 
@@ -4688,6 +5125,7 @@ fn resolve_shell(cmd: &str) -> Option<String> {
     let output = if cfg!(windows) {
         std::process::Command::new("cmd")
             .args(["/C", cmd])
+            .env_remove("OSC7577_TOKEN")
             .stdin(std::process::Stdio::null())
             .output()
             .ok()?
@@ -4695,6 +5133,7 @@ fn resolve_shell(cmd: &str) -> Option<String> {
         std::process::Command::new("sh")
             .arg("-c")
             .arg(cmd)
+            .env_remove("OSC7577_TOKEN")
             .stdin(std::process::Stdio::null())
             .output()
             .ok()?
@@ -5305,8 +5744,9 @@ fn prepare_model_catalog_provider_config_from_loaded(
     let (_, api, base_url, auth_header) =
         resolved_provider_transport(configured_provider, provider_config);
     let base_dir = models_path.parent();
+    let native = NativeModelCatalog::for_route(configured_provider, &api);
     let (headers, deferred_headers) = provider_headers_snapshot.map_or_else(
-        || prepare_model_catalog_headers(provider_config.headers.as_ref(), base_dir),
+        || prepare_model_catalog_headers(provider_config.headers.as_ref(), base_dir, native),
         |snapshot| {
             (
                 snapshot
@@ -5318,6 +5758,7 @@ fn prepare_model_catalog_provider_config_from_loaded(
         },
     );
     Ok(Some(PreparedModelCatalogProviderConfig {
+        native,
         route: ModelCatalogProviderConfig {
             base_url,
             api,
@@ -5387,27 +5828,60 @@ fn load_fetched_models_config(
             return None;
         }
 
+        // The registry's max_tokens is also the default request budget. Morse
+        // reserves credit for that whole budget, so discovering a larger model
+        // limit must not silently raise the preset's existing output budget.
+        // Explicit models.json overrides are applied after this generated layer.
+        let default_output_budget = if canonical_provider_id(&provider) == Some("morse") {
+            provider_routing_defaults(&provider).map(|defaults| defaults.max_tokens)
+        } else {
+            None
+        };
         let models = fetched
             .models
             .into_iter()
-            .map(|model| ModelConfig {
-                service_tiers: model.service_tiers,
-                reasoning: model.reasoning_levels.as_ref().map(|levels| {
-                    levels
-                        .iter()
-                        .any(|level| *level != crate::model::ThinkingLevel::Off)
-                }),
-                thinking_level_map: model
+            .map(|model| {
+                let fixed_reasoning = model
                     .reasoning_levels
-                    .as_deref()
-                    .map(|levels| fetched_thinking_level_map(levels, model.reasoning_required)),
-                compat: Some(CompatConfig {
-                    reasoning_effort_map: model.reasoning_effort_map,
-                    reasoning_required: model.reasoning_required,
-                    ..CompatConfig::default()
-                }),
-                id: model.id,
-                ..ModelConfig::default()
+                    .as_ref()
+                    .is_some_and(Vec::is_empty)
+                    && model.reasoning_required == Some(true);
+                let capabilities = model.capabilities.unwrap_or_default();
+                ModelConfig {
+                    input: capabilities.input.map(|input| {
+                        input
+                            .into_iter()
+                            .map(|kind| kind.as_str().to_string())
+                            .collect()
+                    }),
+                    context_window: capabilities.context_window,
+                    max_tokens: capabilities.max_tokens.map(|limit| {
+                        default_output_budget.map_or(limit, |budget| limit.min(budget))
+                    }),
+                    service_tiers: model.service_tiers,
+                    reasoning: model.reasoning_levels.as_ref().map(|levels| {
+                        fixed_reasoning
+                            || levels
+                                .iter()
+                                .any(|level| *level != crate::model::ThinkingLevel::Off)
+                    }),
+                    thinking_level_map: model
+                        .reasoning_levels
+                        .as_deref()
+                        .map(|levels| fetched_thinking_level_map(levels, model.reasoning_required)),
+                    compat: Some(CompatConfig {
+                        supports_tools: capabilities.supports_tools,
+                        supports_reasoning_effort: model
+                            .reasoning_levels
+                            .as_ref()
+                            .map(|_| !fixed_reasoning),
+                        reasoning_effort_map: model.reasoning_effort_map,
+                        reasoning_required: model.reasoning_required,
+                        ..CompatConfig::default()
+                    }),
+                    id: model.id,
+                    ..ModelConfig::default()
+                }
             })
             .collect();
         Some((
@@ -5529,6 +6003,34 @@ pub(crate) fn validate_persisted_fetched_catalog(
             )));
         }
         for model in &fetched.models {
+            if let Some(capabilities) = &model.capabilities {
+                if let Some(input) = &capabilities.input
+                    && (input.is_empty()
+                        || input.len() > 4
+                        || input
+                            .iter()
+                            .enumerate()
+                            .any(|(index, kind)| input[..index].contains(kind)))
+                {
+                    return Err(Error::config(
+                        "Generated model inputs must contain one to four distinct recognized types",
+                    ));
+                }
+                if capabilities.context_window == Some(0) || capabilities.max_tokens == Some(0) {
+                    return Err(Error::config(
+                        "Generated model context and output limits must be positive",
+                    ));
+                }
+                if capabilities
+                    .context_window
+                    .zip(capabilities.max_tokens)
+                    .is_some_and(|(context, output)| output > context)
+                {
+                    return Err(Error::config(
+                        "Generated model output limit cannot exceed its context window",
+                    ));
+                }
+            }
             if let Some(tiers) = &model.service_tiers
                 && (tiers.len() > ServiceTier::ALL.len()
                     || tiers
@@ -5548,9 +6050,13 @@ pub(crate) fn validate_persisted_fetched_catalog(
                 ));
             }
             if let Some(levels) = &model.reasoning_levels {
-                if levels.is_empty() || levels.len() > 7 {
+                let fixed_reasoning = canonical_provider_id(provider) == Some("morse")
+                    && levels.is_empty()
+                    && model.reasoning_required == Some(true)
+                    && model.reasoning_effort_map.is_none();
+                if (levels.is_empty() && !fixed_reasoning) || levels.len() > 7 {
                     return Err(Error::config(
-                        "Generated model reasoning levels must contain one to seven tiers",
+                        "Generated model reasoning levels need one to seven tiers, or fixed Morse reasoning",
                     ));
                 }
                 if levels
@@ -5563,6 +6069,7 @@ pub(crate) fn validate_persisted_fetched_catalog(
                     ));
                 }
                 if model.reasoning_required == Some(true)
+                    && !fixed_reasoning
                     && !levels
                         .iter()
                         .any(|level| *level != crate::model::ThinkingLevel::Off)
@@ -6139,7 +6646,7 @@ mod tests {
             "input": ["audio", "text", "AUDIO"],
             "cost": {"input": 2.5, "output": 10, "cacheRead": 0, "cacheWrite": 0, "audio": {"input": 32}}
         })).unwrap();
-        apply_model_override(&mut entries[0], &patch, None);
+        apply_model_override(&mut entries[0], &patch, None, None);
         assert_eq!(entries[0].model.input, [InputType::Audio, InputType::Text]);
         assert_eq!(
             entries[0].model.cost.audio.as_ref().unwrap().input,
@@ -8123,6 +8630,10 @@ mod tests {
                 .resolve("openai", "unlisted-native-model")
                 .is_some()
         );
+        assert!(
+            !registry.has_missing_entries(&[extension.clone()]),
+            "retired extension namespace must not be flagged as missing"
+        );
         registry.merge_missing_entries(vec![extension.clone()]);
         assert!(registry.find("open-router", "shared").is_none());
 
@@ -8137,8 +8648,16 @@ mod tests {
                 Vec::new(),
             )
             .unwrap();
-        registry.merge_missing_entries(vec![extension]);
+        assert!(
+            registry.has_missing_entries(&[extension.clone()]),
+            "missing entry under an active extension provider must be flagged"
+        );
+        registry.merge_missing_entries(vec![extension.clone()]);
         assert!(registry.find("open-router", "shared").is_some());
+        assert!(
+            !registry.has_missing_entries(&[extension]),
+            "already-present entry must not be flagged as missing"
+        );
     }
 
     #[test]
@@ -8944,6 +9463,117 @@ mod tests {
     }
 
     #[test]
+    fn generated_fixed_reasoning_requires_explicit_morse_metadata() {
+        let catalog = |provider: &str, row: serde_json::Value| {
+            serde_json::json!({
+                "schema": FETCHED_MODELS_SCHEMA,
+                "providers": {provider: {
+                    "routeFingerprint": format!("sha256:{}", "0".repeat(64)),
+                    "fetchedAtUnixMs": 1,
+                    "models": [row]
+                }}
+            })
+            .to_string()
+        };
+        let fixed = serde_json::json!({
+            "id":"fixed", "reasoningLevels":[], "reasoningRequired":true
+        });
+        let parsed = parse_persisted_fetched_catalog(&catalog("morse", fixed.clone()))
+            .expect("Morse fixed reasoning is an explicit capability");
+        let model = &parsed.providers["morse"].models[0];
+        assert_eq!(model.reasoning_levels, Some(Vec::new()));
+        assert_eq!(model.reasoning_required, Some(true));
+        assert!(model.reasoning_effort_map.is_none());
+
+        for provider in ["openai", "anthropic", "relay"] {
+            assert!(
+                parse_persisted_fetched_catalog(&catalog(provider, fixed.clone())).is_err(),
+                "empty ladders keep their existing meaning outside Morse: {provider}"
+            );
+        }
+        for row in [
+            serde_json::json!({"id":"fixed","reasoningLevels":[]}),
+            serde_json::json!({"id":"fixed","reasoningLevels":[],"reasoningRequired":false}),
+            serde_json::json!({"id":"fixed","reasoningLevels":[],"reasoningRequired":true,"reasoningEffortMap":{}}),
+            serde_json::json!({"id":"fixed","reasoningLevels":[],"reasoningRequired":true,"reasoningEffortMap":{"high":"high"}}),
+            serde_json::json!({"id":"fixed","reasoningLevels":["off"],"reasoningRequired":true}),
+        ] {
+            assert!(
+                parse_persisted_fetched_catalog(&catalog("morse", row.clone())).is_err(),
+                "incomplete or contradictory fixed reasoning must be rejected: {row}"
+            );
+        }
+    }
+
+    #[test]
+    fn generated_model_capabilities_are_bounded_and_cannot_supply_config() {
+        let catalog = |capabilities: serde_json::Value| {
+            serde_json::json!({
+                "schema": FETCHED_MODELS_SCHEMA,
+                "providers": {"morse": {
+                    "routeFingerprint": format!("sha256:{}", "0".repeat(64)),
+                    "fetchedAtUnixMs": 1,
+                    "models": [{"id": "chat-model", "capabilities": capabilities}]
+                }}
+            })
+            .to_string()
+        };
+        for capabilities in [
+            serde_json::json!({"input": []}),
+            serde_json::json!({"input": ["text", "text"]}),
+            serde_json::json!({"input": ["text", "image", "audio", "video", "text"]}),
+            serde_json::json!({"input": ["unknown"]}),
+            serde_json::json!({"input": "image"}),
+            serde_json::json!({"contextWindow": 0}),
+            serde_json::json!({"maxTokens": 0}),
+            serde_json::json!({"contextWindow": -1}),
+            serde_json::json!({"maxTokens": 1.5}),
+            serde_json::json!({"contextWindow": 4_294_967_296_u64}),
+            serde_json::json!({"contextWindow": 8192, "maxTokens": 16384}),
+            serde_json::json!({"supportsTools": "false"}),
+            serde_json::json!({"baseUrl": "https://untrusted.example/v1"}),
+            serde_json::json!({"headers": {"Authorization": "must-not-be-accepted"}}),
+            serde_json::json!({"compat": {"supportsTools": true}}),
+            serde_json::json!({"apiKey": "must-not-be-accepted"}),
+        ] {
+            assert!(
+                parse_persisted_fetched_catalog(&catalog(capabilities.clone())).is_err(),
+                "invalid generated capabilities: {capabilities}"
+            );
+        }
+
+        let valid = parse_persisted_fetched_catalog(&catalog(serde_json::json!({
+            "input": ["text", "image", "audio", "video"],
+            "contextWindow": 32768,
+            "maxTokens": 8192,
+            "supportsTools": false
+        })))
+        .expect("bounded capability metadata");
+        let capabilities = valid.providers["morse"].models[0]
+            .capabilities
+            .as_ref()
+            .expect("persisted capabilities");
+        assert_eq!(
+            capabilities.input,
+            Some(vec![
+                InputType::Text,
+                InputType::Image,
+                InputType::Audio,
+                InputType::Video
+            ])
+        );
+        assert_eq!(capabilities.context_window, Some(32768));
+        assert_eq!(capabilities.max_tokens, Some(8192));
+        assert_eq!(capabilities.supports_tools, Some(false));
+        let encoded = serde_json::to_string(&valid).expect("serialize capabilities");
+        let reopened = parse_persisted_fetched_catalog(&encoded).expect("read capabilities");
+        assert_eq!(
+            reopened.providers["morse"].models[0].capabilities.as_ref(),
+            Some(capabilities)
+        );
+    }
+
+    #[test]
     fn model_catalog_discovery_rejects_custom_provider_without_explicit_endpoint() {
         let dir = tempdir().expect("tempdir");
         let models_path = dir.path().join("models.json");
@@ -9332,6 +9962,173 @@ mod tests {
         assert!(
             registry.find("openai", "gpt-4o").is_none(),
             "models absent from the live membership must not be reintroduced"
+        );
+    }
+
+    #[test]
+    fn fetched_capabilities_overlay_known_models_and_populate_new_models() {
+        let (dir, auth) = test_auth_storage();
+        let baseline = ModelRegistry::load(&auth, None);
+        let models_path = dir.path().join("models.json");
+        let route = resolve_model_catalog_provider_config("openai", &models_path)
+            .expect("resolve OpenAI route")
+            .expect("built-in OpenAI route");
+        let mut provider = fetched_provider_json(
+            "openai",
+            &route,
+            &["gpt-5.6", "gpt-4o", "new-live-model"],
+        );
+        let advertised = serde_json::json!({
+            "input": ["text"],
+            "contextWindow": 32768,
+            "maxTokens": 8192,
+            "supportsTools": false
+        });
+        provider["models"][0]["capabilities"] = advertised.clone();
+        provider["models"][2]["capabilities"] = advertised;
+        std::fs::write(
+            fetched_models_path(&models_path),
+            serde_json::json!({
+                "schema": FETCHED_MODELS_SCHEMA, "providers": {"openai": provider}
+            })
+            .to_string(),
+        )
+        .expect("write advertised capabilities");
+
+        let registry = ModelRegistry::load(&auth, Some(models_path));
+        assert_eq!(registry.error(), None);
+        for id in ["gpt-5.6", "new-live-model"] {
+            let entry = registry.find("openai", id).expect("discovered model");
+            assert_eq!(entry.model.input, vec![InputType::Text]);
+            assert_eq!(entry.model.context_window, 32768);
+            assert_eq!(entry.model.max_tokens, 8192);
+            assert_eq!(
+                entry.compat.as_ref().and_then(|compat| compat.supports_tools),
+                Some(false)
+            );
+        }
+        for id in ["gpt-5.6", "gpt-4o"] {
+            let mut expected = baseline.find("openai", id).expect("known model");
+            if id == "gpt-5.6" {
+                expected.model.input = vec![InputType::Text];
+                expected.model.context_window = 32768;
+                expected.model.max_tokens = 8192;
+                expected
+                    .compat
+                    .get_or_insert_with(CompatConfig::default)
+                    .supports_tools = Some(false);
+            }
+            let actual = registry.find("openai", id).expect("preserved model");
+            assert_eq!(
+                serde_json::to_value(&actual.model).expect("discovered model"),
+                serde_json::to_value(&expected.model).expect("expected model"),
+                "unadvertised model metadata must survive: {id}"
+            );
+            assert_eq!(
+                serde_json::to_value(&actual.compat).expect("discovered compat"),
+                serde_json::to_value(&expected.compat).expect("expected compat"),
+                "unadvertised transport metadata must survive: {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn fetched_partial_limits_constrain_inherited_output_budgets() {
+        let (dir, auth) = test_auth_storage();
+        let baseline = ModelRegistry::load(&auth, None);
+        let models_path = dir.path().join("models.json");
+        let route = resolve_model_catalog_provider_config("openai", &models_path)
+            .expect("resolve OpenAI route")
+            .expect("built-in OpenAI route");
+        let mut provider = fetched_provider_json("openai", &route, &["gpt-5.6", "gpt-4o"]);
+        provider["models"][0]["capabilities"] = serde_json::json!({"contextWindow": 4096});
+        provider["models"][1]["capabilities"] = serde_json::json!({"maxTokens": u32::MAX});
+        std::fs::write(
+            fetched_models_path(&models_path),
+            serde_json::json!({
+                "schema": FETCHED_MODELS_SCHEMA, "providers": {"openai": provider}
+            })
+            .to_string(),
+        )
+        .expect("write partial limits");
+
+        let registry = ModelRegistry::load(&auth, Some(models_path));
+        assert_eq!(registry.error(), None);
+        let narrowed = registry.find("openai", "gpt-5.6").expect("narrowed model");
+        assert_eq!(narrowed.model.context_window, 4096);
+        assert_eq!(narrowed.model.max_tokens, 4096);
+        let output_only = registry.find("openai", "gpt-4o").expect("output-only model");
+        let existing = baseline.find("openai", "gpt-4o").expect("baseline model");
+        assert_eq!(
+            output_only.model.context_window,
+            existing.model.context_window
+        );
+        assert_eq!(output_only.model.max_tokens, existing.model.context_window);
+        assert_eq!(output_only.model.input, existing.model.input);
+    }
+
+    #[test]
+    fn manual_overrides_remain_authoritative_over_fetched_capabilities() {
+        let (dir, auth) = test_auth_storage();
+        let models_path = dir.path().join("models.json");
+        let manual = serde_json::json!({"providers": {"morse": {
+            "compat": {"supportsTools": false},
+            "modelOverrides": {"manual-model": {
+                "input": ["text"], "contextWindow": 64000, "maxTokens": 32768,
+                "compat": {"supportsTools": true}
+            }}
+        }}})
+        .to_string();
+        std::fs::write(&models_path, &manual).expect("write manual overrides");
+        let route = resolve_model_catalog_provider_config("morse", &models_path)
+            .expect("resolve Morse route")
+            .expect("built-in Morse route");
+        let mut provider = fetched_provider_json(
+            "morse",
+            &route,
+            &["manual-model", "provider-override-model"],
+        );
+        for row in provider["models"].as_array_mut().expect("model rows") {
+            row["capabilities"] = serde_json::json!({
+                "input": ["text", "image"], "contextWindow": 262144,
+                "maxTokens": 32768, "supportsTools": true
+            });
+        }
+        std::fs::write(
+            fetched_models_path(&models_path),
+            serde_json::json!({
+                "schema": FETCHED_MODELS_SCHEMA, "providers": {"morse": provider}
+            })
+            .to_string(),
+        )
+        .expect("write advertised capabilities");
+
+        let registry = ModelRegistry::load(&auth, Some(models_path.clone()));
+        assert_eq!(registry.error(), None);
+        let model = registry.find("morse", "manual-model").expect("model override");
+        assert_eq!(model.model.input, vec![InputType::Text]);
+        assert_eq!(model.model.context_window, 64000);
+        assert_eq!(model.model.max_tokens, 32768);
+        assert_eq!(
+            model.compat.and_then(|compat| compat.supports_tools),
+            Some(true)
+        );
+        let provider = registry
+            .find("morse", "provider-override-model")
+            .expect("provider override");
+        assert_eq!(provider.model.input, vec![InputType::Text, InputType::Image]);
+        assert_eq!(provider.model.context_window, 262144);
+        assert_eq!(
+            provider.model.max_tokens, 16384,
+            "discovery must not increase Morse's default output credit hold"
+        );
+        assert_eq!(
+            provider.compat.and_then(|compat| compat.supports_tools),
+            Some(false)
+        );
+        assert_eq!(
+            std::fs::read_to_string(models_path).expect("manual file"),
+            manual
         );
     }
 
@@ -9788,6 +10585,60 @@ mod tests {
         use crate::model::ThinkingLevel;
         let entry = make_model_entry("gpt-4o-mini", false);
         assert_eq!(entry.available_thinking_levels(), vec![ThinkingLevel::Off]);
+    }
+
+    #[test]
+    fn fixed_morse_reasoning_has_no_selectable_effort_or_fake_enabled_tier() {
+        use crate::model::ThinkingLevel;
+
+        let mut entry = make_model_entry_with_provider(
+            "amazon/ergo-1.0",
+            true,
+            "morse",
+            "https://inference.trymorse.ai/v1",
+        );
+        entry.compat = Some(CompatConfig {
+            supports_reasoning_effort: Some(false),
+            reasoning_required: Some(true),
+            thinking_level_map: Some(fetched_thinking_level_map(&[], Some(true))),
+            ..CompatConfig::default()
+        });
+        assert!(entry.has_fixed_reasoning());
+        assert!(entry.available_thinking_levels().is_empty());
+        for level in [ThinkingLevel::Off, ThinkingLevel::High, ThinkingLevel::Max] {
+            assert_eq!(entry.clamp_thinking_level(level), ThinkingLevel::Off);
+        }
+
+        let mut generic = entry.clone();
+        generic.model.provider = "anthropic".to_string();
+        assert!(!generic.has_fixed_reasoning());
+        assert_eq!(generic.available_thinking_levels(), vec![ThinkingLevel::Off]);
+        let mut nonreasoning = entry.clone();
+        nonreasoning.model.reasoning = false;
+        assert!(!nonreasoning.has_fixed_reasoning());
+        assert_eq!(nonreasoning.available_thinking_levels(), vec![ThinkingLevel::Off]);
+        let mut optional = entry.clone();
+        optional.compat.as_mut().expect("compat").reasoning_required = Some(false);
+        assert!(!optional.has_fixed_reasoning());
+        let mut enabled = entry.clone();
+        enabled.compat.as_mut().expect("compat").supports_reasoning_effort = Some(true);
+        assert!(!enabled.has_fixed_reasoning());
+        let mut partial = entry.clone();
+        partial
+            .compat
+            .as_mut()
+            .and_then(|compat| compat.thinking_level_map.as_mut())
+            .expect("map")
+            .remove("high");
+        assert!(!partial.has_fixed_reasoning());
+        entry
+            .compat
+            .as_mut()
+            .and_then(|compat| compat.thinking_level_map.as_mut())
+            .expect("map")
+            .insert("high".to_string(), Some("high".to_string()));
+        assert!(!entry.has_fixed_reasoning());
+        assert_eq!(entry.available_thinking_levels(), vec![ThinkingLevel::High]);
     }
 
     #[test]
@@ -10952,6 +11803,374 @@ mod tests {
     }
 
     #[test]
+    fn gitlab_header_auth_readiness_uses_only_effective_unambiguous_headers() {
+        let headers = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect::<HashMap<_, _>>()
+        };
+        for (compatibility, request, expected) in [
+            (
+                headers(&[("Authorization", "Bearer catalog")]),
+                headers(&[]),
+                Some(true),
+            ),
+            (
+                headers(&[]),
+                headers(&[("AUTHORIZATION", "Bearer request")]),
+                Some(true),
+            ),
+            (
+                headers(&[("Authorization", "Bearer catalog")]),
+                headers(&[("authorization", " \t ")]),
+                Some(true),
+            ),
+            (
+                headers(&[("Authorization", "Bearer catalog")]),
+                headers(&[("authorization", "Bearer request")]),
+                Some(true),
+            ),
+            (
+                headers(&[]),
+                headers(&[
+                    ("Authorization", "Bearer same"),
+                    ("authorization", "Bearer same"),
+                ]),
+                Some(true),
+            ),
+            (
+                headers(&[
+                    ("Authorization", "Bearer one"),
+                    ("authorization", "Bearer two"),
+                ]),
+                headers(&[("Authorization", "Bearer request")]),
+                None,
+            ),
+            (
+                headers(&[]),
+                headers(&[
+                    ("Authorization", "Bearer one"),
+                    ("authorization", "Bearer two"),
+                ]),
+                None,
+            ),
+            (
+                headers(&[("Authorization", " ")]),
+                headers(&[("authorization", "\t")]),
+                Some(false),
+            ),
+            (
+                headers(&[]),
+                headers(&[("X-Gateway-Key", "opaque")]),
+                Some(false),
+            ),
+        ] {
+            let mut entry = make_model_entry("gitlab-header-fixture", false);
+            entry.model.provider = "gitlab-duo".to_string();
+            entry.model.api = "gitlab-chat".to_string();
+            // Only entry.headers reaches StreamOptions. Stale model metadata
+            // must not admit a credential the request will never carry.
+            entry.model.headers = headers(&[("Authorization", "Bearer stale-model-metadata")]);
+            entry.api_key = None;
+            entry.auth_header = true;
+            entry.headers = request;
+            entry.compat = Some(CompatConfig {
+                custom_headers: Some(compatibility),
+                ..CompatConfig::default()
+            });
+            let result = model_has_gitlab_header_auth(&entry);
+            if let Some(expected) = expected {
+                assert_eq!(result.expect("unambiguous headers"), expected);
+                assert_eq!(model_entry_is_ready(&entry), expected);
+                assert_eq!(model_requires_configured_credential(&entry), !expected);
+                entry.api_key = Some("fallback-key".to_string());
+                assert!(model_entry_is_ready(&entry));
+            } else {
+                assert!(
+                    result
+                        .expect_err("conflicting aliases")
+                        .to_string()
+                        .contains("Conflicting")
+                );
+                entry.api_key = Some("fallback-key".to_string());
+                assert!(!model_entry_is_ready(&entry));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gitlab_header_auth_skips_runtime_and_rate_limit_key_commands() {
+        let directory = tempdir().expect("temporary auth fixture");
+        let marker = directory.path().join("unused-key-command");
+        let quoted_marker = marker.to_string_lossy().replace('\'', "'\\''");
+        let mut auth = AuthStorage::load(directory.path().join("auth.json")).expect("load auth");
+        auth.set(
+            "gitlab",
+            AuthCredential::ApiKey {
+                key: format!("$CMD:touch '{quoted_marker}'; printf fallback-key"),
+            },
+        );
+        let mut entry = make_model_entry("gitlab-header-fixture", false);
+        entry.model.provider = "gitlab".to_string();
+        entry.model.api = "gitlab-chat".to_string();
+        entry.api_key = Some("unused-inline-key".to_string());
+        entry.headers = HashMap::from([("authorization".to_string(), " ".to_string())]);
+        entry.compat = Some(CompatConfig {
+            custom_headers: Some(HashMap::from([(
+                "Authorization".to_string(),
+                "Bearer gateway".to_string(),
+            )])),
+            ..CompatConfig::default()
+        });
+        assert!(
+            resolve_model_key(Some("unused-cli-key"), &auth, &entry)
+                .expect("header credential")
+                .is_none()
+        );
+        assert!(
+            resolve_model_key_after_rate_limit(None, &auth, &entry, "gitlab", "failed-key")
+                .expect("header retry")
+                .is_none()
+        );
+        refresh_entries_stored_credentials(std::slice::from_mut(&mut entry), None, &auth);
+        assert!(entry.api_key.is_none());
+        assert!(
+            !marker.exists(),
+            "header auth must not execute unused stored key commands"
+        );
+
+        entry.headers = HashMap::from([
+            ("Authorization".to_string(), "Bearer one".to_string()),
+            ("authorization".to_string(), "Bearer two".to_string()),
+        ]);
+        assert!(resolve_model_key(None, &auth, &entry).is_err());
+        assert!(
+            resolve_model_key_after_rate_limit(None, &auth, &entry, "gitlab", "failed-key")
+                .is_err()
+        );
+        assert!(
+            !marker.exists(),
+            "ambiguous credentials must fail before key lookup"
+        );
+
+        for value in [
+            "Bearer private\r\nX-Injected: value".to_string(),
+            "Bearer private\nvalue".to_string(),
+            "Bearer private\0value".to_string(),
+            "x".repeat(64 * 1024),
+        ] {
+            entry.headers = HashMap::from([("Authorization".to_string(), value)]);
+            entry.api_key = Some("unused-inline-key".to_string());
+            assert!(!model_entry_is_ready(&entry));
+            let error = resolve_model_key(None, &auth, &entry).expect_err("invalid authorization");
+            assert!(!error.to_string().contains("private"));
+            assert!(
+                resolve_model_key_after_rate_limit(None, &auth, &entry, "gitlab", "failed-key")
+                    .is_err()
+            );
+            assert!(
+                !marker.exists(),
+                "invalid authorization cannot execute a fallback"
+            );
+        }
+
+        // A provider with another native route retains its existing key rules,
+        // even if its model metadata names GitLab's API.
+        entry.model.provider = "openai".to_string();
+        assert!(model_requires_configured_credential(&entry));
+        assert_eq!(
+            resolve_model_key(Some("explicit-control"), &auth, &entry)
+                .expect("unrelated provider key")
+                .as_deref(),
+            Some("explicit-control")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gitlab_header_only_registry_never_evaluates_unused_fallbacks() {
+        for variant in [
+            "provider",
+            "compatibility",
+            "model",
+            "override",
+            "conflict",
+            "invalid",
+        ] {
+            let directory = tempdir().expect("temporary catalog fixture");
+            let marker = directory.path().join("unused-configured-key");
+            let quoted_marker = marker.to_string_lossy().replace('\'', "'\\''");
+            let mut config = serde_json::json!({
+                "api": "gitlab-chat",
+                "baseUrl": "https://gitlab.example.test",
+                "apiKey": format!("!touch '{quoted_marker}'; printf fallback-key"),
+                "models": [{"id": "duo-header-fixture"}]
+            });
+            let authorization = serde_json::json!({"Authorization": "Bearer gateway"});
+            match variant {
+                "provider" => config["headers"] = authorization,
+                "compatibility" => {
+                    config["compat"] = serde_json::json!({"customHeaders": authorization})
+                }
+                "model" => config["models"][0]["headers"] = authorization,
+                "override" => {
+                    config["modelOverrides"] =
+                        serde_json::json!({"duo-header-fixture": {"headers": authorization}})
+                }
+                "conflict" => {
+                    config["headers"] = serde_json::json!({"Authorization": "Bearer one", "authorization": "Bearer two"})
+                }
+                "invalid" => {
+                    config["headers"] =
+                        serde_json::json!({"Authorization": "Bearer private\r\nX-Injected: secret"})
+                }
+                _ => unreachable!("known fixture variant"),
+            }
+            let provider = if variant == "model" {
+                "gitlab-duo"
+            } else {
+                "gitlab"
+            };
+            let mut providers = serde_json::Map::new();
+            providers.insert(provider.to_string(), config);
+            let path = directory.path().join("models.json");
+            fs::write(
+                &path,
+                serde_json::to_vec(&serde_json::json!({"providers": providers}))
+                    .expect("serialize config"),
+            )
+            .expect("write config");
+            let calls = Cell::new(0usize);
+            let registry = ModelRegistry::load_with_credential_resolver(Some(path), |provider| {
+                if canonical_provider_id(provider) == Some("gitlab") {
+                    calls.set(calls.get() + 1);
+                }
+                None
+            });
+            assert!(registry.error().is_none(), "{:?}", registry.error());
+            let entry = registry
+                .find(provider, "duo-header-fixture")
+                .expect("configured GitLab model");
+            assert!(entry.api_key.is_none());
+            assert_eq!(
+                model_entry_is_ready(&entry),
+                !matches!(variant, "conflict" | "invalid")
+            );
+            assert_eq!(
+                calls.get(),
+                0,
+                "{variant}: unused managed source must not run during catalog load"
+            );
+            assert!(
+                !marker.exists(),
+                "{variant}: unused models.json key command must not run"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gitlab_mixed_registry_resolves_only_needed_fallback_once() {
+        for managed in [None, Some("managed-gitlab-key")] {
+            let directory = tempdir().expect("temporary mixed catalog");
+            let marker = directory.path().join("configured-key-evaluations");
+            let quoted_marker = marker.to_string_lossy().replace('\'', "'\\''");
+            let path = directory.path().join("models.json");
+            fs::write(&path, serde_json::to_vec(&serde_json::json!({
+                "providers": {
+                    "gitlab": {
+                        "baseUrl": "https://gitlab.example.test",
+                        "apiKey": format!("!printf x >> '{quoted_marker}'; printf configured-key"),
+                        "models": [
+                            {"id": "duo-header-fixture", "headers": {"Authorization": "Bearer gateway"}},
+                            {"id": "duo-token-fixture"}
+                        ]
+                    },
+                    "openai": {
+                        "headers": {"Authorization": "Bearer unchanged-control"},
+                        "models": [{"id": "unrelated-control"}]
+                    }
+                }
+            })).expect("serialize mixed config")).expect("write mixed config");
+            let gitlab_calls = Cell::new(0usize);
+            let openai_calls = Cell::new(0usize);
+            let registry = ModelRegistry::load_with_credential_resolver(Some(path), |provider| {
+                match canonical_provider_id(provider) {
+                    Some("gitlab") => {
+                        gitlab_calls.set(gitlab_calls.get() + 1);
+                        managed.map(str::to_string)
+                    }
+                    Some("openai") => {
+                        openai_calls.set(openai_calls.get() + 1);
+                        Some("openai-managed-key".to_string())
+                    }
+                    _ => None,
+                }
+            });
+            assert!(registry.error().is_none(), "{:?}", registry.error());
+            let header = registry
+                .find("gitlab", "duo-header-fixture")
+                .expect("header model");
+            let token = registry
+                .find("gitlab", "duo-token-fixture")
+                .expect("token model");
+            assert!(header.api_key.is_none() && model_entry_is_ready(&header));
+            assert_eq!(
+                token.api_key.as_deref(),
+                Some(managed.unwrap_or("configured-key"))
+            );
+            assert!(model_entry_is_ready(&token));
+            assert_eq!(gitlab_calls.get(), 1);
+            if managed.is_some() {
+                assert!(
+                    !marker.exists(),
+                    "managed credentials keep precedence over configured commands"
+                );
+            } else {
+                assert_eq!(
+                    fs::read_to_string(&marker).expect("configured command ran"),
+                    "x"
+                );
+            }
+            let control = registry
+                .find("openai", "unrelated-control")
+                .expect("unrelated provider");
+            assert_eq!(control.api_key.as_deref(), Some("openai-managed-key"));
+            assert!(model_requires_configured_credential(&control));
+            assert_eq!(openai_calls.get(), 1);
+        }
+
+        let calls = Cell::new(0usize);
+        let registry = ModelRegistry::load_with_credential_resolver(None, |provider| {
+            if canonical_provider_id(provider) == Some("gitlab") {
+                calls.set(calls.get() + 1);
+                Some("default-gitlab-key".to_string())
+            } else {
+                None
+            }
+        });
+        let defaults = registry
+            .models()
+            .iter()
+            .filter(|entry| canonical_provider_id(&entry.model.provider) == Some("gitlab"))
+            .collect::<Vec<_>>();
+        assert!(
+            !defaults.is_empty(),
+            "native GitLab defaults remain available"
+        );
+        for entry in defaults {
+            assert_eq!(entry.api_key.as_deref(), Some("default-gitlab-key"));
+        }
+        assert_eq!(
+            calls.get(),
+            1,
+            "untouched built-ins hydrate one canonical snapshot"
+        );
+    }
+
+    #[test]
     fn request_time_auth_providers_are_not_blocked_by_generic_api_key_preflight() {
         let bedrock = ad_hoc_model_entry_with_sap_resolver(
             "bedrock",
@@ -11946,6 +13165,58 @@ mod tests {
         fs::write(&path, r#"{"anthropic":["b"]}"#).expect("write v2");
         let fp_v2 = user_model_overrides_fingerprint_at(&path);
         assert_ne!(fp_v1, fp_v2, "fingerprint must change when content changes");
+    }
+
+    #[test]
+    fn has_missing_entries_matches_merge_missing_entries_contract() {
+        let mk_entry = |provider: &str, id: &str| ModelEntry {
+            model: Model {
+                id: id.to_string(),
+                name: id.to_string(),
+                api: "openai-completions".to_string(),
+                provider: provider.to_string(),
+                base_url: "https://example.invalid/v1".to_string(),
+                reasoning: false,
+                input: vec![InputType::Text],
+                cost: ModelCost {
+                    input: 0.0,
+                    output: 0.0,
+                    cache_read: 0.0,
+                    cache_write: 0.0,
+                    audio: None,
+                },
+                context_window: 128_000,
+                max_tokens: 4096,
+                headers: HashMap::new(),
+            },
+            api_key: None,
+            headers: HashMap::new(),
+            auth_header: true,
+            compat: None,
+            oauth_config: None,
+        };
+
+        let existing = mk_entry("openai", "gpt-4o");
+        let case_alias = mk_entry(" OpenAI ", " GPT-4O ");
+        let fresh = mk_entry("openai", "gpt-5-new");
+        let retired = mk_entry("ext-retired", "ghost-model");
+
+        let mut registry = ModelRegistry::from_entries_for_tests(vec![existing.clone()]);
+        assert!(!registry.has_missing_entries(&[]));
+        assert!(!registry.has_missing_entries(&[existing.clone(), case_alias]));
+        assert!(registry.has_missing_entries(&[existing, fresh.clone()]));
+
+        registry.merge_missing_entries(vec![fresh.clone()]);
+        assert!(!registry.has_missing_entries(&[fresh]));
+
+        // Retired extension provider namespaces are ignored by both methods.
+        registry
+            .extension_provider_names
+            .insert(extension_provider_key("ext-retired"));
+        assert!(!registry.has_missing_entries(std::slice::from_ref(&retired)));
+        let before = registry.models().len();
+        registry.merge_missing_entries(vec![retired]);
+        assert_eq!(registry.models().len(), before);
     }
 
     mod max_thinking_level {
