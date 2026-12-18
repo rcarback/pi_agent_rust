@@ -496,3 +496,181 @@ fn repeated_tool_call_detector_warns_then_breaks_and_resets_on_change() {
         RepeatedToolCallAction::Continue
     );
 }
+
+#[test]
+fn llm_compaction_disables_thinking_and_bounds_bulky_tool_payloads() {
+    use async_trait::async_trait;
+    use futures::stream;
+    use pi::compaction::{
+        CompactionPrivacy, ResolvedCompactionSettings, compact, prepare_compaction,
+    };
+    use pi::model::{
+        AssistantMessage, ContentBlock, StopReason, StreamEvent, TextContent, ThinkingContent,
+        ThinkingLevel, ToolCall, Usage,
+    };
+    use pi::provider::{Context, Provider, StreamOptions};
+    use pi::session::{EntryBase, MessageEntry, SessionEntry, SessionMessage};
+    use serde_json::json;
+    use std::pin::Pin;
+    use std::sync::Mutex as StdMutex;
+
+    struct CapturingProvider {
+        captured_thinking: StdMutex<Option<Option<ThinkingLevel>>>,
+        captured_prompt: StdMutex<Option<String>>,
+    }
+
+    #[async_trait]
+    impl Provider for CapturingProvider {
+        fn name(&self) -> &'static str {
+            "capture"
+        }
+        fn api(&self) -> &'static str {
+            "openai-completions"
+        }
+        fn model_id(&self) -> &'static str {
+            "capture-model"
+        }
+        async fn stream(
+            &self,
+            context: &Context<'_>,
+            options: &StreamOptions,
+        ) -> pi::error::Result<
+            Pin<Box<dyn futures::Stream<Item = pi::error::Result<StreamEvent>> + Send>>,
+        > {
+            *self.captured_thinking.lock().unwrap() = Some(options.thinking_level);
+            if let Some(pi::model::Message::User(user)) = context.messages.first() {
+                let text = match &user.content {
+                    pi::model::UserContent::Text(t) => t.clone(),
+                    pi::model::UserContent::Blocks(blocks) => blocks
+                        .iter()
+                        .filter_map(|b| match b {
+                            ContentBlock::Text(t) => Some(t.text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                };
+                *self.captured_prompt.lock().unwrap() = Some(text);
+            }
+            let message = AssistantMessage {
+                content: vec![ContentBlock::Text(TextContent::new(
+                    "## Goal\nSummarized cleanly.",
+                ))],
+                stop_reason: StopReason::Stop,
+                usage: Usage::default(),
+                ..AssistantMessage::default()
+            };
+            Ok(Box::pin(stream::iter(vec![Ok(StreamEvent::Done {
+                reason: StopReason::Stop,
+                message,
+            })])))
+        }
+    }
+
+    let huge_tool_output = format!("HEAD_MARKER_{}_TAIL_MARKER", "x".repeat(12_000));
+    let huge_write_arg = format!("ARG_HEAD_{}_ARG_TAIL", "y".repeat(8_000));
+    let huge_thinking = format!("THINK_HEAD_{}_THINK_TAIL", "z".repeat(6_000));
+
+    let entries = vec![
+        SessionEntry::Message(MessageEntry {
+            base: EntryBase::new(None, "m1".to_string()),
+            message: SessionMessage::User {
+                content: pi::model::UserContent::Text("Please audit the contract".to_string()),
+                timestamp: Some(1),
+            },
+        }),
+        SessionEntry::Message(MessageEntry {
+            base: EntryBase::new(Some("m1".to_string()), "m2".to_string()),
+            message: SessionMessage::Assistant {
+                message: AssistantMessage {
+                    content: vec![
+                        ContentBlock::Thinking(ThinkingContent {
+                            thinking: huge_thinking,
+                            thinking_signature: None,
+                        }),
+                        ContentBlock::ToolCall(ToolCall {
+                            id: "call_1".to_string(),
+                            name: "write".to_string(),
+                            arguments: json!({"path": "poc.sol", "content": huge_write_arg}),
+                            thought_signature: None,
+                        }),
+                    ],
+                    stop_reason: StopReason::ToolUse,
+                    usage: Usage::default(),
+                    ..AssistantMessage::default()
+                },
+            },
+        }),
+        SessionEntry::Message(MessageEntry {
+            base: EntryBase::new(Some("m2".to_string()), "m3".to_string()),
+            message: SessionMessage::ToolResult {
+                tool_call_id: "call_1".to_string(),
+                tool_name: "bash".to_string(),
+                content: vec![ContentBlock::Text(TextContent::new(huge_tool_output))],
+                details: None,
+                is_error: false,
+                timestamp: Some(3),
+            },
+        }),
+        SessionEntry::Message(MessageEntry {
+            base: EntryBase::new(Some("m3".to_string()), "m4".to_string()),
+            message: SessionMessage::User {
+                content: pi::model::UserContent::Text("Keep this recent turn".to_string()),
+                timestamp: Some(4),
+            },
+        }),
+    ];
+
+    let settings = ResolvedCompactionSettings {
+        enabled: true,
+        reserve_tokens: 1_024,
+        keep_recent_tokens: 1,
+        context_window_tokens: 4_096,
+        ..ResolvedCompactionSettings::default()
+    };
+    let prep = prepare_compaction(&entries, settings).expect("compaction preparation");
+    let provider = Arc::new(CapturingProvider {
+        captured_thinking: StdMutex::new(None),
+        captured_prompt: StdMutex::new(None),
+    });
+    let stream_options = StreamOptions {
+        thinking_level: Some(ThinkingLevel::High),
+        ..StreamOptions::default()
+    };
+
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .expect("build runtime");
+    let result = runtime
+        .block_on(compact(
+            prep,
+            Arc::clone(&provider) as Arc<dyn Provider>,
+            &stream_options,
+            None,
+            &CompactionPrivacy::default(),
+        ))
+        .expect("compact succeeds");
+    assert!(result.summary.contains("Summarized cleanly."));
+    assert_eq!(
+        *provider.captured_thinking.lock().unwrap(),
+        Some(Some(ThinkingLevel::Off))
+    );
+    let prompt = provider
+        .captured_prompt
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("captured compaction prompt");
+    assert!(prompt.contains("HEAD_MARKER_"));
+    assert!(prompt.contains("_TAIL_MARKER"));
+    assert!(prompt.contains("ARG_HEAD_"));
+    assert!(prompt.contains("_ARG_TAIL"));
+    assert!(prompt.contains("THINK_HEAD_"));
+    assert!(prompt.contains("_THINK_TAIL"));
+    assert!(prompt.contains("chars omitted for compaction"));
+    assert!(
+        prompt.len() < 10_000,
+        "expected compaction prompt to stay bounded, got {} bytes",
+        prompt.len()
+    );
+}
