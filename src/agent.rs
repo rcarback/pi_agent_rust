@@ -60,7 +60,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex as StdMutex;
@@ -829,6 +829,26 @@ pub const REPEATED_TOOL_CALL_WARN_THRESHOLD: usize = 3;
 /// out of the tool-call loop with an error stop message.
 pub const REPEATED_TOOL_CALL_BREAK_THRESHOLD: usize = 4;
 
+/// Consecutive near-duplicate `(tool_calls, tool_results)` rounds before
+/// injecting a steering nudge asking the model to break out of the loop.
+pub const REPEATED_TOOL_CALL_FUZZY_WARN_THRESHOLD: usize = 4;
+
+/// Consecutive near-duplicate `(tool_calls, tool_results)` rounds before
+/// breaking out of the tool-call loop with an error stop message.
+pub const REPEATED_TOOL_CALL_FUZZY_BREAK_THRESHOLD: usize = 6;
+
+/// High call-argument Jaccard similarity threshold that flags near-duplicate
+/// calls when tool names and structured range selectors match.
+pub const REPEATED_TOOL_CALL_CALL_SIMILARITY_HIGH: f64 = 0.80;
+
+/// Paired call-argument Jaccard similarity threshold used together with
+/// [`REPEATED_TOOL_CALL_RESULT_SIMILARITY_PAIRED`].
+pub const REPEATED_TOOL_CALL_CALL_SIMILARITY_PAIRED: f64 = 0.72;
+
+/// Paired tool-output Jaccard similarity threshold used together with
+/// [`REPEATED_TOOL_CALL_CALL_SIMILARITY_PAIRED`].
+pub const REPEATED_TOOL_CALL_RESULT_SIMILARITY_PAIRED: f64 = 0.65;
+
 /// Decision produced by [`RepeatedToolCallDetector::observe`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepeatedToolCallAction {
@@ -876,19 +896,218 @@ fn hash_canonical_json(hasher: &mut Sha256, value: &Value) {
     }
 }
 
-/// Detects cross-turn loops where the model repeatedly emits the exact same
-/// tool call(s) and receives identical tool output(s) on consecutive rounds.
+const RANGE_SELECTOR_KEYS: [&str; 9] = [
+    "offset",
+    "limit",
+    "start_line",
+    "end_line",
+    "startLine",
+    "endLine",
+    "line",
+    "page",
+    "cursor",
+];
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn shingle_set(bytes: &[u8]) -> HashSet<u64> {
+    if bytes.is_empty() {
+        return HashSet::new();
+    }
+    let mut normalized = Vec::with_capacity(bytes.len());
+    let mut pending_space = false;
+    for &byte in bytes {
+        if byte.is_ascii_whitespace() {
+            if !normalized.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                normalized.push(b' ');
+                pending_space = false;
+            }
+            normalized.push(byte.to_ascii_lowercase());
+        }
+    }
+    if normalized.is_empty() {
+        return HashSet::new();
+    }
+    if normalized.len() < 5 {
+        let mut set = HashSet::with_capacity(1);
+        set.insert(fnv1a_64(&normalized));
+        return set;
+    }
+    let mut set = HashSet::with_capacity(normalized.len() - 4);
+    for window in normalized.windows(5) {
+        set.insert(fnv1a_64(window));
+    }
+    set
+}
+
+#[allow(clippy::cast_precision_loss)] // Shingle set cardinalities are bounded by tool payload sizes.
+fn jaccard_similarity(a: &HashSet<u64>, b: &HashSet<u64>) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    let (smaller, larger) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let mut intersection = 0usize;
+    for item in smaller {
+        if larger.contains(item) {
+            intersection += 1;
+        }
+    }
+    let union = a.len() + b.len() - intersection;
+    if union == 0 {
+        1.0
+    } else {
+        (intersection as f64) / (union as f64)
+    }
+}
+
+fn append_canonical_json_text(buf: &mut Vec<u8>, value: &Value) {
+    match value {
+        Value::Null => buf.extend_from_slice(b"null"),
+        Value::Bool(b) => buf.extend_from_slice(if *b { b"true" } else { b"false" }),
+        Value::Number(n) => buf.extend_from_slice(n.to_string().as_bytes()),
+        Value::String(s) => {
+            buf.push(b'"');
+            buf.extend_from_slice(s.as_bytes());
+            buf.push(b'"');
+        }
+        Value::Array(items) => {
+            buf.push(b'[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    buf.push(b',');
+                }
+                append_canonical_json_text(buf, item);
+            }
+            buf.push(b']');
+        }
+        Value::Object(map) => {
+            buf.push(b'{');
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for (idx, key) in keys.into_iter().enumerate() {
+                if idx > 0 {
+                    buf.push(b',');
+                }
+                buf.push(b'"');
+                buf.extend_from_slice(key.as_bytes());
+                buf.extend_from_slice(b"\":");
+                append_canonical_json_text(buf, &map[key]);
+            }
+            buf.push(b'}');
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FuzzyRoundSignature {
+    tool_names: Vec<String>,
+    range_selectors: Vec<Vec<(&'static str, Value)>>,
+    call_shingles: HashSet<u64>,
+    result_shingles: HashSet<u64>,
+}
+
+impl FuzzyRoundSignature {
+    fn from_round(calls: &[ToolCall], results: &[Arc<ToolResultMessage>]) -> Self {
+        let mut tool_names = Vec::with_capacity(calls.len());
+        let mut range_selectors = Vec::with_capacity(calls.len());
+        let mut call_bytes = Vec::new();
+        for (idx, call) in calls.iter().enumerate() {
+            tool_names.push(call.name.clone());
+            let mut selectors = Vec::new();
+            if let Value::Object(map) = &call.arguments {
+                for key in RANGE_SELECTOR_KEYS {
+                    if let Some(val) = map.get(key) {
+                        selectors.push((key, val.clone()));
+                    }
+                }
+            }
+            range_selectors.push(selectors);
+            if idx > 0 {
+                call_bytes.push(b'\n');
+            }
+            call_bytes.extend_from_slice(call.name.as_bytes());
+            call_bytes.push(b' ');
+            append_canonical_json_text(&mut call_bytes, &call.arguments);
+        }
+
+        let mut result_bytes = Vec::new();
+        for result in results {
+            for block in &result.content {
+                match block {
+                    ContentBlock::Text(text) => {
+                        if !result_bytes.is_empty() && !text.text.is_empty() {
+                            result_bytes.push(b'\n');
+                        }
+                        result_bytes.extend_from_slice(text.text.as_bytes());
+                    }
+                    ContentBlock::Image(image) => {
+                        if !result_bytes.is_empty() {
+                            result_bytes.push(b'\n');
+                        }
+                        result_bytes.extend_from_slice(image.mime_type.as_bytes());
+                        result_bytes.push(b':');
+                        result_bytes.extend_from_slice(image.data.as_bytes());
+                    }
+                    other => {
+                        let rendered = serde_json::to_string(other).unwrap_or_default();
+                        if !result_bytes.is_empty() && !rendered.is_empty() {
+                            result_bytes.push(b'\n');
+                        }
+                        result_bytes.extend_from_slice(rendered.as_bytes());
+                    }
+                }
+            }
+        }
+
+        Self {
+            tool_names,
+            range_selectors,
+            call_shingles: shingle_set(&call_bytes),
+            result_shingles: shingle_set(&result_bytes),
+        }
+    }
+
+    fn is_similar_to(&self, other: &Self) -> bool {
+        if self.tool_names != other.tool_names {
+            return false;
+        }
+        let call_sim = jaccard_similarity(&self.call_shingles, &other.call_shingles);
+        let result_sim = jaccard_similarity(&self.result_shingles, &other.result_shingles);
+        let same_range_selectors = self.range_selectors == other.range_selectors;
+        (same_range_selectors && call_sim >= REPEATED_TOOL_CALL_CALL_SIMILARITY_HIGH)
+            || (call_sim >= REPEATED_TOOL_CALL_CALL_SIMILARITY_PAIRED
+                && result_sim >= REPEATED_TOOL_CALL_RESULT_SIMILARITY_PAIRED)
+    }
+}
+
+/// Detects cross-turn loops where the model repeatedly emits identical or
+/// near-duplicate tool call(s) on consecutive rounds.
 #[derive(Debug, Default)]
 pub struct RepeatedToolCallDetector {
     last_digest: Option<[u8; 32]>,
     consecutive_repeats: usize,
+    last_signature: Option<FuzzyRoundSignature>,
+    consecutive_fuzzy_repeats: usize,
 }
 
 impl RepeatedToolCallDetector {
     /// Reset consecutive repetition tracking (for example after a non-tool turn).
-    pub const fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.last_digest = None;
         self.consecutive_repeats = 0;
+        self.last_signature = None;
+        self.consecutive_fuzzy_repeats = 0;
     }
 
     /// Observe one completed round of local tool calls and their results.
@@ -902,19 +1121,42 @@ impl RepeatedToolCallDetector {
             return RepeatedToolCallAction::Continue;
         }
         let digest = Self::round_digest(calls, results);
-        if self.last_digest == Some(digest) {
+        let is_exact_match = self.last_digest == Some(digest);
+        if is_exact_match {
             self.consecutive_repeats = self.consecutive_repeats.saturating_add(1);
         } else {
             self.last_digest = Some(digest);
             self.consecutive_repeats = 1;
         }
+
+        let signature = FuzzyRoundSignature::from_round(calls, results);
+        let is_fuzzy_match = is_exact_match
+            || self
+                .last_signature
+                .as_ref()
+                .is_some_and(|prev| prev.is_similar_to(&signature));
+        if is_fuzzy_match {
+            self.consecutive_fuzzy_repeats = self.consecutive_fuzzy_repeats.saturating_add(1);
+        } else {
+            self.consecutive_fuzzy_repeats = 1;
+        }
+        self.last_signature = Some(signature);
+
         if self.consecutive_repeats >= REPEATED_TOOL_CALL_BREAK_THRESHOLD {
             RepeatedToolCallAction::Break {
                 repeats: self.consecutive_repeats,
             }
+        } else if self.consecutive_fuzzy_repeats >= REPEATED_TOOL_CALL_FUZZY_BREAK_THRESHOLD {
+            RepeatedToolCallAction::Break {
+                repeats: self.consecutive_fuzzy_repeats,
+            }
         } else if self.consecutive_repeats == REPEATED_TOOL_CALL_WARN_THRESHOLD {
             RepeatedToolCallAction::Warn {
                 repeats: self.consecutive_repeats,
+            }
+        } else if self.consecutive_fuzzy_repeats == REPEATED_TOOL_CALL_FUZZY_WARN_THRESHOLD {
+            RepeatedToolCallAction::Warn {
+                repeats: self.consecutive_fuzzy_repeats,
             }
         } else {
             RepeatedToolCallAction::Continue

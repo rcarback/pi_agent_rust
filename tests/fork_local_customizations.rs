@@ -4,7 +4,10 @@ use std::sync::Arc;
 use asupersync::sync::Mutex;
 use pi::agent::{
     Agent, AgentConfig, AgentSession, MAX_TOOL_ITERATIONS_DEFAULT, MAX_TOOL_ITERATIONS_UNLIMITED,
-    MaxToolIterationsPolicy, REPEATED_TOOL_CALL_BREAK_THRESHOLD, REPEATED_TOOL_CALL_WARN_THRESHOLD,
+    MaxToolIterationsPolicy, REPEATED_TOOL_CALL_BREAK_THRESHOLD,
+    REPEATED_TOOL_CALL_CALL_SIMILARITY_HIGH, REPEATED_TOOL_CALL_CALL_SIMILARITY_PAIRED,
+    REPEATED_TOOL_CALL_FUZZY_BREAK_THRESHOLD, REPEATED_TOOL_CALL_FUZZY_WARN_THRESHOLD,
+    REPEATED_TOOL_CALL_RESULT_SIMILARITY_PAIRED, REPEATED_TOOL_CALL_WARN_THRESHOLD,
     RepeatedToolCallAction, RepeatedToolCallDetector, clamp_max_tool_iterations,
     resolve_max_tool_iterations, should_warn_at_iteration_threshold,
 };
@@ -495,6 +498,158 @@ fn repeated_tool_call_detector_warns_then_breaks_and_resets_on_change() {
         detector.observe(&[make_call("c6", args_a)], &[make_result("c6", "changed")]),
         RepeatedToolCallAction::Continue
     );
+}
+
+fn make_bash_call(command: String) -> pi::model::ToolCall {
+    pi::model::ToolCall {
+        id: "call-bash".to_string(),
+        name: "bash".to_string(),
+        arguments: serde_json::json!({ "command": command }),
+        thought_signature: None,
+    }
+}
+
+fn make_read_call(path: &str, offset: usize, limit: usize) -> pi::model::ToolCall {
+    pi::model::ToolCall {
+        id: "call-read".to_string(),
+        name: "read".to_string(),
+        arguments: serde_json::json!({
+            "path": path,
+            "offset": offset,
+            "limit": limit,
+        }),
+        thought_signature: None,
+    }
+}
+
+fn make_tool_result(tool_name: &str, text: String) -> Arc<pi::model::ToolResultMessage> {
+    Arc::new(pi::model::ToolResultMessage {
+        tool_call_id: format!("call-{tool_name}"),
+        tool_name: tool_name.to_string(),
+        content: vec![pi::model::ContentBlock::Text(pi::model::TextContent::new(
+            text,
+        ))],
+        details: None,
+        is_error: false,
+        timestamp: 0,
+    })
+}
+
+#[test]
+fn repeated_tool_call_detector_catches_mutated_echo_suffix_loops() {
+    let mut detector = RepeatedToolCallDetector::default();
+    let base = "cd /repo && git show b60e33f:src/challengeV2/libraries/EdgeChallengeManagerLib.sol | grep -n nextEdgeLevel ; echo ";
+    let tags = [
+        "FINAL-CHECK",
+        "END-OF-CHECKS",
+        "COMPLETE",
+        "TRULY-END",
+        "STOP-HERE",
+        "NO-MORE",
+    ];
+    let mut actions = Vec::new();
+    for tag in tags {
+        let call = make_bash_call(format!("{base}{tag}"));
+        let res = make_tool_result("bash", format!("188: nextEdgeLevel\n{tag}"));
+        actions.push(detector.observe(&[call], &[res]));
+    }
+    assert_eq!(actions[0], RepeatedToolCallAction::Continue);
+    assert_eq!(actions[1], RepeatedToolCallAction::Continue);
+    assert_eq!(actions[2], RepeatedToolCallAction::Continue);
+    assert_eq!(
+        actions[3],
+        RepeatedToolCallAction::Warn {
+            repeats: REPEATED_TOOL_CALL_FUZZY_WARN_THRESHOLD
+        }
+    );
+    assert_eq!(actions[4], RepeatedToolCallAction::Continue);
+    assert_eq!(
+        actions[5],
+        RepeatedToolCallAction::Break {
+            repeats: REPEATED_TOOL_CALL_FUZZY_BREAK_THRESHOLD
+        }
+    );
+    assert!((REPEATED_TOOL_CALL_CALL_SIMILARITY_HIGH - 0.80).abs() < f64::EPSILON);
+    assert!((REPEATED_TOOL_CALL_CALL_SIMILARITY_PAIRED - 0.72).abs() < f64::EPSILON);
+    assert!((REPEATED_TOOL_CALL_RESULT_SIMILARITY_PAIRED - 0.65).abs() < f64::EPSILON);
+}
+
+#[test]
+fn repeated_tool_call_detector_allows_distinct_read_ranges_and_handles_utf8() {
+    let mut detector = RepeatedToolCallDetector::default();
+    for i in 0..8 {
+        let call = make_read_call(
+            "src/challengeV2/EdgeChallengeManagerLib.sol",
+            i * 100 + 1,
+            100,
+        );
+        let res = make_tool_result(
+            "read",
+            format!("line {i} unique body content αβγ🚀 {}", i * 997),
+        );
+        assert_eq!(
+            detector.observe(&[call], &[res]),
+            RepeatedToolCallAction::Continue
+        );
+    }
+    // Empty output with multi-byte UTF-8 command does not panic.
+    let call = make_bash_call("echo 日本語テスト".to_string());
+    let res = make_tool_result("bash", String::new());
+    assert_eq!(
+        detector.observe(&[call], &[res]),
+        RepeatedToolCallAction::Continue
+    );
+}
+
+#[test]
+fn repeated_tool_call_detector_tracks_mixed_exact_and_fuzzy_repeats() {
+    let mut detector = RepeatedToolCallDetector::default();
+    let base = "git show b60e33f:src/challengeV2/libraries/EdgeChallengeManagerLib.sol | grep -n nextEdgeLevel";
+    let cmds = [
+        format!("{base} ; echo A"),
+        format!("{base} ; echo A"),
+        format!("{base} ; echo B"),
+        format!("{base} ; echo C"),
+        format!("{base} ; echo D"),
+        format!("{base} ; echo E"),
+    ];
+    let mut actions = Vec::new();
+    let mut saw_warn = false;
+    let mut saw_break = false;
+    for cmd in cmds {
+        let call = make_bash_call(cmd);
+        let res = make_tool_result("bash", "188: nextEdgeLevel".to_string());
+        let action = detector.observe(&[call], &[res]);
+        match action {
+            RepeatedToolCallAction::Warn { .. } => saw_warn = true,
+            RepeatedToolCallAction::Break { .. } => saw_break = true,
+            RepeatedToolCallAction::Continue => {}
+        }
+        actions.push(action);
+    }
+    assert!(saw_warn && saw_break);
+    assert_eq!(actions[3], RepeatedToolCallAction::Warn { repeats: 4 });
+    assert_eq!(actions[5], RepeatedToolCallAction::Break { repeats: 6 });
+
+    // Both reset() and empty calls reset the fuzzy streak as well.
+    detector.reset();
+    for tag in ["F", "G", "H"] {
+        let call = make_bash_call(format!("{base} ; echo {tag}"));
+        let res = make_tool_result("bash", "188: nextEdgeLevel".to_string());
+        assert_eq!(
+            detector.observe(&[call], &[res]),
+            RepeatedToolCallAction::Continue
+        );
+    }
+    assert_eq!(detector.observe(&[], &[]), RepeatedToolCallAction::Continue);
+    for tag in ["I", "J", "K"] {
+        let call = make_bash_call(format!("{base} ; echo {tag}"));
+        let res = make_tool_result("bash", "188: nextEdgeLevel".to_string());
+        assert_eq!(
+            detector.observe(&[call], &[res]),
+            RepeatedToolCallAction::Continue
+        );
+    }
 }
 
 #[test]
