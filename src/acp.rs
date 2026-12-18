@@ -2688,12 +2688,13 @@ fn build_acp_session_with_budget(
         options.skills_prompt.as_deref(),
     )?;
 
+    let max_tool_iterations_policy = crate::agent::MaxToolIterationsPolicy::from_cli_and_config(
+        cli.max_tool_iterations,
+        &options.config,
+    );
     let agent_config = crate::agent::AgentConfig {
         system_prompt: Some(system_prompt),
-        max_tool_iterations: cli.max_tool_iterations.map_or_else(
-            crate::agent::resolved_max_tool_iterations_default,
-            |limit| crate::agent::clamp_max_tool_iterations(Some(limit)),
-        ),
+        max_tool_iterations: max_tool_iterations_policy.resolve_entry(model_entry),
         stream_options,
         block_images: options.config.image_block_images(),
         model_accepts_images: model_entry
@@ -2734,6 +2735,7 @@ fn build_acp_session_with_budget(
             .with_model_registry(registry.clone())
             .with_auth_storage(auth.clone())
             .with_api_key_override(cli.api_key.clone())
+            .with_max_tool_iterations_policy(max_tool_iterations_policy)
             .with_memory_settings(options.config.memory.as_ref());
     agent_session.set_child_fallback_policy(cli.subagent_fallback_policy.clone());
     if enabled_tools.contains(&"todo") {

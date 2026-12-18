@@ -2756,20 +2756,13 @@ async fn run(
     };
 
     let enabled_tools = cli.enabled_tools(&config);
-    // Precedence: CLI flag > PI_MAX_TOOL_ITERATIONS env > settings.json > default.
-    // 0 (or "unlimited"/"off"/"none" via env) disables both the cap and the 80%
-    // handoff steering prompt.
-    let max_tool_iterations = if cli.max_tool_iterations.is_some() {
-        pi::agent::clamp_max_tool_iterations(cli.max_tool_iterations)
-    } else if let Ok(raw) = std::env::var("PI_MAX_TOOL_ITERATIONS")
-        && !raw.trim().is_empty()
-    {
-        pi::agent::resolve_max_tool_iterations(Some(&raw))
-    } else if let Some(configured) = config.max_tool_iterations {
-        pi::agent::clamp_max_tool_iterations(Some(configured))
-    } else {
-        pi::agent::MAX_TOOL_ITERATIONS_DEFAULT
-    };
+    // Precedence: CLI flag > PI_MAX_TOOL_ITERATIONS env > settings.json
+    // per-model / per-provider > models.json per-model / per-provider >
+    // settings.json global > default. 0 (or "unlimited"/"off"/"none" via env)
+    // disables both the cap and the 80% handoff steering prompt.
+    let max_tool_iterations_policy =
+        pi::agent::MaxToolIterationsPolicy::from_cli_and_config(cli.max_tool_iterations, &config);
+    let max_tool_iterations = max_tool_iterations_policy.resolve_entry(&selection.model_entry);
     // Approval mode (bd-cv653.3.19): CLI flags override config.
     let approval_mode = if cli.yolo {
         pi::approval::ApprovalMode::Yolo
@@ -2848,6 +2841,7 @@ async fn run(
                 .contains(&"read")
                 .then(|| resources.format_skills_for_prompt()),
             max_tool_iterations,
+            max_tool_iterations_policy: Some(max_tool_iterations_policy.clone()),
             max_time: cli.max_time.map(std::time::Duration::from_secs),
             warn_cost: cli.warn_cost,
             max_cost: cli.max_cost,
@@ -3109,6 +3103,7 @@ async fn run(
     )
     .with_runtime_handle(runtime_handle.clone());
     agent_session.set_child_fallback_policy(cli.subagent_fallback_policy.clone());
+    agent_session.set_max_tool_iterations_policy(max_tool_iterations_policy);
     agent_session.set_api_key_override(cli.api_key.clone());
     agent_session.set_memory_settings(config.memory.as_ref());
     agent_session.initialize_cost_journal().await?;
@@ -3507,6 +3502,7 @@ async fn run(
         }
         agent_session
             .set_compaction_context_window(context_window_tokens_for_entry(&selection.model_entry));
+        agent_session.apply_max_tool_iterations_for_entry(&selection.model_entry);
         agent_session.refresh_extension_completion_host_state();
         if let Some(region) = &agent_session.extensions {
             region.manager().set_current_model(

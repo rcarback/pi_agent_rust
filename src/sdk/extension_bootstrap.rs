@@ -194,6 +194,7 @@ async fn finish_selection_inner(
     session
         .agent
         .set_tool_call_dialect(selection.model_entry.tool_call_dialect());
+    session.apply_max_tool_iterations_for_entry(&selection.model_entry);
     session.agent.set_model_accepts_images(
         selection
             .model_entry

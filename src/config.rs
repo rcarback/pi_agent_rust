@@ -65,6 +65,14 @@ pub struct Config {
     /// the 80% handoff prompt).
     #[serde(alias = "maxToolIterations")]
     pub max_tool_iterations: Option<usize>,
+    /// Per-model tool-iteration caps keyed by `"provider/model"` or bare
+    /// `"model"` (`0` disables the cap and the 80% handoff prompt).
+    #[serde(alias = "maxToolIterationsByModel")]
+    pub max_tool_iterations_by_model: Option<std::collections::HashMap<String, usize>>,
+    /// Per-provider tool-iteration caps keyed by provider id (`0` disables the
+    /// cap and the 80% handoff prompt).
+    #[serde(alias = "maxToolIterationsByProvider")]
+    pub max_tool_iterations_by_provider: Option<std::collections::HashMap<String, usize>>,
 
     // Model Configuration
     #[serde(alias = "defaultProvider")]
@@ -1160,6 +1168,14 @@ impl Config {
             show_hardware_cursor: other.show_hardware_cursor.or(base.show_hardware_cursor),
             disable_mouse_capture: other.disable_mouse_capture.or(base.disable_mouse_capture),
             max_tool_iterations: other.max_tool_iterations.or(base.max_tool_iterations),
+            max_tool_iterations_by_model: merge_usize_map(
+                base.max_tool_iterations_by_model,
+                other.max_tool_iterations_by_model,
+            ),
+            max_tool_iterations_by_provider: merge_usize_map(
+                base.max_tool_iterations_by_provider,
+                other.max_tool_iterations_by_provider,
+            ),
 
             // Model Configuration
             default_provider: other.default_provider.or(base.default_provider),
@@ -2720,6 +2736,21 @@ fn merge_plan(base: Option<PlanSettings>, other: Option<PlanSettings>) -> Option
 }
 
 /// Merge tool settings (other wins per activation flag and tool-mode entry).
+fn merge_usize_map(
+    base: Option<std::collections::HashMap<String, usize>>,
+    other: Option<std::collections::HashMap<String, usize>>,
+) -> Option<std::collections::HashMap<String, usize>> {
+    match (base, other) {
+        (Some(mut base), Some(other)) => {
+            base.extend(other);
+            Some(base)
+        }
+        (None, Some(other)) => Some(other),
+        (Some(base), None) => Some(base),
+        (None, None) => None,
+    }
+}
+
 fn merge_tools(base: Option<ToolSettings>, other: Option<ToolSettings>) -> Option<ToolSettings> {
     match (base, other) {
         (Some(base), Some(other)) => {

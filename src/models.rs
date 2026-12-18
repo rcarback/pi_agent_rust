@@ -142,6 +142,12 @@ impl ModelEntry {
             .unwrap_or_default()
     }
 
+    /// Optional per-model or per-provider tool-iteration cap declared in
+    /// `models.json` (`0` disables the cap and the 80% handoff prompt).
+    pub fn max_tool_iterations(&self) -> Option<usize> {
+        self.compat.as_ref()?.max_tool_iterations
+    }
+
     /// Whether this model supports xhigh thinking level.
     pub fn supports_xhigh(&self) -> bool {
         if let Some(supported) = self.thinking_level_map_supports("xhigh") {
@@ -1102,6 +1108,9 @@ pub struct ProviderConfig {
     pub headers: Option<HashMap<String, String>>,
     pub auth_header: Option<bool>,
     pub compat: Option<CompatConfig>,
+    /// Optional provider-wide default for `max_tool_iterations` (`0` = unlimited).
+    /// Overridden by per-model `maxToolIterations` or `modelOverrides`.
+    pub max_tool_iterations: Option<usize>,
     pub models: Option<Vec<ModelConfig>>,
     /// Per-model patches keyed by model id (gh #220), upstream pi's
     /// `modelOverrides`. Unlike `models`, they never replace the provider's
@@ -1129,6 +1138,7 @@ pub struct ModelOverrideConfig {
     pub dialect: Option<crate::dialects::Dialect>,
     pub thinking_level_map: Option<HashMap<String, Option<String>>>,
     pub service_tiers: Option<Vec<ServiceTier>>,
+    pub max_tool_iterations: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1154,6 +1164,8 @@ pub struct ModelConfig {
     pub thinking_level_map: Option<HashMap<String, Option<String>>>,
     /// Explicit service-tier capabilities, authoritative over compat metadata.
     pub service_tiers: Option<Vec<ServiceTier>>,
+    /// Per-model tool-iteration cap (`0` disables the cap and the 80% handoff prompt).
+    pub max_tool_iterations: Option<usize>,
 }
 
 /// Runtime proof that a key was selected from an explicit catalog fallback.
@@ -1255,6 +1267,10 @@ pub struct CompatConfig {
     /// per-model thinking formats; previously silently dropped on parse
     /// (gh #117).
     pub thinking_format: Option<String>,
+    /// Per-model or per-provider tool-iteration cap (`0` disables the cap and
+    /// the 80% handoff prompt), folded from `models.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tool_iterations: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -4006,6 +4022,12 @@ fn apply_custom_models_with_provider_headers(
                     entry.compat =
                         merge_compat(entry.compat.as_ref(), provider_cfg.compat.as_ref());
                 }
+                if let Some(limit) = provider_cfg.max_tool_iterations {
+                    entry
+                        .compat
+                        .get_or_insert_with(CompatConfig::default)
+                        .max_tool_iterations = Some(limit);
+                }
                 if provider_cfg.auth_header.is_some() {
                     entry.auth_header = auth_header;
                 }
@@ -4123,6 +4145,26 @@ fn apply_custom_models_with_provider_headers(
                     .get_or_insert_with(CompatConfig::default)
                     .tool_call_dialect = Some(dialect);
             }
+            let effective_max_tool_iterations = model_cfg
+                .max_tool_iterations
+                .or_else(|| {
+                    model_cfg
+                        .compat
+                        .as_ref()
+                        .and_then(|c| c.max_tool_iterations)
+                })
+                .or(provider_cfg.max_tool_iterations)
+                .or_else(|| {
+                    provider_cfg
+                        .compat
+                        .as_ref()
+                        .and_then(|c| c.max_tool_iterations)
+                });
+            if let Some(limit) = effective_max_tool_iterations {
+                compat
+                    .get_or_insert_with(CompatConfig::default)
+                    .max_tool_iterations = Some(limit);
+            }
 
             models.push(ModelEntry {
                 model,
@@ -4145,6 +4187,12 @@ fn apply_custom_models_with_provider_headers(
             entry.api_key.clone_from(&provider_key);
             entry.auth_header = auth_header;
             entry.compat.clone_from(&provider_cfg.compat);
+            if let Some(limit) = provider_cfg.max_tool_iterations {
+                entry
+                    .compat
+                    .get_or_insert_with(CompatConfig::default)
+                    .max_tool_iterations = Some(limit);
+            }
             entry.set_configured_api_key_fallback(configured_api_key_fallback.clone());
             models.push(entry);
         }
@@ -4308,6 +4356,12 @@ fn apply_model_override(
             .get_or_insert_with(CompatConfig::default)
             .tool_call_dialect = Some(dialect);
     }
+    if let Some(limit) = override_cfg.max_tool_iterations {
+        entry
+            .compat
+            .get_or_insert_with(CompatConfig::default)
+            .max_tool_iterations = Some(limit);
+    }
 }
 
 pub(crate) fn merge_compat(
@@ -4398,6 +4452,7 @@ pub(crate) fn merge_compat(
                     .thinking_format
                     .clone()
                     .or_else(|| provider.thinking_format.clone()),
+                max_tool_iterations: model.max_tool_iterations.or(provider.max_tool_iterations),
             })
         }
     }
@@ -6578,6 +6633,7 @@ mod tests {
                     }),
                     models: None,
                     model_overrides: None,
+                    max_tool_iterations: None,
                 },
             )]),
         };

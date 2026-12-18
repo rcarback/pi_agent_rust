@@ -672,6 +672,309 @@ pub const fn clamp_max_tool_iterations(value: Option<usize>) -> usize {
     }
 }
 
+fn provider_keys_match(candidate: &str, target: &str) -> bool {
+    let candidate = candidate.trim();
+    let target = target.trim();
+    if candidate.is_empty() || target.is_empty() {
+        return false;
+    }
+    let candidate_canonical =
+        crate::provider_metadata::canonical_provider_id(candidate).unwrap_or(candidate);
+    let target_canonical =
+        crate::provider_metadata::canonical_provider_id(target).unwrap_or(target);
+    candidate.eq_ignore_ascii_case(target)
+        || candidate.eq_ignore_ascii_case(target_canonical)
+        || candidate_canonical.eq_ignore_ascii_case(target)
+        || candidate_canonical.eq_ignore_ascii_case(target_canonical)
+}
+
+/// Runtime policy for resolving `max_tool_iterations` across startup and
+/// mid-session model switches.
+///
+/// Precedence:
+/// 1. Explicit CLI (`--max-tool-iterations`) or env (`PI_MAX_TOOL_ITERATIONS`) override
+/// 2. `settings.json` `maxToolIterationsByModel` (`provider/model`, then bare `model`)
+/// 3. `settings.json` `maxToolIterationsByProvider` (`provider`)
+/// 4. `models.json` per-model or per-provider `maxToolIterations`
+/// 5. `settings.json` global `maxToolIterations`
+/// 6. Built-in default ([`MAX_TOOL_ITERATIONS_DEFAULT`])
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MaxToolIterationsPolicy {
+    /// Fixed CLI/env override (already resolved to `MAX_TOOL_ITERATIONS_UNLIMITED`
+    /// when `0`/`unlimited`/`off`/`none`).
+    pub explicit_override: Option<usize>,
+    /// Global `maxToolIterations` from `settings.json` (raw; `0` = unlimited).
+    pub global_default: Option<usize>,
+    /// Per-model limits from `settings.json` (`maxToolIterationsByModel`).
+    pub by_model: std::collections::HashMap<String, usize>,
+    /// Per-provider limits from `settings.json` (`maxToolIterationsByProvider`).
+    pub by_provider: std::collections::HashMap<String, usize>,
+}
+
+impl MaxToolIterationsPolicy {
+    /// Build a policy from the CLI flag, `PI_MAX_TOOL_ITERATIONS`, and `Config`.
+    #[must_use]
+    pub fn from_cli_and_config(
+        cli_override: Option<usize>,
+        config: &crate::config::Config,
+    ) -> Self {
+        let env_override = std::env::var("PI_MAX_TOOL_ITERATIONS")
+            .ok()
+            .filter(|raw| !raw.trim().is_empty());
+        Self::from_overrides_and_config(cli_override, env_override.as_deref(), config)
+    }
+
+    /// Pure builder for testing and callers that supply the env value explicitly.
+    #[must_use]
+    pub fn from_overrides_and_config(
+        cli_override: Option<usize>,
+        env_override: Option<&str>,
+        config: &crate::config::Config,
+    ) -> Self {
+        let explicit_override = if cli_override.is_some() {
+            Some(clamp_max_tool_iterations(cli_override))
+        } else {
+            env_override
+                .map(str::trim)
+                .filter(|raw| !raw.is_empty())
+                .map(|raw| resolve_max_tool_iterations(Some(raw)))
+        };
+        Self {
+            explicit_override,
+            global_default: config.max_tool_iterations,
+            by_model: config
+                .max_tool_iterations_by_model
+                .clone()
+                .unwrap_or_default(),
+            by_provider: config
+                .max_tool_iterations_by_provider
+                .clone()
+                .unwrap_or_default(),
+        }
+    }
+
+    fn lookup_by_model(&self, provider: &str, model_id: &str) -> Option<usize> {
+        let model_id = model_id.trim();
+        if model_id.is_empty() {
+            return None;
+        }
+        // Pass 1: provider-qualified `provider/model` key (highest specificity).
+        for (key, &limit) in &self.by_model {
+            let trimmed = key.trim();
+            if let Some((key_provider, key_model)) = trimmed.split_once('/')
+                && provider_keys_match(key_provider, provider)
+                && key_model.trim().eq_ignore_ascii_case(model_id)
+            {
+                return Some(limit);
+            }
+        }
+        // Pass 2: bare `model` key (no `/`, matches any provider).
+        for (key, &limit) in &self.by_model {
+            let trimmed = key.trim();
+            if !trimmed.contains('/') && trimmed.eq_ignore_ascii_case(model_id) {
+                return Some(limit);
+            }
+        }
+        None
+    }
+
+    fn lookup_by_provider(&self, provider: &str) -> Option<usize> {
+        for (key, &limit) in &self.by_provider {
+            if provider_keys_match(key, provider) {
+                return Some(limit);
+            }
+        }
+        None
+    }
+
+    /// Resolve the effective `max_tool_iterations` for `(provider, model_id)` and
+    /// an optional `models.json` limit from [`ModelEntry::max_tool_iterations`].
+    #[must_use]
+    pub fn resolve(&self, provider: &str, model_id: &str, entry_limit: Option<usize>) -> usize {
+        if let Some(limit) = self.explicit_override {
+            return limit;
+        }
+        if let Some(limit) = self.lookup_by_model(provider, model_id) {
+            return clamp_max_tool_iterations(Some(limit));
+        }
+        if let Some(limit) = self.lookup_by_provider(provider) {
+            return clamp_max_tool_iterations(Some(limit));
+        }
+        if let Some(limit) = entry_limit {
+            return clamp_max_tool_iterations(Some(limit));
+        }
+        if let Some(limit) = self.global_default {
+            return clamp_max_tool_iterations(Some(limit));
+        }
+        MAX_TOOL_ITERATIONS_DEFAULT
+    }
+
+    /// Resolve the effective `max_tool_iterations` for a catalog [`ModelEntry`].
+    #[must_use]
+    pub fn resolve_entry(&self, entry: &ModelEntry) -> usize {
+        self.resolve(
+            &entry.model.provider,
+            &entry.model.id,
+            entry.max_tool_iterations(),
+        )
+    }
+}
+
+/// Consecutive identical `(tool_calls, tool_results)` rounds before injecting
+/// a steering nudge asking the model to break out of the loop.
+pub const REPEATED_TOOL_CALL_WARN_THRESHOLD: usize = 3;
+
+/// Consecutive identical `(tool_calls, tool_results)` rounds before breaking
+/// out of the tool-call loop with an error stop message.
+pub const REPEATED_TOOL_CALL_BREAK_THRESHOLD: usize = 4;
+
+/// Decision produced by [`RepeatedToolCallDetector::observe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepeatedToolCallAction {
+    Continue,
+    Warn { repeats: usize },
+    Break { repeats: usize },
+}
+
+fn hash_canonical_json(hasher: &mut Sha256, value: &Value) {
+    match value {
+        Value::Null => hasher.update(b"null;"),
+        Value::Bool(b) => hasher.update(if *b { b"bool:1;" } else { b"bool:0;" }),
+        Value::Number(n) => {
+            hasher.update(b"num:");
+            hasher.update(n.to_string().as_bytes());
+            hasher.update(b";");
+        }
+        Value::String(s) => {
+            hasher.update(b"str:");
+            hasher.update((s.len() as u64).to_le_bytes());
+            hasher.update(s.as_bytes());
+            hasher.update(b";");
+        }
+        Value::Array(items) => {
+            hasher.update(b"arr:");
+            hasher.update((items.len() as u64).to_le_bytes());
+            for item in items {
+                hash_canonical_json(hasher, item);
+            }
+            hasher.update(b";");
+        }
+        Value::Object(map) => {
+            hasher.update(b"obj:");
+            hasher.update((map.len() as u64).to_le_bytes());
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for key in keys {
+                hasher.update((key.len() as u64).to_le_bytes());
+                hasher.update(key.as_bytes());
+                hasher.update(b"=");
+                hash_canonical_json(hasher, &map[key]);
+            }
+            hasher.update(b";");
+        }
+    }
+}
+
+/// Detects cross-turn loops where the model repeatedly emits the exact same
+/// tool call(s) and receives identical tool output(s) on consecutive rounds.
+#[derive(Debug, Default)]
+pub struct RepeatedToolCallDetector {
+    last_digest: Option<[u8; 32]>,
+    consecutive_repeats: usize,
+}
+
+impl RepeatedToolCallDetector {
+    /// Reset consecutive repetition tracking (for example after a non-tool turn).
+    pub const fn reset(&mut self) {
+        self.last_digest = None;
+        self.consecutive_repeats = 0;
+    }
+
+    /// Observe one completed round of local tool calls and their results.
+    pub fn observe(
+        &mut self,
+        calls: &[ToolCall],
+        results: &[Arc<ToolResultMessage>],
+    ) -> RepeatedToolCallAction {
+        if calls.is_empty() {
+            self.reset();
+            return RepeatedToolCallAction::Continue;
+        }
+        let digest = Self::round_digest(calls, results);
+        if self.last_digest == Some(digest) {
+            self.consecutive_repeats = self.consecutive_repeats.saturating_add(1);
+        } else {
+            self.last_digest = Some(digest);
+            self.consecutive_repeats = 1;
+        }
+        if self.consecutive_repeats >= REPEATED_TOOL_CALL_BREAK_THRESHOLD {
+            RepeatedToolCallAction::Break {
+                repeats: self.consecutive_repeats,
+            }
+        } else if self.consecutive_repeats == REPEATED_TOOL_CALL_WARN_THRESHOLD {
+            RepeatedToolCallAction::Warn {
+                repeats: self.consecutive_repeats,
+            }
+        } else {
+            RepeatedToolCallAction::Continue
+        }
+    }
+
+    fn round_digest(calls: &[ToolCall], results: &[Arc<ToolResultMessage>]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"calls:");
+        hasher.update((calls.len() as u64).to_le_bytes());
+        for call in calls {
+            hasher.update((call.name.len() as u64).to_le_bytes());
+            hasher.update(call.name.as_bytes());
+            hasher.update(b":");
+            hash_canonical_json(&mut hasher, &call.arguments);
+        }
+        hasher.update(b"results:");
+        hasher.update((results.len() as u64).to_le_bytes());
+        for result in results {
+            hasher.update((result.tool_name.len() as u64).to_le_bytes());
+            hasher.update(result.tool_name.as_bytes());
+            hasher.update(if result.is_error { b":1:" } else { b":0:" });
+            hasher.update((result.content.len() as u64).to_le_bytes());
+            for block in &result.content {
+                match block {
+                    ContentBlock::Text(text) => {
+                        hasher.update(b"T:");
+                        hasher.update((text.text.len() as u64).to_le_bytes());
+                        hasher.update(text.text.as_bytes());
+                    }
+                    ContentBlock::Image(image) => {
+                        hasher.update(b"I:");
+                        hasher.update((image.mime_type.len() as u64).to_le_bytes());
+                        hasher.update(image.mime_type.as_bytes());
+                        hasher.update(b":");
+                        hasher.update((image.data.len() as u64).to_le_bytes());
+                        hasher.update(image.data.as_bytes());
+                    }
+                    other => {
+                        let rendered = serde_json::to_string(other).unwrap_or_default();
+                        hasher.update(b"O:");
+                        hasher.update((rendered.len() as u64).to_le_bytes());
+                        hasher.update(rendered.as_bytes());
+                    }
+                }
+            }
+        }
+        hasher.finalize().into()
+    }
+}
+
+/// Steering prompt injected when identical tool calls repeat consecutively.
+#[must_use]
+pub fn repeated_tool_call_steering_text(repeats: usize) -> String {
+    format!(
+        "[runtime] Repeated tool-call loop detected: you ran the exact same tool call(s) \
+         with identical output {repeats} times in a row. Stop repeating these calls and \
+         either take a different action or present your final answer now."
+    )
+}
+
 /// Pure predicate: should we emit the one-shot iteration-budget warning at
 /// the current iteration, given the configured cap?
 ///
@@ -2965,6 +3268,17 @@ impl Agent {
         self.config.model_accepts_images = accepts_images;
     }
 
+    /// Update the active tool-iteration cap (for example after a model switch).
+    pub const fn set_max_tool_iterations(&mut self, max_tool_iterations: usize) {
+        self.config.max_tool_iterations = max_tool_iterations;
+    }
+
+    /// Return the active tool-iteration cap.
+    #[must_use]
+    pub const fn max_tool_iterations(&self) -> usize {
+        self.config.max_tool_iterations
+    }
+
     /// Whether the active model accepts image inputs.
     #[must_use]
     pub const fn model_accepts_images(&self) -> bool {
@@ -4309,6 +4623,7 @@ impl Agent {
         };
         let mut turn_recovery =
             crate::turn_recovery::TurnRecoveryState::new(self.config.turn_recovery);
+        let mut repeated_tool_calls = RepeatedToolCallDetector::default();
 
         // Wall-clock run cap (bd-cv653.3.7, --max-time): checked at turn
         // boundaries — never mid-tool-call. On expiry the run stops with a
@@ -4844,6 +5159,71 @@ impl Agent {
                         new_messages.push(message);
                     }
                     break 'agent;
+                }
+
+                if execute_local_tools {
+                    match repeated_tool_calls.observe(&tool_calls, &tool_results) {
+                        RepeatedToolCallAction::Continue => {}
+                        RepeatedToolCallAction::Warn { repeats } => {
+                            let warning = Message::User(UserMessage {
+                                content: UserContent::Text(repeated_tool_call_steering_text(
+                                    repeats,
+                                )),
+                                timestamp: Utc::now().timestamp_millis(),
+                            });
+                            steering_after_tools
+                                .get_or_insert_with(Vec::new)
+                                .push(QueuedAgentMessage::generated(warning));
+                            tracing::warn!(
+                                repeats,
+                                "repeated identical tool-call loop detected; injected steering nudge"
+                            );
+                        }
+                        RepeatedToolCallAction::Break { repeats } => {
+                            if let Some(steering) = steering_after_tools.take() {
+                                self.message_queue.restore_steering_front_lossless(steering);
+                            }
+                            let error_message = format!(
+                                "Repeated tool-call loop stopped after {repeats} identical consecutive rounds"
+                            );
+                            tracing::warn!(repeats, "{error_message}");
+                            let stop_message = AssistantMessage {
+                                content: vec![ContentBlock::Text(TextContent::new(format!(
+                                    "[loop breaker] {error_message}"
+                                )))],
+                                api: assistant_arc.api.clone(),
+                                provider: assistant_arc.provider.clone(),
+                                model: assistant_arc.model.clone(),
+                                usage: Usage::default(),
+                                stop_reason: StopReason::Error,
+                                error_message: Some(error_message.clone()),
+                                timestamp: Utc::now().timestamp_millis(),
+                                ..AssistantMessage::default()
+                            };
+                            let stop_arc = Arc::new(stop_message.clone());
+                            let stop_event_message = Message::Assistant(Arc::clone(&stop_arc));
+                            self.messages.push(stop_event_message.clone());
+                            new_messages.push(stop_event_message.clone());
+                            on_event(AgentEvent::MessageStart {
+                                message: stop_event_message.clone(),
+                            });
+                            on_event(AgentEvent::MessageEnd {
+                                message: stop_event_message,
+                            });
+
+                            let agent_end_event = AgentEvent::AgentEnd {
+                                session_id: session_id.clone(),
+                                messages: std::mem::take(&mut new_messages),
+                                error: Some(error_message),
+                            };
+                            self.dispatch_extension_lifecycle_event(&agent_end_event)
+                                .await;
+                            on_event(agent_end_event);
+                            return Ok(stop_message);
+                        }
+                    }
+                } else {
+                    repeated_tool_calls.reset();
                 }
 
                 if let Some(steering) = steering_after_tools.take() {
@@ -7910,6 +8290,7 @@ pub struct AgentSession {
     compaction_worker: CompactionWorkerState,
     model_registry: Option<Arc<ModelRegistry>>,
     max_tokens_override: MaxTokensOverride,
+    max_tool_iterations_policy: Option<MaxToolIterationsPolicy>,
     auth_storage: Option<AuthStorage>,
     /// Distinguishes this owner from sessions reusing the same registry snapshots.
     media_auth_owner: Arc<()>,
@@ -19550,6 +19931,7 @@ impl AgentSession {
             compaction_worker: CompactionWorkerState::new(CompactionQuota::default()),
             model_registry: None,
             max_tokens_override: MaxTokensOverride::default(),
+            max_tool_iterations_policy: None,
             auth_storage: None,
             media_auth_owner,
             api_key_override: None,
@@ -19572,6 +19954,51 @@ impl AgentSession {
         self.max_tokens_override = MaxTokensOverride::Explicit(max_tokens);
         self.agent.stream_options_mut().max_tokens = max_tokens;
         self.refresh_extension_completion_host_state();
+    }
+
+    /// Install a per-model / per-provider `max_tool_iterations` policy and
+    /// immediately apply it to the currently active model.
+    pub fn set_max_tool_iterations_policy(&mut self, policy: MaxToolIterationsPolicy) {
+        self.max_tool_iterations_policy = Some(policy);
+        let provider = self.agent.provider();
+        let provider_id = provider.name().to_string();
+        let model_id = provider.model_id().to_string();
+        let entry = self
+            .model_registry
+            .as_deref()
+            .and_then(|registry| registry.find(&provider_id, &model_id));
+        self.apply_max_tool_iterations_for_model(&provider_id, &model_id, entry.as_ref());
+    }
+
+    #[must_use]
+    pub fn with_max_tool_iterations_policy(mut self, policy: MaxToolIterationsPolicy) -> Self {
+        self.set_max_tool_iterations_policy(policy);
+        self
+    }
+
+    /// Re-evaluate the installed `max_tool_iterations` policy for `entry`.
+    pub fn apply_max_tool_iterations_for_entry(&mut self, entry: &ModelEntry) {
+        self.apply_max_tool_iterations_for_model(
+            &entry.model.provider,
+            &entry.model.id,
+            Some(entry),
+        );
+    }
+
+    fn apply_max_tool_iterations_for_model(
+        &mut self,
+        provider_id: &str,
+        model_id: &str,
+        entry: Option<&ModelEntry>,
+    ) {
+        if let Some(policy) = &self.max_tool_iterations_policy {
+            let limit = policy.resolve(
+                provider_id,
+                model_id,
+                entry.and_then(ModelEntry::max_tool_iterations),
+            );
+            self.agent.set_max_tool_iterations(limit);
+        }
     }
 
     /// Configure project memory learning without opening a store or making a request.
@@ -19657,9 +20084,11 @@ impl AgentSession {
             self.agent.set_keyword_model(entry);
             self.agent.stream_options_mut().max_tokens =
                 self.max_tokens_override.resolve(entry.model.max_tokens);
+            self.apply_max_tool_iterations_for_entry(entry);
         } else {
             self.agent.keyword_chillax_thinking_level = None;
             self.agent.keyword_chillax_levels.clear();
+            self.apply_max_tool_iterations_for_model(provider.name(), provider.model_id(), None);
         }
         self.agent.set_tool_call_dialect(entry.as_ref().map_or_else(
             || self.agent.tool_call_dialect(),
@@ -20286,10 +20715,12 @@ impl AgentSession {
             } else {
                 entry.model.context_window
             });
+            self.apply_max_tool_iterations_for_entry(&entry);
         } else {
             let options = self.agent.stream_options_mut();
             options.api_key = resolved_key;
             options.thinking_level = Some(thinking_level);
+            self.apply_max_tool_iterations_for_model(&provider_id, &model_id, None);
         }
 
         if let Some(region) = &self.extensions {
@@ -21603,6 +22034,7 @@ impl AgentSession {
             stream_options.thinking_level = Some(target_thinking);
         }
         self.set_compaction_context_window(context_window_tokens_for_entry(entry));
+        self.apply_max_tool_iterations_for_entry(entry);
         self.refresh_extension_completion_host_state();
         if let Some(region) = &self.extensions {
             region.manager().set_current_model(
@@ -21983,6 +22415,7 @@ impl AgentSession {
             stream_options.thinking_level = Some(target_thinking);
         }
         self.set_compaction_context_window(context_window_tokens_for_entry(entry));
+        self.apply_max_tool_iterations_for_entry(entry);
         self.refresh_extension_completion_host_state();
         if let Some(region) = &self.extensions {
             region

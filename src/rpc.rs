@@ -4690,6 +4690,7 @@ async fn run_with_input(
                         stream_options.thinking_level = Some(clamped_level);
                     }
                     guard.set_compaction_context_window(context_window_tokens_for_entry(&entry));
+                    guard.apply_max_tool_iterations_for_entry(&entry);
                     guard.refresh_extension_completion_host_state();
                     if let Some(region) = &guard.extensions {
                         region.manager().set_current_model(
@@ -6373,6 +6374,7 @@ async fn run_with_input(
                             guard.set_compaction_context_window(
                                 context_window_tokens_for_entry(&entry),
                             );
+                            guard.apply_max_tool_iterations_for_entry(&entry);
                             guard.refresh_extension_completion_host_state();
                             if let Some(region) = &guard.extensions {
                                 region.manager().set_current_model(
@@ -6708,6 +6710,7 @@ async fn run_with_input(
                             guard.set_compaction_context_window(
                                 context_window_tokens_for_entry(&entry),
                             );
+                            guard.apply_max_tool_iterations_for_entry(&entry);
                             guard.refresh_extension_completion_host_state();
                             if let Some(region) = &guard.extensions {
                                 region.manager().set_current_model(
@@ -18448,6 +18451,7 @@ async fn cycle_model_for_rpc(
         stream_options.thinking_level = Some(next_thinking);
     }
     guard.set_compaction_context_window(context_window_tokens_for_entry(&next_entry));
+    guard.apply_max_tool_iterations_for_entry(&next_entry);
     guard.refresh_extension_completion_host_state();
     if let Some(region) = &guard.extensions {
         region.manager().set_current_model(

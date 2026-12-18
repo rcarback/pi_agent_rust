@@ -1,15 +1,25 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use asupersync::sync::Mutex;
 use pi::agent::{
-    MAX_TOOL_ITERATIONS_DEFAULT, MAX_TOOL_ITERATIONS_UNLIMITED, clamp_max_tool_iterations,
+    Agent, AgentConfig, AgentSession, MAX_TOOL_ITERATIONS_DEFAULT, MAX_TOOL_ITERATIONS_UNLIMITED,
+    MaxToolIterationsPolicy, REPEATED_TOOL_CALL_BREAK_THRESHOLD, REPEATED_TOOL_CALL_WARN_THRESHOLD,
+    RepeatedToolCallAction, RepeatedToolCallDetector, clamp_max_tool_iterations,
     resolve_max_tool_iterations, should_warn_at_iteration_threshold,
 };
+use pi::auth::AuthStorage;
 use pi::autocomplete::{
     AutocompleteCatalog, AutocompleteItemKind, AutocompleteProvider, NamedEntry,
 };
+use pi::compaction::ResolvedCompactionSettings;
 use pi::config::Config;
+use pi::models::ModelRegistry;
 use pi::package_manager::PackageManager;
+use pi::providers;
 use pi::resources::{LoadSkillsOptions, ResourceCliOptions, ResourceLoader, load_skills};
+use pi::session::Session;
+use pi::tools::ToolRegistry;
 
 #[test]
 fn unlimited_and_unclamped_max_tool_iterations() {
@@ -146,5 +156,343 @@ fn bare_skill_expansion_and_autocomplete() {
         }),
         "expected /skill:writing-plans in autocomplete, got: {:?}",
         prefixed_resp.items
+    );
+}
+
+#[test]
+fn models_json_per_provider_and_per_model_max_tool_iterations() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let models_path = temp.path().join("models.json");
+    std::fs::write(
+        &models_path,
+        r#"{
+  "providers": {
+    "qwen4-local": {
+      "baseUrl": "http://127.0.0.1:8000/v1",
+      "api": "openai-completions",
+      "authHeader": false,
+      "maxToolIterations": 0,
+      "models": [
+        { "id": "qwen4-35b-a3b" },
+        { "id": "qwen4-bounded", "maxToolIterations": 250 }
+      ]
+    },
+    "anthropic": {
+      "maxToolIterations": 120,
+      "modelOverrides": {
+        "claude-opus-4-6": {
+          "maxToolIterations": 300
+        }
+      }
+    }
+  }
+}"#,
+    )
+    .expect("write models.json");
+
+    let auth = AuthStorage::load(temp.path().join("auth.json")).expect("load auth");
+    let registry = ModelRegistry::load(&auth, Some(models_path));
+    assert!(
+        registry.error().is_none(),
+        "unexpected registry error: {:?}",
+        registry.error()
+    );
+
+    let qwen_inherited = registry
+        .find("qwen4-local", "qwen4-35b-a3b")
+        .expect("qwen4-35b-a3b present");
+    assert_eq!(qwen_inherited.max_tool_iterations(), Some(0));
+
+    let qwen_overridden = registry
+        .find("qwen4-local", "qwen4-bounded")
+        .expect("qwen4-bounded present");
+    assert_eq!(qwen_overridden.max_tool_iterations(), Some(250));
+
+    let anthropic_opus = registry
+        .find("anthropic", "claude-opus-4-6")
+        .expect("anthropic/claude-opus-4-6 present");
+    assert_eq!(anthropic_opus.max_tool_iterations(), Some(300));
+
+    let other_anthropic = registry
+        .models()
+        .iter()
+        .find(|entry| entry.model.provider == "anthropic" && entry.model.id != "claude-opus-4-6")
+        .expect("another built-in anthropic model");
+    assert_eq!(other_anthropic.max_tool_iterations(), Some(120));
+}
+
+#[test]
+fn settings_json_per_model_and_per_provider_merge_and_precedence() {
+    let base: Config = serde_json::from_str(
+        r#"{
+  "maxToolIterations": 90,
+  "maxToolIterationsByProvider": {
+    "qwen4-local": 0,
+    "anthropic": 120
+  },
+  "maxToolIterationsByModel": {
+    "anthropic/claude-opus-4-6": 300,
+    "shared-model": 180
+  }
+}"#,
+    )
+    .expect("parse base config");
+    let overlay: Config = serde_json::from_str(
+        r#"{
+  "maxToolIterationsByProvider": {
+    "openai": 75
+  },
+  "maxToolIterationsByModel": {
+    "anthropic/claude-opus-4-6": 400
+  }
+}"#,
+    )
+    .expect("parse overlay config");
+
+    let merged = Config::merge(base, overlay);
+    let policy = MaxToolIterationsPolicy::from_overrides_and_config(None, None, &merged);
+
+    // 1. settings.json provider/model overrides everything below CLI/env.
+    assert_eq!(
+        policy.resolve("anthropic", "claude-opus-4-6", Some(25)),
+        400
+    );
+    // Case-insensitive provider/model lookup.
+    assert_eq!(
+        policy.resolve("ANTHROPIC", "CLAUDE-OPUS-4-6", Some(25)),
+        400
+    );
+    // Provider-qualified key does NOT match a different provider.
+    assert_eq!(policy.resolve("openrouter", "claude-opus-4-6", None), 90);
+    // Bare model key matches any provider when no provider/model key matches.
+    assert_eq!(policy.resolve("openai", "shared-model", Some(25)), 180);
+    // 2. settings.json per-provider overrides models.json and global.
+    assert_eq!(
+        policy.resolve("qwen4-local", "qwen4-35b-a3b", Some(25)),
+        MAX_TOOL_ITERATIONS_UNLIMITED
+    );
+    assert_eq!(policy.resolve("openai", "gpt-5", Some(25)), 75);
+    assert_eq!(
+        policy.resolve("anthropic", "claude-sonnet-4-5", Some(25)),
+        120
+    );
+    // 3. models.json per-model / per-provider overrides global.
+    assert_eq!(
+        policy.resolve("custom", "model-a", Some(0)),
+        MAX_TOOL_ITERATIONS_UNLIMITED
+    );
+    assert_eq!(policy.resolve("custom", "model-a", Some(60)), 60);
+    // 4. Global maxToolIterations applies when nothing more specific matches.
+    assert_eq!(policy.resolve("custom", "model-b", None), 90);
+
+    // 5. Built-in default applies when global is unset.
+    let empty_policy =
+        MaxToolIterationsPolicy::from_overrides_and_config(None, None, &Config::default());
+    assert_eq!(
+        empty_policy.resolve("custom", "model-b", None),
+        MAX_TOOL_ITERATIONS_DEFAULT
+    );
+
+    // 6. Env override beats settings.json and models.json.
+    let env_policy =
+        MaxToolIterationsPolicy::from_overrides_and_config(None, Some("unlimited"), &merged);
+    assert_eq!(
+        env_policy.resolve("anthropic", "claude-opus-4-6", Some(10)),
+        MAX_TOOL_ITERATIONS_UNLIMITED
+    );
+
+    // 7. CLI override beats env, settings.json, and models.json.
+    let cli_policy =
+        MaxToolIterationsPolicy::from_overrides_and_config(Some(15), Some("999"), &merged);
+    assert_eq!(
+        cli_policy.resolve("qwen4-local", "qwen4-35b-a3b", Some(0)),
+        15
+    );
+}
+
+#[test]
+fn agent_session_updates_max_tool_iterations_on_model_switch() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let models_path = temp.path().join("models.json");
+    std::fs::write(
+        &models_path,
+        r#"{
+  "providers": {
+    "qwen4-local": {
+      "baseUrl": "http://127.0.0.1:8000/v1",
+      "api": "openai-completions",
+      "authHeader": false,
+      "maxToolIterations": 0,
+      "models": [
+        { "id": "qwen4-35b-a3b" }
+      ]
+    },
+    "local-capped": {
+      "baseUrl": "http://127.0.0.1:8001/v1",
+      "api": "openai-completions",
+      "authHeader": false,
+      "models": [
+        { "id": "small-model", "maxToolIterations": 75 }
+      ]
+    },
+    "local-default": {
+      "baseUrl": "http://127.0.0.1:8002/v1",
+      "api": "openai-completions",
+      "authHeader": false,
+      "models": [
+        { "id": "plain-model" }
+      ]
+    }
+  }
+}"#,
+    )
+    .expect("write models.json");
+
+    let auth = AuthStorage::load(temp.path().join("auth.json")).expect("load auth");
+    let registry = ModelRegistry::load(&auth, Some(models_path));
+    let initial_entry = registry
+        .find("qwen4-local", "qwen4-35b-a3b")
+        .expect("initial entry");
+    let provider =
+        providers::create_provider_with_auth(&initial_entry, None, Some(&auth)).expect("provider");
+
+    let config: Config = serde_json::from_str(
+        r#"{
+  "maxToolIterations": 120,
+  "maxToolIterationsByModel": {
+    "local-default/plain-model": 40
+  }
+}"#,
+    )
+    .expect("parse config");
+    let policy = MaxToolIterationsPolicy::from_overrides_and_config(None, None, &config);
+
+    let agent = Agent::new(
+        provider,
+        ToolRegistry::new(&[], temp.path(), None),
+        AgentConfig::default(),
+    );
+    let session = Arc::new(Mutex::new(Session::in_memory()));
+    let mut agent_session =
+        AgentSession::new(agent, session, false, ResolvedCompactionSettings::default())
+            .with_auth_storage(auth.clone())
+            .with_model_registry(registry.clone())
+            .with_max_tool_iterations_policy(policy);
+
+    assert_eq!(
+        agent_session.agent.max_tool_iterations(),
+        MAX_TOOL_ITERATIONS_UNLIMITED
+    );
+
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .expect("build runtime");
+    runtime.block_on(async {
+        agent_session
+            .set_provider_model("local-capped", "small-model")
+            .await
+            .expect("switch to local-capped/small-model");
+        assert_eq!(agent_session.agent.max_tool_iterations(), 75);
+
+        agent_session
+            .set_provider_model("local-default", "plain-model")
+            .await
+            .expect("switch to local-default/plain-model");
+        assert_eq!(agent_session.agent.max_tool_iterations(), 40);
+
+        agent_session
+            .set_provider_model("qwen4-local", "qwen4-35b-a3b")
+            .await
+            .expect("switch back to qwen4-local/qwen4-35b-a3b");
+        assert_eq!(
+            agent_session.agent.max_tool_iterations(),
+            MAX_TOOL_ITERATIONS_UNLIMITED
+        );
+
+        // Explicit CLI override stays pinned across model switches.
+        let pinned_policy =
+            MaxToolIterationsPolicy::from_overrides_and_config(Some(15), None, &config);
+        agent_session.set_max_tool_iterations_policy(pinned_policy);
+        assert_eq!(agent_session.agent.max_tool_iterations(), 15);
+
+        agent_session
+            .set_provider_model("local-capped", "small-model")
+            .await
+            .expect("switch under CLI override");
+        assert_eq!(agent_session.agent.max_tool_iterations(), 15);
+    });
+}
+
+#[test]
+fn repeated_tool_call_detector_warns_then_breaks_and_resets_on_change() {
+    use pi::model::{ContentBlock, TextContent, ToolCall, ToolResultMessage};
+    use serde_json::json;
+
+    let make_call = |id: &str, args: serde_json::Value| ToolCall {
+        id: id.to_string(),
+        name: "bash".to_string(),
+        arguments: args,
+        thought_signature: None,
+    };
+    let make_result = |id: &str, text: &str| {
+        Arc::new(ToolResultMessage {
+            tool_call_id: id.to_string(),
+            tool_name: "bash".to_string(),
+            content: vec![ContentBlock::Text(TextContent::new(text))],
+            details: None,
+            is_error: false,
+            timestamp: 0,
+        })
+    };
+
+    let mut detector = RepeatedToolCallDetector::default();
+    let args_a = json!({"command": "echo hi", "timeout": 10});
+    // Same JSON object with reversed key insertion order must hash identically.
+    let args_b: serde_json::Value =
+        serde_json::from_str(r#"{"timeout": 10, "command": "echo hi"}"#).expect("parse json");
+
+    assert_eq!(
+        detector.observe(
+            &[make_call("c1", args_a.clone())],
+            &[make_result("c1", "hi")]
+        ),
+        RepeatedToolCallAction::Continue
+    );
+    assert_eq!(
+        detector.observe(
+            &[make_call("c2", args_b.clone())],
+            &[make_result("c2", "hi")]
+        ),
+        RepeatedToolCallAction::Continue
+    );
+    assert_eq!(
+        detector.observe(
+            &[make_call("c3", args_a.clone())],
+            &[make_result("c3", "hi")]
+        ),
+        RepeatedToolCallAction::Warn {
+            repeats: REPEATED_TOOL_CALL_WARN_THRESHOLD
+        }
+    );
+    assert_eq!(
+        detector.observe(&[make_call("c4", args_b)], &[make_result("c4", "hi")]),
+        RepeatedToolCallAction::Break {
+            repeats: REPEATED_TOOL_CALL_BREAK_THRESHOLD
+        }
+    );
+
+    // Different tool output resets the streak cleanly.
+    assert_eq!(
+        detector.observe(
+            &[make_call("c5", args_a.clone())],
+            &[make_result("c5", "changed")]
+        ),
+        RepeatedToolCallAction::Continue
+    );
+    // Empty calls reset the streak cleanly.
+    assert_eq!(detector.observe(&[], &[]), RepeatedToolCallAction::Continue);
+    assert_eq!(
+        detector.observe(&[make_call("c6", args_a)], &[make_result("c6", "changed")]),
+        RepeatedToolCallAction::Continue
     );
 }
