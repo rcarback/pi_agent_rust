@@ -561,12 +561,19 @@ impl OpenAIProvider {
         } else {
             Some(context.tools.iter().map(convert_tool_to_openai).collect())
         };
+        // Explicit compat.replayReasoningContent overrides the provider preset.
         // Morse carries reasoning_content through tool-result continuations,
         // even when the next request disables thinking or offers no more tools.
         // DeepSeek requires the field on requests that admit tools. The replay
         // helper accepts only unsigned history from this provider, API and model.
-        let replay_reasoning = canonical_provider_id(&self.provider) == Some("morse")
-            || (tools.is_some() && self.reasoning_style() == Some(ReasoningStyle::DeepSeek));
+        let replay_reasoning = self
+            .compat
+            .as_ref()
+            .and_then(|c| c.replay_reasoning_content)
+            .unwrap_or_else(|| {
+                canonical_provider_id(&self.provider) == Some("morse")
+                    || (tools.is_some() && self.reasoning_style() == Some(ReasoningStyle::DeepSeek))
+            });
         let messages = self.build_messages_with_role(context, system_role, replay_reasoning);
 
         // Determine which max-tokens field to populate based on compat config.

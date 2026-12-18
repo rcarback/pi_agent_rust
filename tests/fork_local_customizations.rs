@@ -14,7 +14,7 @@ use pi::autocomplete::{
 };
 use pi::compaction::ResolvedCompactionSettings;
 use pi::config::Config;
-use pi::models::ModelRegistry;
+use pi::models::{CompatConfig, ModelRegistry};
 use pi::package_manager::PackageManager;
 use pi::providers;
 use pi::resources::{LoadSkillsOptions, ResourceCliOptions, ResourceLoader, load_skills};
@@ -672,5 +672,175 @@ fn llm_compaction_disables_thinking_and_bounds_bulky_tool_payloads() {
         prompt.len() < 10_000,
         "expected compaction prompt to stay bounded, got {} bytes",
         prompt.len()
+    );
+}
+
+fn load_registry_from_models_json(json: &str) -> ModelRegistry {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let models_path = temp.path().join("models.json");
+    std::fs::write(&models_path, json).expect("write models.json");
+
+    let auth = AuthStorage::load(temp.path().join("auth.json")).expect("load auth");
+    let registry = ModelRegistry::load(&auth, Some(models_path));
+    assert!(
+        registry.error().is_none(),
+        "unexpected registry error: {:?}",
+        registry.error()
+    );
+    registry
+}
+
+fn context_with_prior_thinking_and_tool_result(
+    provider: &str,
+    model: &str,
+) -> pi::provider::Context<'static> {
+    use pi::model::{
+        AssistantMessage, ContentBlock, Message, StopReason, TextContent, ThinkingContent,
+        ToolCall, ToolResultMessage, Usage, UserContent, UserMessage,
+    };
+    use std::borrow::Cow;
+
+    pi::provider::Context {
+        system_prompt: None,
+        messages: Cow::Owned(vec![
+            Message::User(UserMessage {
+                content: UserContent::Text("Check directory".to_string()),
+                timestamp: 0,
+            }),
+            Message::Assistant(Arc::new(AssistantMessage {
+                content: vec![
+                    ContentBlock::Thinking(ThinkingContent {
+                        thinking: "step 1 thought".to_string(),
+                        thinking_signature: None,
+                    }),
+                    ContentBlock::ToolCall(ToolCall {
+                        id: "call_1".to_string(),
+                        name: "bash".to_string(),
+                        arguments: serde_json::json!({"command": "pwd"}),
+                        thought_signature: None,
+                    }),
+                ],
+                api: "openai-completions".to_string(),
+                provider: provider.to_string(),
+                model: model.to_string(),
+                usage: Usage::default(),
+                stop_reason: StopReason::ToolUse,
+                timestamp: 1,
+                ..AssistantMessage::default()
+            })),
+            Message::ToolResult(Arc::new(ToolResultMessage {
+                tool_call_id: "call_1".to_string(),
+                tool_name: "bash".to_string(),
+                content: vec![ContentBlock::Text(TextContent::new("/workspace"))],
+                details: None,
+                is_error: false,
+                timestamp: 2,
+            })),
+        ]),
+        tools: Cow::Owned(Vec::new()),
+    }
+}
+
+#[test]
+fn compat_replay_reasoning_content_deserializes_and_overrides() {
+    let json = r#"{
+      "providers": {
+        "qwen4-local": {
+          "baseUrl": "http://127.0.0.1:8000/v1",
+          "api": "openai-completions",
+          "compat": { "replayReasoningContent": true },
+          "models": [
+            { "id": "qwen4-35b-a3b", "name": "Qwen4", "reasoning": true },
+            { "id": "qwen4-other-compat", "name": "OtherCompat", "reasoning": true,
+              "compat": { "supportsTools": true } },
+            { "id": "qwen4-opt-out", "name": "OptOut", "reasoning": true,
+              "compat": { "replayReasoningContent": false } }
+          ]
+        }
+      }
+    }"#;
+    let registry = load_registry_from_models_json(json);
+    let inherited = registry
+        .find("qwen4-local", "qwen4-35b-a3b")
+        .expect("model");
+    assert_eq!(
+        inherited
+            .compat
+            .as_ref()
+            .and_then(|c| c.replay_reasoning_content),
+        Some(true)
+    );
+    let merged_inherited = registry
+        .find("qwen4-local", "qwen4-other-compat")
+        .expect("other-compat");
+    assert_eq!(
+        merged_inherited
+            .compat
+            .as_ref()
+            .and_then(|c| c.replay_reasoning_content),
+        Some(true)
+    );
+    let opt_out = registry
+        .find("qwen4-local", "qwen4-opt-out")
+        .expect("opt-out");
+    assert_eq!(
+        opt_out
+            .compat
+            .as_ref()
+            .and_then(|c| c.replay_reasoning_content),
+        Some(false)
+    );
+}
+
+#[test]
+fn openai_provider_replays_reasoning_content_when_compat_enabled() {
+    use pi::provider::StreamOptions;
+    use pi::providers::openai::OpenAIProvider;
+
+    let context = context_with_prior_thinking_and_tool_result("qwen4-local", "qwen4-35b-a3b");
+    let default_custom = OpenAIProvider::new("qwen4-35b-a3b").with_provider_name("qwen4-local");
+    let req_default_custom = default_custom.build_request(&context, &StreamOptions::default());
+    let serialized_default_custom = serde_json::to_value(&req_default_custom).expect("serialize");
+    assert!(
+        serialized_default_custom["messages"][1]
+            .get("reasoning_content")
+            .is_none()
+    );
+
+    let enabled = OpenAIProvider::new("qwen4-35b-a3b")
+        .with_provider_name("qwen4-local")
+        .with_compat(Some(CompatConfig {
+            supports_reasoning_effort: Some(true),
+            replay_reasoning_content: Some(true),
+            ..CompatConfig::default()
+        }));
+    let req_on = enabled.build_request(&context, &StreamOptions::default());
+    let serialized_on = serde_json::to_value(&req_on).expect("serialize");
+    assert_eq!(
+        serialized_on["messages"][1]["reasoning_content"],
+        "step 1 thought"
+    );
+
+    let morse_context = context_with_prior_thinking_and_tool_result("morse", "qwen4-35b-a3b");
+    let default_morse = OpenAIProvider::new("qwen4-35b-a3b").with_provider_name("morse");
+    let req_default_morse = default_morse.build_request(&morse_context, &StreamOptions::default());
+    let serialized_default_morse = serde_json::to_value(&req_default_morse).expect("serialize");
+    assert_eq!(
+        serialized_default_morse["messages"][1]["reasoning_content"],
+        "step 1 thought"
+    );
+
+    let disabled = OpenAIProvider::new("qwen4-35b-a3b")
+        .with_provider_name("morse")
+        .with_compat(Some(CompatConfig {
+            replay_reasoning_content: Some(false),
+            ..CompatConfig::default()
+        }));
+    let req_off = disabled.build_request(&morse_context, &StreamOptions::default());
+    let serialized_off = serde_json::to_value(&req_off).expect("serialize");
+    assert!(
+        serialized_off["messages"][1]
+            .get("reasoning_content")
+            .is_none()
     );
 }
