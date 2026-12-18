@@ -2462,7 +2462,8 @@ struct OpenAIMessage<'a> {
     tool_calls: Option<Vec<OpenAIToolCallRef<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_call_id: Option<&'a str>,
-    /// Native DeepSeek/Morse reasoning replay; omitted for other providers and roles.
+    /// Prior-turn reasoning replay (`DeepSeek`/`Morse` presets or explicit
+    /// `compat.replay_reasoning_content`); omitted when disabled and for non-assistant roles.
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_content: Option<Cow<'a, str>>,
     /// Opaque OpenRouter continuation, fenced by transport, provider, and model.

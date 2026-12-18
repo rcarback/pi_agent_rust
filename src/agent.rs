@@ -1009,6 +1009,17 @@ fn append_canonical_json_text(buf: &mut Vec<u8>, value: &Value) {
     }
 }
 
+const MAX_RESULT_SHINGLE_BYTES: usize = 65_536;
+const MAX_IMAGE_SHINGLE_PREFIX_BYTES: usize = 256;
+
+fn append_capped_shingle_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
+    let remaining = MAX_RESULT_SHINGLE_BYTES.saturating_sub(buf.len());
+    if remaining > 0 {
+        let take = bytes.len().min(remaining);
+        buf.extend_from_slice(&bytes[..take]);
+    }
+}
+
 #[derive(Debug)]
 struct FuzzyRoundSignature {
     tool_names: Vec<String>,
@@ -1042,29 +1053,36 @@ impl FuzzyRoundSignature {
         }
 
         let mut result_bytes = Vec::new();
-        for result in results {
+        'results: for result in results {
             for block in &result.content {
+                if result_bytes.len() >= MAX_RESULT_SHINGLE_BYTES {
+                    break 'results;
+                }
                 match block {
                     ContentBlock::Text(text) => {
                         if !result_bytes.is_empty() && !text.text.is_empty() {
-                            result_bytes.push(b'\n');
+                            append_capped_shingle_bytes(&mut result_bytes, b"\n");
                         }
-                        result_bytes.extend_from_slice(text.text.as_bytes());
+                        append_capped_shingle_bytes(&mut result_bytes, text.text.as_bytes());
                     }
                     ContentBlock::Image(image) => {
                         if !result_bytes.is_empty() {
-                            result_bytes.push(b'\n');
+                            append_capped_shingle_bytes(&mut result_bytes, b"\n");
                         }
-                        result_bytes.extend_from_slice(image.mime_type.as_bytes());
-                        result_bytes.push(b':');
-                        result_bytes.extend_from_slice(image.data.as_bytes());
+                        let prefix_len = image.data.len().min(MAX_IMAGE_SHINGLE_PREFIX_BYTES);
+                        let header = format!("{}:{}:", image.mime_type, image.data.len());
+                        append_capped_shingle_bytes(&mut result_bytes, header.as_bytes());
+                        append_capped_shingle_bytes(
+                            &mut result_bytes,
+                            &image.data.as_bytes()[..prefix_len],
+                        );
                     }
                     other => {
                         let rendered = serde_json::to_string(other).unwrap_or_default();
                         if !result_bytes.is_empty() && !rendered.is_empty() {
-                            result_bytes.push(b'\n');
+                            append_capped_shingle_bytes(&mut result_bytes, b"\n");
                         }
-                        result_bytes.extend_from_slice(rendered.as_bytes());
+                        append_capped_shingle_bytes(&mut result_bytes, rendered.as_bytes());
                     }
                 }
             }
@@ -1079,15 +1097,14 @@ impl FuzzyRoundSignature {
     }
 
     fn is_similar_to(&self, other: &Self) -> bool {
-        if self.tool_names != other.tool_names {
+        if self.tool_names != other.tool_names || self.range_selectors != other.range_selectors {
             return false;
         }
         let call_sim = jaccard_similarity(&self.call_shingles, &other.call_shingles);
-        let result_sim = jaccard_similarity(&self.result_shingles, &other.result_shingles);
-        let same_range_selectors = self.range_selectors == other.range_selectors;
-        (same_range_selectors && call_sim >= REPEATED_TOOL_CALL_CALL_SIMILARITY_HIGH)
+        call_sim >= REPEATED_TOOL_CALL_CALL_SIMILARITY_HIGH
             || (call_sim >= REPEATED_TOOL_CALL_CALL_SIMILARITY_PAIRED
-                && result_sim >= REPEATED_TOOL_CALL_RESULT_SIMILARITY_PAIRED)
+                && jaccard_similarity(&self.result_shingles, &other.result_shingles)
+                    >= REPEATED_TOOL_CALL_RESULT_SIMILARITY_PAIRED)
     }
 }
 
@@ -1099,6 +1116,7 @@ pub struct RepeatedToolCallDetector {
     consecutive_repeats: usize,
     last_signature: Option<FuzzyRoundSignature>,
     consecutive_fuzzy_repeats: usize,
+    last_match_was_fuzzy: bool,
 }
 
 impl RepeatedToolCallDetector {
@@ -1108,6 +1126,15 @@ impl RepeatedToolCallDetector {
         self.consecutive_repeats = 0;
         self.last_signature = None;
         self.consecutive_fuzzy_repeats = 0;
+        self.last_match_was_fuzzy = false;
+    }
+
+    /// Whether the most recent `Warn` or `Break` returned by [`Self::observe`]
+    /// fired from the near-duplicate (fuzzy) streak rather than the exact
+    /// SHA-256 digest streak (`false` on exact matches, `Continue`, or `reset`).
+    #[must_use]
+    pub const fn last_match_was_fuzzy(&self) -> bool {
+        self.last_match_was_fuzzy
     }
 
     /// Observe one completed round of local tool calls and their results.
@@ -1143,22 +1170,27 @@ impl RepeatedToolCallDetector {
         self.last_signature = Some(signature);
 
         if self.consecutive_repeats >= REPEATED_TOOL_CALL_BREAK_THRESHOLD {
+            self.last_match_was_fuzzy = false;
             RepeatedToolCallAction::Break {
                 repeats: self.consecutive_repeats,
             }
         } else if self.consecutive_fuzzy_repeats >= REPEATED_TOOL_CALL_FUZZY_BREAK_THRESHOLD {
+            self.last_match_was_fuzzy = true;
             RepeatedToolCallAction::Break {
                 repeats: self.consecutive_fuzzy_repeats,
             }
         } else if self.consecutive_repeats == REPEATED_TOOL_CALL_WARN_THRESHOLD {
+            self.last_match_was_fuzzy = false;
             RepeatedToolCallAction::Warn {
                 repeats: self.consecutive_repeats,
             }
         } else if self.consecutive_fuzzy_repeats == REPEATED_TOOL_CALL_FUZZY_WARN_THRESHOLD {
+            self.last_match_was_fuzzy = true;
             RepeatedToolCallAction::Warn {
                 repeats: self.consecutive_fuzzy_repeats,
             }
         } else {
+            self.last_match_was_fuzzy = false;
             RepeatedToolCallAction::Continue
         }
     }
@@ -1216,6 +1248,27 @@ pub fn repeated_tool_call_steering_text(repeats: usize) -> String {
          with identical output {repeats} times in a row. Stop repeating these calls and \
          either take a different action or present your final answer now."
     )
+}
+
+/// Steering prompt injected when near-duplicate tool calls repeat consecutively.
+#[must_use]
+pub fn fuzzy_repeated_tool_call_steering_text(repeats: usize) -> String {
+    format!(
+        "[runtime] Repeated tool-call loop detected: you ran near-duplicate tool call(s) \
+         {repeats} times in a row without meaningful progress. Stop repeating similar calls \
+         and either take a different action or present your final answer now."
+    )
+}
+
+/// Error message emitted when the loop breaker halts consecutive identical or
+/// near-duplicate tool-call rounds.
+#[must_use]
+pub fn repeated_tool_call_break_text(repeats: usize, is_fuzzy: bool) -> String {
+    if is_fuzzy {
+        format!("Repeated tool-call loop stopped after {repeats} near-duplicate consecutive rounds")
+    } else {
+        format!("Repeated tool-call loop stopped after {repeats} identical consecutive rounds")
+    }
 }
 
 /// Pure predicate: should we emit the one-shot iteration-budget warning at
@@ -5668,26 +5721,38 @@ impl Agent {
                     match repeated_tool_calls.observe(&tool_calls, &tool_results) {
                         RepeatedToolCallAction::Continue => {}
                         RepeatedToolCallAction::Warn { repeats } => {
+                            let is_fuzzy = repeated_tool_calls.last_match_was_fuzzy();
+                            let steering_text = if is_fuzzy {
+                                fuzzy_repeated_tool_call_steering_text(repeats)
+                            } else {
+                                repeated_tool_call_steering_text(repeats)
+                            };
                             let warning = Message::User(UserMessage {
-                                content: UserContent::Text(repeated_tool_call_steering_text(
-                                    repeats,
-                                )),
+                                content: UserContent::Text(steering_text),
                                 timestamp: Utc::now().timestamp_millis(),
                             });
                             steering_after_tools
                                 .get_or_insert_with(Vec::new)
                                 .push(QueuedAgentMessage::generated(warning));
-                            tracing::warn!(
-                                repeats,
-                                "repeated identical tool-call loop detected; injected steering nudge"
-                            );
+                            if is_fuzzy {
+                                tracing::warn!(
+                                    repeats,
+                                    "repeated near-duplicate tool-call loop detected; injected steering nudge"
+                                );
+                            } else {
+                                tracing::warn!(
+                                    repeats,
+                                    "repeated identical tool-call loop detected; injected steering nudge"
+                                );
+                            }
                         }
                         RepeatedToolCallAction::Break { repeats } => {
                             if let Some(steering) = steering_after_tools.take() {
                                 self.message_queue.restore_steering_front_lossless(steering);
                             }
-                            let error_message = format!(
-                                "Repeated tool-call loop stopped after {repeats} identical consecutive rounds"
+                            let error_message = repeated_tool_call_break_text(
+                                repeats,
+                                repeated_tool_calls.last_match_was_fuzzy(),
                             );
                             tracing::warn!(repeats, "{error_message}");
                             let stop_message = AssistantMessage {
@@ -26894,7 +26959,7 @@ impl AgentSession {
             } else {
                 entry.model.context_window
             });
-            self.apply_max_tool_iterations_for_entry(&entry);
+            self.apply_max_tool_iterations_for_entry(entry);
         } else {
             let options = self.agent.stream_options_mut();
             options.api_key = resolved_key;
