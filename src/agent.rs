@@ -595,12 +595,12 @@ pub fn tool_effect_batch_plan_evidence(
 /// default rather than failing the run.
 pub const MAX_TOOL_ITERATIONS_DEFAULT: usize = 50;
 
-/// Sanity ceiling for `max_tool_iterations` overrides.
-///
-/// Guards against runaway loops from a typo while still leaving plenty of
-/// room for long, multi-step agentic tasks (large refactors, multi-phase
-/// spec implementations).
-pub const MAX_TOOL_ITERATIONS_CEILING: usize = 1_000;
+/// Sentinel value representing an unlimited tool-iteration budget (no hard cap
+/// and no 80% handoff steering prompt).
+pub const MAX_TOOL_ITERATIONS_UNLIMITED: usize = usize::MAX;
+
+/// Upper bound constant retained for public API compatibility.
+pub const MAX_TOOL_ITERATIONS_CEILING: usize = usize::MAX;
 
 /// Maximum automatic continuations after an Anthropic `pause_turn` stop.
 ///
@@ -633,27 +633,22 @@ pub fn resolved_max_tool_iterations_default() -> usize {
 
 /// Pure resolver for `max_tool_iterations` string overrides.
 ///
-/// Returns [`MAX_TOOL_ITERATIONS_DEFAULT`] when input is `None`, empty,
-/// unparseable, zero, or above the ceiling — emitting a warning so a
-/// misconfigured cap is observable in logs rather than silently lost.
+/// Returns [`MAX_TOOL_ITERATIONS_DEFAULT`] when input is `None`, empty, or
+/// unparseable. Accepts `"0"`, `"unlimited"`, `"off"`, or `"none"`
+/// (case-insensitive) to disable the cap ([`MAX_TOOL_ITERATIONS_UNLIMITED`]).
 pub fn resolve_max_tool_iterations(raw_override: Option<&str>) -> usize {
     let Some(raw) = raw_override.map(str::trim).filter(|raw| !raw.is_empty()) else {
         return MAX_TOOL_ITERATIONS_DEFAULT;
     };
+    if raw == "0"
+        || raw.eq_ignore_ascii_case("unlimited")
+        || raw.eq_ignore_ascii_case("off")
+        || raw.eq_ignore_ascii_case("none")
+    {
+        return MAX_TOOL_ITERATIONS_UNLIMITED;
+    }
     match raw.parse::<usize>() {
-        Ok(0) => {
-            warn!(
-                "PI_MAX_TOOL_ITERATIONS=0 is invalid; falling back to {}",
-                MAX_TOOL_ITERATIONS_DEFAULT
-            );
-            MAX_TOOL_ITERATIONS_DEFAULT
-        }
-        Ok(n) if n > MAX_TOOL_ITERATIONS_CEILING => {
-            warn!(
-                "PI_MAX_TOOL_ITERATIONS={n} exceeds ceiling {MAX_TOOL_ITERATIONS_CEILING}; clamping to {MAX_TOOL_ITERATIONS_CEILING}"
-            );
-            MAX_TOOL_ITERATIONS_CEILING
-        }
+        Ok(0) => MAX_TOOL_ITERATIONS_UNLIMITED,
         Ok(n) => n,
         Err(err) => {
             warn!(
@@ -665,28 +660,14 @@ pub fn resolve_max_tool_iterations(raw_override: Option<&str>) -> usize {
     }
 }
 
-/// Clamp a CLI-parsed `Option<usize>` cap to the supported range.
+/// Resolve a CLI-parsed or config-parsed `Option<usize>` cap.
 ///
-/// Same semantics as [`resolve_max_tool_iterations`] but for values that
-/// have already been parsed by clap. Returns the effective cap, clamped
-/// to `[1, MAX_TOOL_ITERATIONS_CEILING]` with invalid values (None, 0)
-/// falling back to [`MAX_TOOL_ITERATIONS_DEFAULT`].
-pub fn clamp_max_tool_iterations(value: Option<usize>) -> usize {
+/// `None` returns [`MAX_TOOL_ITERATIONS_DEFAULT`]; `Some(0)` disables the cap
+/// ([`MAX_TOOL_ITERATIONS_UNLIMITED`]); any positive value is returned as-is.
+pub const fn clamp_max_tool_iterations(value: Option<usize>) -> usize {
     match value {
         None => MAX_TOOL_ITERATIONS_DEFAULT,
-        Some(0) => {
-            warn!(
-                "--max-tool-iterations=0 is invalid; falling back to {}",
-                MAX_TOOL_ITERATIONS_DEFAULT
-            );
-            MAX_TOOL_ITERATIONS_DEFAULT
-        }
-        Some(n) if n > MAX_TOOL_ITERATIONS_CEILING => {
-            warn!(
-                "--max-tool-iterations={n} exceeds ceiling {MAX_TOOL_ITERATIONS_CEILING}; clamping to {MAX_TOOL_ITERATIONS_CEILING}"
-            );
-            MAX_TOOL_ITERATIONS_CEILING
-        }
+        Some(0) => MAX_TOOL_ITERATIONS_UNLIMITED,
         Some(n) => n,
     }
 }
@@ -694,15 +675,12 @@ pub fn clamp_max_tool_iterations(value: Option<usize>) -> usize {
 /// Pure predicate: should we emit the one-shot iteration-budget warning at
 /// the current iteration, given the configured cap?
 ///
-/// Fires when `current >= (max * 4) / 5` and `max >= ITERATION_WARN_MIN_CAP`.
-/// Caller is responsible for tracking fire-once state so the steering message
-/// only injects once per run-loop. Stateless and integer-only so it's safe to
-/// call inside the hot loop. Uses `saturating_mul` so an SDK caller that
-/// writes `AgentConfig::max_tool_iterations = usize::MAX` directly (bypassing
-/// the resolvers' clamp) gets a sane "never warn" rather than wrap-around to
-/// a tiny threshold.
+/// Returns `false` when `max == MAX_TOOL_ITERATIONS_UNLIMITED` (`usize::MAX`)
+/// or `max < ITERATION_WARN_MIN_CAP`. Otherwise fires when
+/// `current >= (max * 4) / 5`.
 pub const fn should_warn_at_iteration_threshold(current: usize, max: usize) -> bool {
-    max >= ITERATION_WARN_MIN_CAP
+    max != MAX_TOOL_ITERATIONS_UNLIMITED
+        && max >= ITERATION_WARN_MIN_CAP
         && current >= max.saturating_mul(ITERATION_WARN_NUMERATOR) / ITERATION_WARN_DENOMINATOR
 }
 
@@ -4688,7 +4666,9 @@ impl Agent {
                             "tool-iteration budget at >=80%; injected handoff steering message"
                         );
                     }
-                    if iterations > self.config.max_tool_iterations {
+                    if self.config.max_tool_iterations != MAX_TOOL_ITERATIONS_UNLIMITED
+                        && iterations > self.config.max_tool_iterations
+                    {
                         let error_message = format!(
                             "Maximum tool iterations ({}) exceeded",
                             self.config.max_tool_iterations

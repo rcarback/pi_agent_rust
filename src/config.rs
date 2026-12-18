@@ -58,9 +58,13 @@ pub struct Config {
     /// authorization URL, which becomes effectively impossible to copy out
     /// when the TUI captures every mouse event. See pi_agent_rust#78.
     ///
-    /// Env override: `PI_NO_MOUSE_CAPTURE=1`.
+    /// Env override: `PI_NO_MOUSE_CAPTURE=1` (or `0` to re-enable mouse capture).
     #[serde(alias = "disableMouseCapture", alias = "noMouseCapture")]
     pub disable_mouse_capture: Option<bool>,
+    /// Maximum tool-call iterations per agent turn (`0` disables the cap and
+    /// the 80% handoff prompt).
+    #[serde(alias = "maxToolIterations")]
+    pub max_tool_iterations: Option<usize>,
 
     // Model Configuration
     #[serde(alias = "defaultProvider")]
@@ -1155,6 +1159,7 @@ impl Config {
             hide_thinking_block: other.hide_thinking_block.or(base.hide_thinking_block),
             show_hardware_cursor: other.show_hardware_cursor.or(base.show_hardware_cursor),
             disable_mouse_capture: other.disable_mouse_capture.or(base.disable_mouse_capture),
+            max_tool_iterations: other.max_tool_iterations.or(base.max_tool_iterations),
 
             // Model Configuration
             default_provider: other.default_provider.or(base.default_provider),

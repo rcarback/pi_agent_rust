@@ -2756,13 +2756,19 @@ async fn run(
     };
 
     let enabled_tools = cli.enabled_tools(&config);
-    // CLI flag wins; fall back to PI_MAX_TOOL_ITERATIONS env, then default.
-    // `clamp_max_tool_iterations` keeps invalid values out of the loop and
-    // emits a warning instead of failing the run.
+    // Precedence: CLI flag > PI_MAX_TOOL_ITERATIONS env > settings.json > default.
+    // 0 (or "unlimited"/"off"/"none" via env) disables both the cap and the 80%
+    // handoff steering prompt.
     let max_tool_iterations = if cli.max_tool_iterations.is_some() {
         pi::agent::clamp_max_tool_iterations(cli.max_tool_iterations)
+    } else if let Ok(raw) = std::env::var("PI_MAX_TOOL_ITERATIONS")
+        && !raw.trim().is_empty()
+    {
+        pi::agent::resolve_max_tool_iterations(Some(&raw))
+    } else if let Some(configured) = config.max_tool_iterations {
+        pi::agent::clamp_max_tool_iterations(Some(configured))
     } else {
-        pi::agent::resolved_max_tool_iterations_default()
+        pi::agent::MAX_TOOL_ITERATIONS_DEFAULT
     };
     // Approval mode (bd-cv653.3.19): CLI flags override config.
     let approval_mode = if cli.yolo {
@@ -2940,11 +2946,11 @@ async fn run(
                 web_remote: cli.web_companion.take(),
                 web_remote_mode: cli.web_remote_mode,
                 markdown_spacing: config.markdown_spacing(),
-                // Resolved exactly as the classic stack resolves it; the
-                // `--no-mouse-capture` flag has already been folded into
-                // `config.disable_mouse_capture` above.
+                // Default mouse capture OFF so native terminal select and copy/paste
+                // work out of the box. Opt back in via `disableMouseCapture: false`
+                // or `PI_NO_MOUSE_CAPTURE=0`.
                 disable_mouse_capture: config.disable_mouse_capture.unwrap_or_else(|| {
-                    std::env::var("PI_NO_MOUSE_CAPTURE").is_ok_and(|val| val == "1")
+                    !std::env::var("PI_NO_MOUSE_CAPTURE").is_ok_and(|val| val == "0")
                 }),
                 // `/share` on this stack (bd-ydz1t.1) runs the same gh flow
                 // the classic stack does, so it reads the same setting.

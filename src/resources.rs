@@ -731,11 +731,17 @@ impl ResourceLoader {
     }
 
     pub fn expand_input(&self, text: &str) -> String {
-        let mut expanded = text.to_string();
-        if self.enable_skill_commands {
-            expanded = expand_skill_command(&expanded, &self.skills);
+        if self.enable_skill_commands && text.starts_with("/skill:") {
+            return expand_skill_command(text, &self.skills);
         }
-        expand_prompt_template(&expanded, &self.prompts)
+        let expanded = expand_prompt_template(text, &self.prompts);
+        if expanded != text {
+            return expanded;
+        }
+        if self.enable_skill_commands {
+            return expand_bare_skill_command(text, &self.skills);
+        }
+        expanded
     }
 
     /// Expand an explicitly invoked side template without reinterpreting its
@@ -2121,9 +2127,24 @@ fn expand_skill_command(text: &str, skills: &[Skill]) -> String {
     }
 
     let (name, args) = split_command_name_and_args(text, 7);
+    render_skill_expansion(name, args, text, skills)
+}
 
-    let Some(skill) = skills.iter().find(|s| s.name == name && s.user_invocable) else {
+fn expand_bare_skill_command(text: &str, skills: &[Skill]) -> String {
+    if !text.starts_with('/') || text.starts_with("/skill:") {
         return text.to_string();
+    }
+
+    let (name, args) = split_command_name_and_args(text, 1);
+    if name.is_empty() {
+        return text.to_string();
+    }
+    render_skill_expansion(name, args, text, skills)
+}
+
+fn render_skill_expansion(name: &str, args: &str, original: &str, skills: &[Skill]) -> String {
+    let Some(skill) = skills.iter().find(|s| s.name == name && s.user_invocable) else {
+        return original.to_string();
     };
 
     match read_resource_file_bounded(&skill.file_path, "Skill") {
@@ -2147,7 +2168,7 @@ fn expand_skill_command(text: &str, skills: &[Skill]) -> String {
                 "Warning: Failed to read skill {}: {err}",
                 skill.file_path.display()
             );
-            text.to_string()
+            original.to_string()
         }
     }
 }
@@ -4780,6 +4801,49 @@ still frontmatter",
     fn test_expand_skill_command_non_skill_prefix_returns_input() {
         let result = expand_skill_command("plain text", &[]);
         assert_eq!(result, "plain text");
+    }
+
+    #[test]
+    fn test_expand_input_expands_bare_skill_and_prefers_prompt_template() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let skill_file = tmp.path().join("SKILL.md");
+        std::fs::write(
+            &skill_file,
+            "---\nname: writing-plans\n---\nWrite a plan.\n",
+        )
+        .expect("write skill");
+        let mut resources = ResourceLoader::empty(true);
+        resources.skills.push(Skill {
+            name: "writing-plans".to_string(),
+            description: "Write plans".to_string(),
+            file_path: skill_file.clone(),
+            base_dir: tmp.path().to_path_buf(),
+            source: "test".to_string(),
+            disable_model_invocation: false,
+            user_invocable: true,
+        });
+
+        let bare = resources.expand_input("/writing-plans build feature");
+        assert!(bare.contains("<skill name=\"writing-plans\""));
+        assert!(bare.contains("Write a plan."));
+        assert!(bare.contains("build feature"));
+
+        // A prompt template with the same name takes precedence over bare `/<skill>`,
+        // while explicit `/skill:<name>` still resolves the skill.
+        resources.prompts.push(PromptTemplate {
+            name: "writing-plans".to_string(),
+            description: "Template override".to_string(),
+            content: "Template body $1".to_string(),
+            side: false,
+            source: "test".to_string(),
+            file_path: tmp.path().join("writing-plans.md"),
+        });
+        assert_eq!(
+            resources.expand_input("/writing-plans arg1"),
+            "Template body arg1"
+        );
+        let explicit = resources.expand_input("/skill:writing-plans arg1");
+        assert!(explicit.contains("<skill name=\"writing-plans\""));
     }
 
     // ── parse_command_args edge cases ──────────────────────────────────

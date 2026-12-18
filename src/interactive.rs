@@ -2018,15 +2018,12 @@ pub async fn run_interactive(
     let show_hardware_cursor = config
         .show_hardware_cursor
         .unwrap_or_else(|| std::env::var("PI_HARDWARE_CURSOR").is_ok_and(|val| val == "1"));
-    // Mouse capture defaults ON (preserves existing in-app wheel-scroll
-    // behaviour). Users on Windows/CMD/Windows Terminal can opt out via
-    // `--no-mouse-capture`, `disable_mouse_capture: true` in settings, or
-    // `PI_NO_MOUSE_CAPTURE=1` env var to restore terminal-native click-to-
-    // select / right-click-paste / Shift-Insert. See pi_agent_rust#78 for
-    // the OAuth-flow copy-out problem this solves.
+    // Default mouse capture OFF so native terminal click-to-select and
+    // copy/paste work out of the box. Opt back in via
+    // `disableMouseCapture: false` in settings or `PI_NO_MOUSE_CAPTURE=0`.
     let disable_mouse_capture = config
         .disable_mouse_capture
-        .unwrap_or_else(|| std::env::var("PI_NO_MOUSE_CAPTURE").is_ok_and(|val| val == "1"));
+        .unwrap_or_else(|| !std::env::var("PI_NO_MOUSE_CAPTURE").is_ok_and(|val| val == "0"));
     let mut stdout = std::io::stdout();
     if show_hardware_cursor {
         let _ = crossterm::execute!(stdout, cursor::Show);

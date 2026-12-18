@@ -4364,10 +4364,22 @@ mod tests {
     }
 
     #[test]
-    fn resolve_max_tool_iterations_rejects_zero_and_invalid() {
+    fn resolve_max_tool_iterations_accepts_unlimited_and_rejects_invalid() {
         assert_eq!(
             resolve_max_tool_iterations(Some("0")),
-            MAX_TOOL_ITERATIONS_DEFAULT
+            MAX_TOOL_ITERATIONS_UNLIMITED
+        );
+        assert_eq!(
+            resolve_max_tool_iterations(Some("unlimited")),
+            MAX_TOOL_ITERATIONS_UNLIMITED
+        );
+        assert_eq!(
+            resolve_max_tool_iterations(Some("OFF")),
+            MAX_TOOL_ITERATIONS_UNLIMITED
+        );
+        assert_eq!(
+            resolve_max_tool_iterations(Some("none")),
+            MAX_TOOL_ITERATIONS_UNLIMITED
         );
         assert_eq!(
             resolve_max_tool_iterations(Some("not-a-number")),
@@ -4392,30 +4404,24 @@ mod tests {
     }
 
     #[test]
-    fn resolve_max_tool_iterations_clamps_above_ceiling() {
-        assert_eq!(
-            resolve_max_tool_iterations(Some("99999")),
-            MAX_TOOL_ITERATIONS_CEILING
-        );
-        // The ceiling itself should pass through unchanged.
-        assert_eq!(
-            resolve_max_tool_iterations(Some("1000")),
-            MAX_TOOL_ITERATIONS_CEILING
-        );
+    fn resolve_max_tool_iterations_preserves_large_values() {
+        assert_eq!(resolve_max_tool_iterations(Some("99999")), 99999);
+        assert_eq!(resolve_max_tool_iterations(Some("1000")), 1000);
     }
 
     #[test]
     fn clamp_max_tool_iterations_matches_resolve_semantics() {
-        // None -> default, 0 -> default (with warning), >ceiling -> ceiling.
+        // None -> default, 0 -> unlimited, positive values pass through unclamped.
         assert_eq!(clamp_max_tool_iterations(None), MAX_TOOL_ITERATIONS_DEFAULT);
         assert_eq!(
             clamp_max_tool_iterations(Some(0)),
-            MAX_TOOL_ITERATIONS_DEFAULT
+            MAX_TOOL_ITERATIONS_UNLIMITED
         );
         assert_eq!(clamp_max_tool_iterations(Some(7)), 7);
+        assert_eq!(clamp_max_tool_iterations(Some(50_000)), 50_000);
         assert_eq!(
             clamp_max_tool_iterations(Some(usize::MAX)),
-            MAX_TOOL_ITERATIONS_CEILING
+            MAX_TOOL_ITERATIONS_UNLIMITED
         );
     }
 
@@ -4467,22 +4473,18 @@ mod tests {
     }
 
     #[test]
-    fn iteration_warning_handles_overflow_resistant_caps() {
-        // SDK callers that write `AgentConfig::max_tool_iterations = usize::MAX`
-        // directly bypass the resolvers' clamp. Without `saturating_mul`,
-        // `max * 4` would wrap to a tiny number and the warning would fire
-        // on iteration ~0. The saturating multiply pins the threshold at
-        // (saturated) usize::MAX / 5, so the warning effectively never
-        // fires for absurd caps — which is the safer default.
-        assert!(!should_warn_at_iteration_threshold(1_000_000, usize::MAX));
+    fn iteration_warning_never_fires_when_unlimited() {
         assert!(!should_warn_at_iteration_threshold(
-            usize::MAX / 6,
-            usize::MAX
+            1_000_000,
+            MAX_TOOL_ITERATIONS_UNLIMITED
         ));
-        // Conversely, a current at the saturated threshold should fire.
-        assert!(should_warn_at_iteration_threshold(
+        assert!(!should_warn_at_iteration_threshold(
             usize::MAX / 5,
-            usize::MAX
+            MAX_TOOL_ITERATIONS_UNLIMITED
+        ));
+        assert!(!should_warn_at_iteration_threshold(
+            usize::MAX,
+            MAX_TOOL_ITERATIONS_UNLIMITED
         ));
     }
 

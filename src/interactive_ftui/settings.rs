@@ -462,6 +462,21 @@ impl SettingsController {
         Ok(())
     }
 
+    /// Save an interactive `/model` or model-cycle choice as the default
+    /// provider and model so the next launch starts with it.
+    pub(super) fn save_default_model(&mut self, provider: &str, model: &str) -> Result<()> {
+        Config::patch_settings_to_path(
+            &self.path,
+            serde_json::json!({
+                "defaultProvider": provider,
+                "defaultModel": model,
+            }),
+        )?;
+        self.config.default_provider = Some(provider.to_string());
+        self.config.default_model = Some(model.to_string());
+        Ok(())
+    }
+
     pub(super) const fn config(&self) -> &Config {
         &self.config
     }
@@ -884,5 +899,32 @@ mod tests {
         assert_eq!(loaded.theme.as_deref(), Some("solarized"));
         assert_eq!(loaded.hide_thinking_block, Some(true));
         assert_eq!(settings.config().theme.as_deref(), Some("solarized"));
+    }
+
+    #[test]
+    fn save_default_model_persists_provider_and_model_and_keeps_other_settings() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("settings.json");
+        std::fs::write(&path, r#"{"hideThinkingBlock": true}"#).expect("seed settings");
+        let handle = handle();
+        let mut settings = SettingsController::new(Config::default(), path.clone(), &handle);
+
+        settings
+            .save_default_model("qwen4-local", "qwen4-35b-a3b")
+            .expect("save default model");
+
+        let loaded: Config =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("saved")).expect("JSON");
+        assert_eq!(loaded.default_provider.as_deref(), Some("qwen4-local"));
+        assert_eq!(loaded.default_model.as_deref(), Some("qwen4-35b-a3b"));
+        assert_eq!(loaded.hide_thinking_block, Some(true));
+        assert_eq!(
+            settings.config().default_provider.as_deref(),
+            Some("qwen4-local")
+        );
+        assert_eq!(
+            settings.config().default_model.as_deref(),
+            Some("qwen4-35b-a3b")
+        );
     }
 }

@@ -316,13 +316,45 @@ impl AutocompleteProvider {
             }
         }
 
-        // Skills (`/skill:<name>`) — listed here too so skills are
-        // discoverable from a bare `/` or partial prefix, not only after the
-        // user already knows to type the literal `/skill:` prefix.
+        // Skills: suggest bare `/<name>` when unshadowed by a built-in command,
+        // extension command, or prompt template, and also match `/skill:<name>`
+        // when the user starts typing `skill:`.
         if self.catalog.enable_skill_commands {
+            let shadowed_names = |name: &str| {
+                builtin_slash_commands().iter().any(|cmd| cmd.name == name)
+                    || self
+                        .catalog
+                        .extension_commands
+                        .iter()
+                        .any(|cmd| cmd.name == name)
+                    || self
+                        .catalog
+                        .prompt_templates
+                        .iter()
+                        .any(|template| template.name == name)
+            };
             for skill in &self.catalog.skills {
+                if !shadowed_names(&skill.name)
+                    && let Some((is_prefix, score)) = fuzzy_match_score(&skill.name, query)
+                {
+                    let label = format!("/{}", skill.name);
+                    items.push(ScoredItem {
+                        is_prefix,
+                        score,
+                        kind_rank: kind_rank(AutocompleteItemKind::Skill),
+                        label: label.clone(),
+                        item: AutocompleteItem {
+                            kind: AutocompleteItemKind::Skill,
+                            label: label.clone(),
+                            insert: label,
+                            description: skill.description.clone(),
+                        },
+                    });
+                }
                 let full = format!("skill:{}", skill.name);
-                if let Some((is_prefix, score)) = fuzzy_match_score(&full, query) {
+                if (query.is_empty() || "skill:".starts_with(query) || shadowed_names(&skill.name))
+                    && let Some((is_prefix, score)) = fuzzy_match_score(&full, query)
+                {
                     let label = format!("/{full}");
                     items.push(ScoredItem {
                         is_prefix,
@@ -1768,6 +1800,14 @@ mod tests {
                 resp.items
             );
         }
+        let bare = provider.suggest("/rust", "/rust".len());
+        assert!(
+            bare.items
+                .iter()
+                .any(|item| item.insert == "/rustfmt" && item.kind == AutocompleteItemKind::Skill),
+            "expected bare /rustfmt suggestion for /rust, got: {:?}",
+            bare.items
+        );
     }
 
     #[test]
