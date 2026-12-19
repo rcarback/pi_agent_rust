@@ -3148,6 +3148,7 @@ async fn run(
     // The same registry the pre-warmed extension runtime resolves
     // `pi.tool` hostcalls through (bd-4t6oz).
     let mut agent = Agent::with_shared_tools(provider, shared_tools.clone(), agent_config);
+    agent.set_tool_output_clip(config.resolved_tool_output_clip_settings());
     agent.restore_session_plan_restrictions(&session)?;
     let session_arc = Arc::new(Mutex::new(session));
     let compaction_settings =

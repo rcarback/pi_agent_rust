@@ -17,8 +17,17 @@ use pi::auth::AuthStorage;
 use pi::autocomplete::{
     AutocompleteCatalog, AutocompleteItemKind, AutocompleteProvider, NamedEntry,
 };
-use pi::compaction::ResolvedCompactionSettings;
-use pi::config::Config;
+use pi::compaction::{
+    AutoCompactionMethod, AutoCompactionMode, CompactionPreparation, CompactionPrivacy,
+    CompactionReader, CompactionRenderMode, FileOperations, ResolvedCompactionSettings,
+    ResolvedIdleShakeSettings, ShakeProjection, build_shake_summary, compact_auto,
+    compaction_preparation_from_value, compaction_preparation_to_value,
+    prepare_idle_shake_for_model, shake_first_needs_summary,
+};
+use pi::config::{
+    CompactionSettings, Config, IdleShakeSettings, ResolvedToolOutputClipSettings,
+    ToolOutputClipSettings,
+};
 use pi::models::{CompatConfig, ModelRegistry};
 use pi::package_manager::PackageManager;
 use pi::providers;
@@ -1425,4 +1434,2624 @@ fn openai_provider_replays_reasoning_content_when_compat_enabled() {
             .get("reasoning_content")
             .is_none()
     );
+}
+
+#[test]
+fn smart_autocompaction_config_defaults_and_camel_case_parsing() {
+    assert_eq!(
+        AutoCompactionMode::default(),
+        AutoCompactionMode::ShakeFirst
+    );
+
+    let default_config = Config::default();
+    assert_eq!(
+        default_config.compaction_mode(),
+        AutoCompactionMode::ShakeFirst
+    );
+    assert_eq!(
+        default_config.resolved_tool_output_clip_settings(),
+        ResolvedToolOutputClipSettings {
+            enabled: true,
+            max_bytes: 24_576,
+            max_lines: 300,
+        }
+    );
+
+    let default_resolved = default_config.resolved_compaction_settings(262_144);
+    assert_eq!(default_resolved.mode, AutoCompactionMode::ShakeFirst);
+    assert!(
+        (default_resolved.shake_target_headroom_percent - 15.0).abs() < f64::EPSILON,
+        "expected default shake_target_headroom_percent 15.0, got {}",
+        default_resolved.shake_target_headroom_percent
+    );
+    assert_eq!(
+        default_resolved.idle_shake,
+        ResolvedIdleShakeSettings {
+            enabled: true,
+            min_context_percent: 45.0,
+            min_reclaim_tokens: 25_000,
+            min_reclaim_percent: 20.0,
+        }
+    );
+
+    let parsed: Config = serde_json::from_str(
+        r#"{
+            "compaction": {
+                "thresholdPercent": 85,
+                "shakeTargetHeadroomPercent": 15,
+                "idleShake": {
+                    "enabled": true,
+                    "minContextPercent": 50,
+                    "minReclaimTokens": 30000,
+                    "minReclaimPercent": 25
+                }
+            },
+            "toolOutputClip": {
+                "enabled": false,
+                "maxBytes": 16384,
+                "maxLines": 200
+            }
+        }"#,
+    )
+    .expect("parse smart autocompaction camelCase JSON");
+
+    let raw_compaction = parsed.compaction.as_ref().expect("compaction section");
+    assert_eq!(raw_compaction.threshold_percent, Some(85.0));
+    assert_eq!(raw_compaction.shake_target_headroom_percent, Some(15.0));
+    assert_eq!(
+        raw_compaction.idle_shake,
+        Some(IdleShakeSettings {
+            enabled: Some(true),
+            min_context_percent: Some(50.0),
+            min_reclaim_tokens: Some(30_000),
+            min_reclaim_percent: Some(25.0),
+        })
+    );
+    assert_eq!(
+        parsed.tool_output_clip,
+        Some(ToolOutputClipSettings {
+            enabled: Some(false),
+            max_bytes: Some(16_384),
+            max_lines: Some(200),
+        })
+    );
+
+    let resolved = parsed.resolved_compaction_settings(262_144);
+    assert!(resolved.enabled);
+    assert_eq!(resolved.context_window_tokens, 262_144);
+    assert_eq!(resolved.threshold_percent, Some(85.0));
+    assert_eq!(resolved.mode, AutoCompactionMode::ShakeFirst);
+    assert!((resolved.shake_target_headroom_percent - 15.0).abs() < f64::EPSILON);
+    assert_eq!(
+        resolved.idle_shake,
+        ResolvedIdleShakeSettings {
+            enabled: true,
+            min_context_percent: 50.0,
+            min_reclaim_tokens: 30_000,
+            min_reclaim_percent: 25.0,
+        }
+    );
+    assert_eq!(
+        parsed.resolved_tool_output_clip_settings(),
+        ResolvedToolOutputClipSettings {
+            enabled: false,
+            max_bytes: 16_384,
+            max_lines: 200,
+        }
+    );
+
+    // Field-wise merge across global and project overlays (including snake_case).
+    let overlay: Config = serde_json::from_str(
+        r#"{
+            "compaction": {
+                "shake_target_headroom_percent": 20,
+                "idle_shake": {
+                    "enabled": false,
+                    "min_reclaim_tokens": 40000
+                }
+            },
+            "tool_output_clip": {
+                "max_lines": 150
+            }
+        }"#,
+    )
+    .expect("parse snake_case overlay");
+    let merged = Config::merge(parsed, overlay);
+    let merged_resolved = merged.resolved_compaction_settings(262_144);
+    assert_eq!(merged_resolved.threshold_percent, Some(85.0));
+    assert!((merged_resolved.shake_target_headroom_percent - 20.0).abs() < f64::EPSILON);
+    assert_eq!(
+        merged_resolved.idle_shake,
+        ResolvedIdleShakeSettings {
+            enabled: false,
+            min_context_percent: 50.0,
+            min_reclaim_tokens: 40_000,
+            min_reclaim_percent: 25.0,
+        }
+    );
+    assert_eq!(
+        merged.resolved_tool_output_clip_settings(),
+        ResolvedToolOutputClipSettings {
+            enabled: false,
+            max_bytes: 16_384,
+            max_lines: 150,
+        }
+    );
+
+    // Extension preparation JSON round-trip and defaults when absent.
+    let prep = CompactionPreparation {
+        first_kept_entry_id: "entry-1".to_string(),
+        messages_to_summarize: Vec::new(),
+        turn_prefix_messages: Vec::new(),
+        is_split_turn: false,
+        tokens_before: 100_000,
+        retained_tokens: Some(10_000),
+        previous_summary: None,
+        file_ops: FileOperations::default(),
+        settings: merged_resolved.clone(),
+    };
+    let value = compaction_preparation_to_value(&prep);
+    let round_tripped =
+        compaction_preparation_from_value(&value).expect("round-trip preparation JSON");
+    assert!((round_tripped.settings.shake_target_headroom_percent - 20.0).abs() < f64::EPSILON);
+    assert_eq!(
+        round_tripped.settings.idle_shake,
+        merged_resolved.idle_shake
+    );
+
+    let mut legacy_value = value;
+    let settings_obj = legacy_value["settings"]
+        .as_object_mut()
+        .expect("settings object");
+    settings_obj.remove("shakeTargetHeadroomPercent");
+    settings_obj.remove("idleShake");
+    settings_obj.remove("autoMode");
+    let defaulted = compaction_preparation_from_value(&legacy_value)
+        .expect("legacy preparation defaults new fields");
+    assert_eq!(defaulted.settings.mode, AutoCompactionMode::ShakeFirst);
+    assert!((defaulted.settings.shake_target_headroom_percent - 15.0).abs() < f64::EPSILON);
+    assert_eq!(
+        defaulted.settings.idle_shake,
+        ResolvedIdleShakeSettings::default()
+    );
+}
+
+#[test]
+fn smart_autocompaction_config_validation_and_shake_target_tokens() {
+    use serde::Deserialize as _;
+    use serde::de::IntoDeserializer as _;
+
+    let parsed: Config = serde_json::from_str(
+        r#"{
+            "compaction": {
+                "thresholdPercent": 85,
+                "shakeTargetHeadroomPercent": 15
+            }
+        }"#,
+    )
+    .expect("parse compaction threshold and headroom");
+    let resolved = parsed.resolved_compaction_settings(262_144);
+    assert_eq!(resolved.trigger_tokens(), 222_822);
+    assert_eq!(resolved.shake_target_tokens(), 183_501);
+
+    // Saturating subtraction and non-finite / non-positive headroom handling.
+    let mut low_trigger = resolved.clone();
+    low_trigger.threshold_tokens = Some(20_000);
+    assert_eq!(low_trigger.trigger_tokens(), 20_000);
+    assert_eq!(low_trigger.shake_target_tokens(), 0);
+
+    for ignored_headroom in [0.0, -5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut copy = resolved.clone();
+        copy.shake_target_headroom_percent = ignored_headroom;
+        assert_eq!(copy.shake_target_tokens(), 222_822);
+    }
+
+    // Out-of-range percentages (<= 0, > 100, non-finite) fail deserialization.
+    for bad_percent in [
+        "0", "0.0", "-1", "-0.01", "100.01", "150", "1e999", "\"NaN\"",
+    ] {
+        for json in [
+            format!(r#"{{"compaction":{{"thresholdPercent":{bad_percent}}}}}"#),
+            format!(r#"{{"compaction":{{"shakeTargetHeadroomPercent":{bad_percent}}}}}"#),
+            format!(r#"{{"compaction":{{"idleShake":{{"minContextPercent":{bad_percent}}}}}}}"#),
+            format!(r#"{{"compaction":{{"idleShake":{{"minReclaimPercent":{bad_percent}}}}}}}"#),
+        ] {
+            assert!(
+                serde_json::from_str::<Config>(&json).is_err(),
+                "expected invalid percentage JSON to fail: {json}"
+            );
+        }
+    }
+
+    // True IEEE-754 NaN and +/-Infinity values also fail custom percent deserializers.
+    for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let headroom_de = serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+            [("shakeTargetHeadroomPercent", non_finite)].into_iter(),
+        );
+        assert!(CompactionSettings::deserialize(headroom_de).is_err());
+
+        for field in ["minContextPercent", "minReclaimPercent"] {
+            let idle_de = serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+                [(field, non_finite)].into_iter(),
+            );
+            assert!(IdleShakeSettings::deserialize(idle_de).is_err());
+        }
+    }
+    let _ =
+        1.0_f64.into_deserializer() as serde::de::value::F64Deserializer<serde::de::value::Error>;
+
+    // Zero maxBytes or maxLines fail deserialization.
+    for bad_clip_json in [
+        r#"{"toolOutputClip":{"maxBytes":0}}"#,
+        r#"{"toolOutputClip":{"maxLines":0}}"#,
+        r#"{"tool_output_clip":{"max_bytes":0}}"#,
+        r#"{"tool_output_clip":{"max_lines":0}}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Config>(bad_clip_json).is_err(),
+            "expected zero clip bound to fail: {bad_clip_json}"
+        );
+    }
+}
+
+fn history_line_count(text: &str) -> usize {
+    if text.is_empty() {
+        0
+    } else {
+        text.split('\n').count()
+    }
+}
+
+fn clip_history_text(
+    tool_name: &str,
+    tool_call_id: &str,
+    text: &str,
+    is_error: bool,
+    settings: &ResolvedToolOutputClipSettings,
+    root: &std::path::Path,
+    details: Option<serde_json::Value>,
+) -> (bool, String, Option<serde_json::Value>) {
+    let mut content = vec![pi::model::ContentBlock::Text(pi::model::TextContent::new(
+        text,
+    ))];
+    let mut details = details;
+    let changed = pi::tools::clip_tool_output_for_history(
+        tool_name,
+        tool_call_id,
+        &mut content,
+        &mut details,
+        is_error,
+        settings,
+        Some(root),
+    );
+    let clipped = match &content[0] {
+        pi::model::ContentBlock::Text(block) => block.text.clone(),
+        other => panic!("text block missing after clip, got {other:?}"),
+    };
+    (changed, clipped, details)
+}
+
+fn forty_kib_shell_transcript() -> String {
+    let mut lines = Vec::with_capacity(500);
+    for index in 0..500 {
+        lines.push(format!("L{index:04} {}", "x".repeat(72)));
+    }
+    let mut text = lines.join("\n");
+    let target = 40 * 1024;
+    if text.len() < target {
+        text.push_str(&"y".repeat(target - text.len()));
+    }
+    assert_eq!(history_line_count(&text), 500);
+    assert!(text.len() >= target, "sample is {} bytes", text.len());
+    text
+}
+
+fn directory_is_empty(root: &std::path::Path) -> bool {
+    std::fs::read_dir(root)
+        .expect("read artifact root")
+        .next()
+        .is_none()
+}
+
+#[test]
+fn tool_output_clip_bash_keeps_head_tail_and_spills_artifact() {
+    let root = tempfile::tempdir().expect("artifact root");
+    let original = forty_kib_shell_transcript();
+    let (changed, clipped, details) = clip_history_text(
+        "Bash",
+        "bash-clip-1",
+        &original,
+        false,
+        &ResolvedToolOutputClipSettings::default(),
+        root.path(),
+        None,
+    );
+    assert!(changed, "over-cap shell output must clip");
+    assert!(
+        clipped.len() <= 24_576 + 1_024,
+        "clipped bytes {} exceed cap plus a short footer",
+        clipped.len()
+    );
+    assert!(
+        history_line_count(&clipped) <= 300,
+        "clipped lines {}",
+        history_line_count(&clipped)
+    );
+    assert!(clipped.contains("L0000"), "head line missing");
+    assert!(clipped.contains("L0020"), "early head line missing");
+    assert!(
+        !clipped.contains("L0250"),
+        "middle of the shell transcript must be omitted"
+    );
+    assert!(clipped.contains("L0470"), "trailing shell line missing");
+    assert!(clipped.contains("L0499"), "final shell line missing");
+    assert!(clipped.contains("500"), "footer must carry total lines");
+    assert!(
+        clipped.contains(&original.len().to_string()),
+        "footer must carry total bytes"
+    );
+    assert!(
+        clipped.contains("omitted"),
+        "footer must carry the omitted span"
+    );
+
+    let details = details.expect("artifact details");
+    let path = details["artifact"]["path"]
+        .as_str()
+        .expect("artifact path")
+        .to_string();
+    assert!(
+        clipped.contains(&path),
+        "footer must carry the artifact path"
+    );
+    assert!(path.starts_with(root.path().to_string_lossy().as_ref()));
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read spilled artifact"),
+        original,
+        "artifact file must keep the full shell transcript"
+    );
+}
+
+#[test]
+fn tool_output_clip_read_keeps_head_and_error_gets_higher_budget() {
+    let root = tempfile::tempdir().expect("artifact root");
+    let settings = ResolvedToolOutputClipSettings::default();
+
+    let mut read_output = String::from("READ-HEAD-START\n");
+    read_output.push_str(&"m".repeat(50 * 1024));
+    read_output.push_str("\nREAD-TAIL-END");
+    let (changed, clipped, details) = clip_history_text(
+        "read",
+        "read-clip-1",
+        &read_output,
+        false,
+        &settings,
+        root.path(),
+        None,
+    );
+    assert!(changed);
+    assert!(clipped.starts_with("READ-HEAD-START"));
+    assert!(
+        !clipped.contains("READ-TAIL-END"),
+        "read clipping is head-only"
+    );
+    assert!(
+        clipped.len() <= 24_576 + 1_024,
+        "clipped bytes {}",
+        clipped.len()
+    );
+    let read_path = details.expect("read artifact")["artifact"]["path"]
+        .as_str()
+        .expect("read artifact path")
+        .to_string();
+    assert_eq!(
+        std::fs::read_to_string(&read_path).expect("read artifact file"),
+        read_output
+    );
+
+    let within_error_budget = "e".repeat(32 * 1024);
+    let (changed, clipped, details) = clip_history_text(
+        "read",
+        "read-clip-error-fit",
+        &within_error_budget,
+        true,
+        &settings,
+        root.path(),
+        None,
+    );
+    assert!(!changed, "32 KiB error output fits in the 1.5x budget");
+    assert_eq!(clipped, within_error_budget);
+    assert!(details.is_none());
+
+    let mut over_error_budget = String::from("ERR-HEAD-");
+    over_error_budget.push_str(&"z".repeat(45 * 1024));
+    over_error_budget.push_str("ERR-TAIL-DROP");
+    let (changed, clipped, details) = clip_history_text(
+        "read",
+        "read-clip-error-over",
+        &over_error_budget,
+        true,
+        &settings,
+        root.path(),
+        None,
+    );
+    assert!(changed, "45 KiB error output exceeds the 1.5x cap");
+    assert!(clipped.starts_with("ERR-HEAD-"));
+    assert!(!clipped.contains("ERR-TAIL-DROP"));
+    assert!(
+        clipped.len() <= 36_864 + 1_024,
+        "error clip bytes {}",
+        clipped.len()
+    );
+    let error_path = details.expect("error artifact")["artifact"]["path"]
+        .as_str()
+        .expect("error artifact path")
+        .to_string();
+    assert_eq!(
+        std::fs::read_to_string(&error_path).expect("error artifact file"),
+        over_error_budget
+    );
+}
+
+#[test]
+fn tool_output_clip_handles_multibyte_utf8_and_line_only_overflow() {
+    let root = tempfile::tempdir().expect("artifact root");
+    let settings = ResolvedToolOutputClipSettings::default();
+    let lines: Vec<String> = (0..400).map(|index| format!("😀{index:03}")).collect();
+    let original = lines.join("\n");
+    assert!(
+        original.len() < 24_576,
+        "sample is {} bytes",
+        original.len()
+    );
+    assert_eq!(history_line_count(&original), 400);
+
+    let (changed, clipped, details) = clip_history_text(
+        "bash",
+        "utf8-lines",
+        &original,
+        false,
+        &settings,
+        root.path(),
+        None,
+    );
+    assert!(changed);
+    assert!(clipped.is_char_boundary(clipped.len()));
+    assert!(clipped.contains('😀'));
+    assert!(clipped.contains("😀000"));
+    assert!(clipped.contains("😀020"));
+    assert!(
+        !clipped.contains("😀150"),
+        "middle utf-8 line must be omitted"
+    );
+    assert!(clipped.contains("😀350"));
+    assert!(clipped.contains("😀399"));
+    assert!(history_line_count(&clipped) <= 300);
+    let path = details.expect("line artifact")["artifact"]["path"]
+        .as_str()
+        .expect("line artifact path")
+        .to_string();
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("line artifact file"),
+        original
+    );
+
+    let mut misaligned = String::from("Q");
+    while misaligned.len() < 30_000 {
+        misaligned.push('😀');
+    }
+    misaligned.push_str("\nTAIL-UTF8-END");
+    let cut = 24_576 * 3 / 10;
+    assert!(
+        !misaligned.is_char_boundary(cut),
+        "30% byte split must land inside a 4-byte character"
+    );
+    let (changed, clipped, details) = clip_history_text(
+        "bash",
+        "utf8-bytes",
+        &misaligned,
+        false,
+        &settings,
+        root.path(),
+        None,
+    );
+    assert!(changed);
+    assert!(clipped.starts_with('Q'));
+    assert!(clipped.contains("TAIL-UTF8-END"));
+    assert!(clipped.len() <= 24_576 + 1_024);
+    assert!(clipped.chars().all(|ch| ch != '\u{FFFD}'));
+    let path = details.expect("byte artifact")["artifact"]["path"]
+        .as_str()
+        .expect("byte artifact path")
+        .to_string();
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("byte artifact file"),
+        misaligned
+    );
+}
+
+#[test]
+fn tool_output_clip_preserves_existing_artifact_without_overwriting() {
+    let root = tempfile::tempdir().expect("artifact root");
+    let original = forty_kib_shell_transcript();
+    let existing = serde_json::json!({
+        "artifact": {"path": "/existing/path.txt", "id": "keep-me"},
+        "other": 1
+    });
+    let (changed, clipped, details) = clip_history_text(
+        "bash",
+        "bash-existing-artifact",
+        &original,
+        false,
+        &ResolvedToolOutputClipSettings::default(),
+        root.path(),
+        Some(existing),
+    );
+    assert!(changed);
+    assert!(directory_is_empty(root.path()));
+    let details = details.expect("details preserved");
+    assert_eq!(details["artifact"]["path"], "/existing/path.txt");
+    assert_eq!(details["artifact"]["id"], "keep-me");
+    assert_eq!(details["other"], 1);
+    assert!(clipped.contains("/existing/path.txt"));
+    assert!(clipped.contains("omitted"));
+    assert!(!clipped.contains("artifact persistence failed"));
+}
+
+#[test]
+fn tool_output_clip_disabled_leaves_output_unchanged() {
+    let root = tempfile::tempdir().expect("artifact root");
+    let original = "z".repeat(80_000);
+    let details = serde_json::json!({"keep": true});
+    let settings = ResolvedToolOutputClipSettings {
+        enabled: false,
+        ..ResolvedToolOutputClipSettings::default()
+    };
+    let (changed, clipped, clipped_details) = clip_history_text(
+        "bash",
+        "bash-disabled",
+        &original,
+        false,
+        &settings,
+        root.path(),
+        Some(details.clone()),
+    );
+    assert!(!changed);
+    assert_eq!(clipped, original);
+    assert_eq!(clipped_details, Some(details));
+    assert!(directory_is_empty(root.path()));
+}
+
+#[test]
+fn agent_applies_write_time_clipping_to_tool_results_and_never_mutates_previous_turns() {
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use futures::Stream;
+    use pi::model::{
+        AssistantMessage, ContentBlock, Message, StopReason, StreamEvent, TextContent, ToolCall,
+        Usage,
+    };
+    use pi::provider::{Context, Provider, StreamOptions};
+    use pi::tools::{Tool, ToolOutput, ToolRegistry, ToolUpdate};
+
+    struct BulkTool {
+        output: String,
+    }
+
+    #[async_trait]
+    impl Tool for BulkTool {
+        fn name(&self) -> &str {
+            "bash"
+        }
+
+        fn label(&self) -> &str {
+            "bash"
+        }
+
+        fn description(&self) -> &str {
+            "returns a bulky shell transcript"
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+
+        async fn execute(
+            &self,
+            _tool_call_id: &str,
+            _input: serde_json::Value,
+            _on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+        ) -> pi::error::Result<ToolOutput> {
+            Ok(ToolOutput {
+                content: vec![ContentBlock::Text(TextContent::new(self.output.clone()))],
+                details: None,
+                is_error: false,
+            })
+        }
+    }
+
+    struct TwoTurnProvider {
+        calls: AtomicUsize,
+    }
+
+    fn assistant_message(content: Vec<ContentBlock>, stop_reason: StopReason) -> AssistantMessage {
+        AssistantMessage {
+            content,
+            api: "clip-test".to_string(),
+            provider: "clip-test".to_string(),
+            model: "clip-test".to_string(),
+            usage: Usage {
+                total_tokens: 8,
+                output: 8,
+                ..Usage::default()
+            },
+            stop_reason,
+            timestamp: 0,
+            ..AssistantMessage::default()
+        }
+    }
+
+    fn tool_use(id: &str) -> AssistantMessage {
+        assistant_message(
+            vec![ContentBlock::ToolCall(ToolCall {
+                id: id.to_string(),
+                name: "bash".to_string(),
+                arguments: serde_json::json!({"turn": id}),
+                thought_signature: None,
+            })],
+            StopReason::ToolUse,
+        )
+    }
+
+    fn stop_message(text: &str) -> AssistantMessage {
+        assistant_message(
+            vec![ContentBlock::Text(TextContent::new(text))],
+            StopReason::Stop,
+        )
+    }
+
+    fn stream_message(
+        message: AssistantMessage,
+    ) -> pi::error::Result<Pin<Box<dyn Stream<Item = pi::error::Result<StreamEvent>> + Send>>> {
+        let partial = AssistantMessage {
+            content: Vec::new(),
+            stop_reason: StopReason::Stop,
+            ..message.clone()
+        };
+        let reason = message.stop_reason;
+        Ok(Box::pin(futures::stream::iter([
+            Ok(StreamEvent::Start { partial }),
+            Ok(StreamEvent::Done { reason, message }),
+        ])))
+    }
+
+    #[async_trait]
+    impl Provider for TwoTurnProvider {
+        fn name(&self) -> &str {
+            "clip-test"
+        }
+
+        fn api(&self) -> &str {
+            "clip-test"
+        }
+
+        fn model_id(&self) -> &str {
+            "clip-test"
+        }
+
+        async fn stream(
+            &self,
+            _context: &Context<'_>,
+            _options: &StreamOptions,
+        ) -> pi::error::Result<Pin<Box<dyn Stream<Item = pi::error::Result<StreamEvent>> + Send>>>
+        {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let message = match call {
+                0 => tool_use("turn-1"),
+                1 => stop_message("turn-1-done"),
+                2 => tool_use("turn-2"),
+                3 => stop_message("turn-2-done"),
+                _ => {
+                    return Err(pi::error::Error::api("unexpected provider call"));
+                }
+            };
+            stream_message(message)
+        }
+    }
+
+    fn recorded_tool_result(agent: &Agent, index: usize) -> (String, Option<serde_json::Value>) {
+        let results: Vec<_> = agent
+            .messages()
+            .iter()
+            .filter_map(|message| match message {
+                Message::ToolResult(result) => Some(result.clone()),
+                _ => None,
+            })
+            .collect();
+        let result = results.get(index).expect("recorded tool result");
+        let text = match result.content.first() {
+            Some(ContentBlock::Text(block)) => block.text.clone(),
+            other => panic!("expected text tool result, got {other:?}"),
+        };
+        (text, result.details.clone())
+    }
+
+    fn remove_spilled_artifact(path: &str) {
+        let path = std::path::PathBuf::from(path);
+        let _ = std::fs::remove_file(&path);
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if let Some(stem) = path.file_stem() {
+            let metadata = parent.join(format!("{}.json", stem.to_string_lossy()));
+            let _ = std::fs::remove_file(metadata);
+        }
+        let _ = std::fs::remove_dir(parent);
+    }
+
+    let original = forty_kib_shell_transcript();
+    let mut tools = ToolRegistry::new(&[], std::path::Path::new("."), None);
+    tools.push(Box::new(BulkTool {
+        output: original.clone(),
+    }));
+    let mut agent = Agent::new(
+        std::sync::Arc::new(TwoTurnProvider {
+            calls: AtomicUsize::new(0),
+        }),
+        tools,
+        AgentConfig::default(),
+    );
+    agent.set_tool_output_clip(ResolvedToolOutputClipSettings::default());
+
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        agent.run("turn 1", |_| {}).await.expect("turn 1 completes");
+        let (first_text, first_details) = recorded_tool_result(&agent, 0);
+        assert!(first_text.len() < original.len());
+        assert!(first_text.len() <= 24_576 + 1_024);
+        assert!(history_line_count(&first_text) <= 300);
+        let path = first_details.expect("turn 1 artifact")["artifact"]["path"]
+            .as_str()
+            .expect("turn 1 artifact path")
+            .to_string();
+        assert!(first_text.contains(&path));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("turn 1 artifact file"),
+            original
+        );
+
+        agent.run("turn 2", |_| {}).await.expect("turn 2 completes");
+        let (first_after, _) = recorded_tool_result(&agent, 0);
+        assert_eq!(first_after, first_text);
+        let (second_text, second_details) = recorded_tool_result(&agent, 1);
+        assert!(second_text.len() <= 24_576 + 1_024);
+        assert_ne!(second_text, original);
+        let second_path = second_details.expect("turn 2 artifact")["artifact"]["path"]
+            .as_str()
+            .expect("turn 2 artifact path")
+            .to_string();
+        remove_spilled_artifact(&path);
+        remove_spilled_artifact(&second_path);
+    });
+}
+
+fn exact_len_text(prefix: &str, fill: &str, total: usize) -> String {
+    let mut text = String::with_capacity(total);
+    text.push_str(prefix);
+    while text.len() + fill.len() <= total {
+        text.push_str(fill);
+    }
+    while text.len() < total {
+        text.push('x');
+    }
+    assert_eq!(text.len(), total);
+    text
+}
+
+fn padded_marked_text(head: &str, middle: &str, tail: &str, total: usize) -> String {
+    assert!(head.len() + middle.len() + tail.len() <= total);
+    let mut text = String::with_capacity(total);
+    text.push_str(head);
+    let middle_at = total / 2;
+    while text.len() < middle_at {
+        text.push('m');
+    }
+    text.push_str(middle);
+    while text.len() + tail.len() < total {
+        text.push('t');
+    }
+    text.push_str(tail);
+    assert_eq!(text.len(), total);
+    text
+}
+
+fn assistant_tool_call(
+    id: &str,
+    name: &str,
+    arguments: serde_json::Value,
+) -> pi::session::SessionMessage {
+    use pi::model::{AssistantMessage, ContentBlock, StopReason, ToolCall, Usage};
+
+    pi::session::SessionMessage::Assistant {
+        message: AssistantMessage {
+            content: vec![ContentBlock::ToolCall(ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments,
+                thought_signature: None,
+            })],
+            api: "test".to_string(),
+            provider: "test".to_string(),
+            model: "test".to_string(),
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            stop_details: None,
+            error_message: None,
+            timestamp: 0,
+        },
+    }
+}
+
+fn tool_result_message(
+    tool_call_id: &str,
+    tool_name: &str,
+    text: &str,
+    details: Option<serde_json::Value>,
+    is_error: bool,
+) -> pi::session::SessionMessage {
+    use pi::model::{ContentBlock, TextContent};
+
+    pi::session::SessionMessage::ToolResult {
+        tool_call_id: tool_call_id.to_string(),
+        tool_name: tool_name.to_string(),
+        content: vec![ContentBlock::Text(TextContent::new(text))],
+        details,
+        is_error,
+        timestamp: None,
+    }
+}
+
+#[test]
+fn smart_shake_retains_arguments_deduplicates_reads_and_preserves_errors() {
+    let bash_output = exact_len_text("BASH-OUTPUT-START\n", "BASH-BULK-PAYLOAD-LINE\n", 4 * 1024);
+    let bash_lines = bash_output.lines().count();
+    let mut short_result = String::from("SHORT-RESULT-KEEP-VERBATIM-");
+    while short_result.len() < 400 {
+        short_result.push('s');
+    }
+    assert_eq!(short_result.len(), 400);
+    let error_head = "ERROR-HEAD-MARKER";
+    let error_middle = "ERROR-MIDDLE-SHOULD-DROP";
+    let error_tail = "ERROR-TAIL-MARKER-UNIQUE";
+    let error_output = padded_marked_text(error_head, error_middle, error_tail, 3_500);
+    let read_args = serde_json::json!({
+        "path": "src/foo.rs",
+        "offset": 1,
+        "limit": 100
+    });
+    let preparation = CompactionPreparation {
+        first_kept_entry_id: "kept".to_string(),
+        messages_to_summarize: vec![
+            assistant_tool_call(
+                "bash-1",
+                "bash",
+                serde_json::json!({"command": "cargo test --locked"}),
+            ),
+            tool_result_message(
+                "bash-1",
+                "bash",
+                &bash_output,
+                Some(serde_json::json!({"artifact": {"path": "/tmp/art.txt"}})),
+                false,
+            ),
+            assistant_tool_call("read-1", "read", read_args.clone()),
+            tool_result_message("read-1", "read", "READ-OLD-1-BODY", None, false),
+            assistant_tool_call("read-2", "read", read_args.clone()),
+            tool_result_message("read-2", "read", "READ-OLD-2-BODY", None, false),
+            assistant_tool_call("edit-1", "edit", serde_json::json!({"path": "src/foo.rs"})),
+            tool_result_message("edit-1", "edit", "edited src/foo.rs", None, false),
+            assistant_tool_call("read-final", "read", read_args),
+            tool_result_message("read-final", "read", "READ-FINAL-STAYS", None, false),
+            assistant_tool_call("note-1", "note", serde_json::json!({"text": "status"})),
+            tool_result_message("note-1", "note", &short_result, None, false),
+            assistant_tool_call("fail-1", "bash", serde_json::json!({"command": "false"})),
+            tool_result_message("fail-1", "bash", &error_output, None, true),
+        ],
+        turn_prefix_messages: Vec::new(),
+        is_split_turn: false,
+        tokens_before: 0,
+        retained_tokens: Some(0),
+        previous_summary: None,
+        file_ops: FileOperations::default(),
+        settings: ResolvedCompactionSettings::default(),
+    };
+
+    let summary = build_shake_summary(&preparation);
+    assert!(
+        summary.contains("cargo test --locked"),
+        "bash command retained: {summary}"
+    );
+    assert!(
+        summary.contains("/tmp/art.txt"),
+        "artifact path retained: {summary}"
+    );
+    assert!(
+        summary.contains(&format!("{bash_lines} lines")),
+        "bash stub keeps line count: {summary}"
+    );
+    assert!(
+        summary.contains(&format!("{} bytes", bash_output.len())),
+        "bash stub keeps byte count: {summary}"
+    );
+    assert!(
+        !summary.contains("BASH-BULK-PAYLOAD-LINE\nBASH-BULK-PAYLOAD-LINE"),
+        "bulky passing bash output must be stubbed"
+    );
+    let superseded = "[superseded read of src/foo.rs:1-100]";
+    assert_eq!(
+        summary.matches(superseded).count(),
+        2,
+        "earlier overlapping reads are superseded: {summary}"
+    );
+    assert!(
+        !summary.contains("READ-OLD-1-BODY") && !summary.contains("READ-OLD-2-BODY"),
+        "superseded read bodies must not survive: {summary}"
+    );
+    assert!(
+        summary.contains("READ-FINAL-STAYS"),
+        "final read of the same range stays: {summary}"
+    );
+    assert!(
+        summary.contains(&short_result),
+        "400-byte result stays verbatim: {summary}"
+    );
+    assert!(
+        summary.contains(error_head),
+        "error head retained: {summary}"
+    );
+    assert!(
+        summary.contains(error_tail),
+        "error tail retained: {summary}"
+    );
+    assert!(
+        !summary.contains(error_middle),
+        "error middle must be omitted: {summary}"
+    );
+    let head_at = summary.find(error_head).expect("error head");
+    let tail_at = summary.find(error_tail).expect("error tail") + error_tail.len();
+    assert!(
+        tail_at - head_at <= 2_048,
+        "error excerpt spans {} bytes",
+        tail_at - head_at
+    );
+}
+
+#[test]
+fn shake_first_and_method_order_enforce_headroom_target() {
+    use std::pin::Pin;
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use futures::Stream;
+    use pi::model::{AssistantMessage, ContentBlock, StopReason, StreamEvent, TextContent, Usage};
+    use pi::provider::{Context, Provider, StreamOptions};
+    use pi::session::SessionMessage;
+    use pi::token_count::count_tokens_for_model;
+
+    let settings = ResolvedCompactionSettings {
+        enabled: true,
+        context_window_tokens: 100_000,
+        reserve_tokens: 0,
+        keep_recent_tokens: 1_000,
+        threshold_tokens: None,
+        threshold_percent: Some(85.0),
+        shake_target_headroom_percent: 15.0,
+        idle_shake: ResolvedIdleShakeSettings::default(),
+        method_order: Some(vec![
+            AutoCompactionMethod::Shake,
+            AutoCompactionMethod::Soft,
+        ]),
+        mode: AutoCompactionMode::ShakeFirst,
+        render_mode: CompactionRenderMode::Text,
+    };
+    assert_eq!(settings.trigger_tokens(), 85_000);
+    assert_eq!(settings.shake_target_tokens(), 70_000);
+    assert!(shake_first_needs_summary(
+        ShakeProjection {
+            tokens_before: 90_000,
+            projected_tokens: 80_000,
+        },
+        &settings
+    ));
+    assert!(!shake_first_needs_summary(
+        ShakeProjection {
+            tokens_before: 90_000,
+            projected_tokens: 68_000,
+        },
+        &settings
+    ));
+
+    let prose =
+        prose_with_at_least_tokens("SHAKE-PROSE-MARKER ", 6_000, "scripted", "scripted-model");
+    assert!(prose.contains("SHAKE-PROSE-MARKER"));
+    let mut preparation = CompactionPreparation {
+        first_kept_entry_id: "kept".to_string(),
+        messages_to_summarize: vec![SessionMessage::User {
+            content: pi::model::UserContent::Text(prose),
+            timestamp: Some(0),
+        }],
+        turn_prefix_messages: Vec::new(),
+        is_split_turn: false,
+        tokens_before: 300_000,
+        retained_tokens: Some(0),
+        previous_summary: None,
+        file_ops: FileOperations::default(),
+        settings,
+    };
+    let summary_tokens = count_tokens_for_model(
+        &build_shake_summary(&preparation),
+        "scripted",
+        "scripted-model",
+    );
+    assert!(
+        summary_tokens < 78_000,
+        "shake summary is {summary_tokens} tokens"
+    );
+    preparation.retained_tokens = Some(78_000 - summary_tokens);
+
+    struct SoftSummaryProvider {
+        calls: Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl Provider for SoftSummaryProvider {
+        fn name(&self) -> &'static str {
+            "scripted"
+        }
+        fn api(&self) -> &'static str {
+            "scripted"
+        }
+        fn model_id(&self) -> &'static str {
+            "scripted-model"
+        }
+        async fn stream(
+            &self,
+            _context: &Context<'_>,
+            _options: &StreamOptions,
+        ) -> pi::error::Result<Pin<Box<dyn Stream<Item = pi::error::Result<StreamEvent>> + Send>>>
+        {
+            *self.calls.lock().expect("call count") += 1;
+            let message = AssistantMessage {
+                content: vec![ContentBlock::Text(TextContent::new(
+                    "SOFT-SUMMARY-ACCEPTED",
+                ))],
+                api: "scripted".to_string(),
+                provider: "scripted".to_string(),
+                model: "scripted-model".to_string(),
+                usage: Usage::default(),
+                stop_reason: StopReason::Stop,
+                stop_details: None,
+                error_message: None,
+                timestamp: 0,
+            };
+            Ok(Box::pin(futures::stream::iter([Ok(StreamEvent::Done {
+                reason: StopReason::Stop,
+                message,
+            })])))
+        }
+    }
+
+    let provider = std::sync::Arc::new(SoftSummaryProvider {
+        calls: Mutex::new(0),
+    });
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .expect("runtime");
+    let result = runtime
+        .block_on(compact_auto(
+            preparation,
+            std::sync::Arc::clone(&provider) as std::sync::Arc<dyn Provider>,
+            &StreamOptions::default(),
+            None,
+            &CompactionPrivacy::default(),
+            CompactionReader {
+                accepts_images: false,
+                source_text_budget: Some(8_192),
+            },
+        ))
+        .expect("ordered auto compaction");
+    assert_eq!(result.details.mode.as_deref(), Some("soft"));
+    assert!(result.summary.contains("SOFT-SUMMARY-ACCEPTED"));
+    assert!(!result.summary.contains("SHAKE-PROSE-MARKER"));
+    assert_eq!(*provider.calls.lock().expect("call count"), 1);
+}
+
+fn prose_with_at_least_tokens(prefix: &str, target: u64, provider: &str, model: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut text = prefix.to_string();
+    let mut index = 0_u32;
+    loop {
+        let tokens = pi::token_count::count_tokens_for_model(&text, provider, model);
+        if tokens >= target {
+            return text;
+        }
+        let remaining = target - tokens;
+        let words = if remaining > 4_000 { 1_000 } else { 40 };
+        for _ in 0..words {
+            let _ = write!(text, "tok{index} ");
+            index = index.saturating_add(1);
+        }
+        assert!(index < 2_000_000, "token target {target} did not converge");
+    }
+}
+
+fn prose_between_tokens(
+    prefix: &str,
+    min_tokens: u64,
+    max_tokens: u64,
+    provider: &str,
+    model: &str,
+) -> String {
+    let text = prose_with_at_least_tokens(prefix, min_tokens, provider, model);
+    let tokens = pi::token_count::count_tokens_for_model(&text, provider, model);
+    assert!(
+        tokens <= max_tokens,
+        "{prefix} produced {tokens} tokens, above {max_tokens}"
+    );
+    text
+}
+
+fn count_model_tokens(text: &str, provider: &str, model: &str) -> u64 {
+    pi::token_count::count_tokens_for_model(text, provider, model)
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn window_for_percent(tokens: u64, percent: f64) -> u32 {
+    let window = (tokens as f64) * 100.0 / percent;
+    u32::try_from(window.ceil() as u64).unwrap_or(u32::MAX)
+}
+
+fn idle_shake_settings(window: u32) -> ResolvedCompactionSettings {
+    ResolvedCompactionSettings {
+        enabled: true,
+        context_window_tokens: window,
+        reserve_tokens: 1_024,
+        keep_recent_tokens: 200,
+        threshold_tokens: None,
+        threshold_percent: None,
+        shake_target_headroom_percent: 15.0,
+        idle_shake: ResolvedIdleShakeSettings::default(),
+        method_order: None,
+        mode: AutoCompactionMode::ShakeFirst,
+        render_mode: CompactionRenderMode::Text,
+    }
+}
+
+fn user_text_message(text: &str) -> pi::session::SessionMessage {
+    pi::session::SessionMessage::User {
+        content: pi::model::UserContent::Text(text.to_string()),
+        timestamp: Some(0),
+    }
+}
+
+fn user_blocks_message(blocks: Vec<pi::model::ContentBlock>) -> pi::session::SessionMessage {
+    pi::session::SessionMessage::User {
+        content: pi::model::UserContent::Blocks(blocks),
+        timestamp: Some(0),
+    }
+}
+
+fn session_message_entry(
+    id: &str,
+    message: pi::session::SessionMessage,
+) -> pi::session::SessionEntry {
+    use pi::session::{EntryBase, MessageEntry, SessionEntry};
+
+    SessionEntry::Message(MessageEntry {
+        base: EntryBase {
+            id: Some(id.to_string()),
+            parent_id: None,
+            timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+        },
+        message,
+    })
+}
+
+fn single_prompt_tool_run(user: &str, bulk: &str, kept: &str) -> Vec<pi::session::SessionEntry> {
+    vec![
+        session_message_entry("user", user_text_message(user)),
+        session_message_entry(
+            "call-bulk",
+            assistant_tool_call(
+                "call-bulk",
+                "bash",
+                serde_json::json!({"command": "cargo test --locked"}),
+            ),
+        ),
+        session_message_entry(
+            "result-bulk",
+            tool_result_message("call-bulk", "bash", bulk, None, false),
+        ),
+        session_message_entry(
+            "call-kept",
+            assistant_tool_call(
+                "call-kept",
+                "read",
+                serde_json::json!({"path": "src/kept.rs"}),
+            ),
+        ),
+        session_message_entry(
+            "result-kept",
+            tool_result_message("call-kept", "read", kept, None, false),
+        ),
+    ]
+}
+
+fn protected_user_after_older_bulk(
+    protected: pi::session::SessionMessage,
+    older_bulk: &str,
+    kept: &str,
+) -> Vec<pi::session::SessionEntry> {
+    vec![
+        session_message_entry("older-user", user_text_message("OLDER-USER-TEXT")),
+        session_message_entry(
+            "older-call",
+            assistant_tool_call(
+                "older-call",
+                "bash",
+                serde_json::json!({"command": "cargo test --locked"}),
+            ),
+        ),
+        session_message_entry(
+            "older-result",
+            tool_result_message("older-call", "bash", older_bulk, None, false),
+        ),
+        session_message_entry("protected-user", protected),
+        session_message_entry(
+            "later-call",
+            assistant_tool_call(
+                "later-call",
+                "read",
+                serde_json::json!({"path": "src/kept.rs"}),
+            ),
+        ),
+        session_message_entry(
+            "later-result",
+            tool_result_message("later-call", "read", kept, None, false),
+        ),
+    ]
+}
+
+#[test]
+fn prepare_idle_shake_splits_long_single_prompt_run_and_gates_on_floors() {
+    let provider = "openai";
+    let model = "gpt-4o";
+    let idle = ResolvedIdleShakeSettings::default();
+    assert!((idle.min_context_percent - 45.0).abs() < f64::EPSILON);
+    assert_eq!(idle.min_reclaim_tokens, 25_000);
+    assert!((idle.min_reclaim_percent - 20.0).abs() < f64::EPSILON);
+
+    let user = "USER-PROMPT-KEEP-THIS investigate the parser";
+    let bulk = prose_with_at_least_tokens("BULK-TOOL-MARKER ", 70_000, provider, model);
+    let kept = prose_with_at_least_tokens("KEPT-TAIL-MARKER ", 800, provider, model);
+    let counted = count_model_tokens(user, provider, model)
+        + count_model_tokens(&bulk, provider, model)
+        + count_model_tokens(&kept, provider, model);
+    let entries = single_prompt_tool_run(user, &bulk, &kept);
+    let settings = idle_shake_settings(window_for_percent(counted, 55.0));
+    let prep = prepare_idle_shake_for_model(&entries, settings.clone(), provider, model)
+        .expect("idle shake splits a long text prompt");
+    assert!(prep.is_split_turn);
+    assert_eq!(prep.first_kept_entry_id, "call-kept");
+    assert_eq!(
+        prep.settings.keep_recent_tokens,
+        settings.keep_recent_tokens
+    );
+    let summary = build_shake_summary(&prep);
+    assert!(
+        summary.contains(user),
+        "user text stays in the shake summary: {summary}"
+    );
+    assert!(
+        summary.contains(&format!("{} bytes", bulk.len())),
+        "bulky tool output is stubbed with its byte count: {summary}"
+    );
+    assert!(
+        !summary.contains("BULK-TOOL-MARKER"),
+        "bulky tool body is not verbatim"
+    );
+    assert!(
+        !summary.contains("KEPT-TAIL-MARKER"),
+        "kept tail stays outside the summary"
+    );
+
+    let mut disabled = settings.clone();
+    disabled.enabled = false;
+    assert!(prepare_idle_shake_for_model(&entries, disabled, provider, model).is_none());
+    let mut idle_off = settings;
+    idle_off.idle_shake.enabled = false;
+    assert!(prepare_idle_shake_for_model(&entries, idle_off, provider, model).is_none());
+
+    // About 60_000 reclaimable tokens in a 200_000 window is near 30% of the
+    // window and still above both reclaim floors (25_000 tokens and 20%).
+    let floor_bulk = prose_between_tokens("FLOOR-BULK ", 60_000, 68_000, provider, model);
+    let floor_counted = count_model_tokens(user, provider, model)
+        + count_model_tokens(&floor_bulk, provider, model)
+        + count_model_tokens(&kept, provider, model);
+    let floor_entries = single_prompt_tool_run(user, &floor_bulk, &kept);
+    let below_floor = idle_shake_settings(200_000);
+    assert!(
+        floor_counted * 100 < u64::from(below_floor.context_window_tokens) * 45,
+        "session text stays under the 45% floor: {floor_counted}"
+    );
+    assert!(
+        floor_counted * 100 > u64::from(below_floor.context_window_tokens) * 25,
+        "session text stays above a 25% floor: {floor_counted}"
+    );
+    assert!(
+        count_model_tokens(&floor_bulk, provider, model) > idle.min_reclaim_tokens,
+        "bulky output clears the absolute reclaim floor"
+    );
+    assert!(
+        prepare_idle_shake_for_model(&floor_entries, below_floor.clone(), provider, model)
+            .is_none(),
+        "30% context is below the 45% floor"
+    );
+
+    let mut lowered = below_floor;
+    lowered.idle_shake.min_context_percent = 25.0;
+    assert!(
+        prepare_idle_shake_for_model(&floor_entries, lowered, provider, model).is_some(),
+        "the same session shakes once the context floor drops to 25%"
+    );
+
+    let above_floor = idle_shake_settings(window_for_percent(floor_counted, 50.0));
+    assert!(
+        prepare_idle_shake_for_model(&floor_entries, above_floor, provider, model).is_some(),
+        "the same session shakes once context rises above 45%"
+    );
+
+    let prose = prose_between_tokens("PROSE-KEEP ", 40_000, 43_000, provider, model);
+    let modest_bulk = prose_between_tokens("MODEST-BULK ", 16_000, 19_000, provider, model);
+    let modest_entries = vec![
+        session_message_entry("user", user_text_message(&prose)),
+        session_message_entry(
+            "call-bulk",
+            assistant_tool_call(
+                "call-bulk",
+                "bash",
+                serde_json::json!({"command": "cargo test --locked"}),
+            ),
+        ),
+        session_message_entry(
+            "result-bulk",
+            tool_result_message("call-bulk", "bash", &modest_bulk, None, false),
+        ),
+        session_message_entry(
+            "call-kept",
+            assistant_tool_call(
+                "call-kept",
+                "read",
+                serde_json::json!({"path": "src/kept.rs"}),
+            ),
+        ),
+        session_message_entry(
+            "result-kept",
+            tool_result_message("call-kept", "read", &kept, None, false),
+        ),
+    ];
+    let modest_counted = count_model_tokens(&prose, provider, model)
+        + count_model_tokens(&modest_bulk, provider, model)
+        + count_model_tokens(&kept, provider, model);
+    let modest_settings = idle_shake_settings(window_for_percent(modest_counted, 50.0));
+    assert!(
+        prepare_idle_shake_for_model(&modest_entries, modest_settings, provider, model).is_none(),
+        "reclaim under 25,000 tokens stays idle"
+    );
+
+    let wide_prose = prose_between_tokens("WIDE-PROSE ", 140_000, 145_000, provider, model);
+    let wide_bulk = prose_between_tokens("WIDE-BULK ", 28_000, 31_000, provider, model);
+    let wide_entries = vec![
+        session_message_entry("user", user_text_message(&wide_prose)),
+        session_message_entry(
+            "call-bulk",
+            assistant_tool_call(
+                "call-bulk",
+                "bash",
+                serde_json::json!({"command": "cargo test --locked"}),
+            ),
+        ),
+        session_message_entry(
+            "result-bulk",
+            tool_result_message("call-bulk", "bash", &wide_bulk, None, false),
+        ),
+        session_message_entry(
+            "call-kept",
+            assistant_tool_call(
+                "call-kept",
+                "read",
+                serde_json::json!({"path": "src/kept.rs"}),
+            ),
+        ),
+        session_message_entry(
+            "result-kept",
+            tool_result_message("call-kept", "read", &kept, None, false),
+        ),
+    ];
+    let wide_counted = count_model_tokens(&wide_prose, provider, model)
+        + count_model_tokens(&wide_bulk, provider, model)
+        + count_model_tokens(&kept, provider, model);
+    let wide_settings = idle_shake_settings(window_for_percent(wide_counted, 50.0));
+    assert!(
+        prepare_idle_shake_for_model(&wide_entries, wide_settings, provider, model).is_none(),
+        "reclaim under 20% of the live segment stays idle"
+    );
+}
+
+#[test]
+fn prepare_idle_shake_protects_latest_user_turn_with_image_or_media() {
+    use pi::model::{ContentBlock, ImageContent, MediaContent, TextContent};
+
+    let provider = "openai";
+    let model = "gpt-4o";
+    let bulk = prose_with_at_least_tokens("OLDER-BULK-MARKER ", 70_000, provider, model);
+    let kept = prose_with_at_least_tokens("KEPT-TAIL-MARKER ", 800, provider, model);
+    let image_user = user_blocks_message(vec![
+        ContentBlock::Text(TextContent::new("IMAGE-USER-PROMPT")),
+        ContentBlock::Image(ImageContent {
+            data: "AAAA".to_string(),
+            mime_type: "image/png".to_string(),
+        }),
+    ]);
+    let with_older = protected_user_after_older_bulk(image_user, &bulk, &kept);
+    let counted = count_model_tokens("OLDER-USER-TEXT", provider, model)
+        + count_model_tokens(&bulk, provider, model)
+        + count_model_tokens("IMAGE-USER-PROMPT", provider, model)
+        + count_model_tokens(&kept, provider, model)
+        + 1_200;
+    let settings = idle_shake_settings(window_for_percent(counted, 55.0));
+    let prep = prepare_idle_shake_for_model(&with_older, settings.clone(), provider, model)
+        .expect("older turns can shake without folding the image");
+    assert_eq!(prep.first_kept_entry_id, "protected-user");
+    assert!(!prep.is_split_turn);
+    let summary = build_shake_summary(&prep);
+    assert!(summary.contains("OLDER-USER-TEXT"), "{summary}");
+    assert!(!summary.contains("IMAGE-USER-PROMPT"), "{summary}");
+    assert!(
+        summary.contains(&format!("{} bytes", bulk.len())),
+        "older bulky output is shaken: {summary}"
+    );
+
+    let image_only = vec![
+        session_message_entry(
+            "protected-user",
+            user_blocks_message(vec![
+                ContentBlock::Text(TextContent::new("IMAGE-USER-PROMPT")),
+                ContentBlock::Image(ImageContent {
+                    data: "AAAA".to_string(),
+                    mime_type: "image/png".to_string(),
+                }),
+            ]),
+        ),
+        session_message_entry(
+            "call-bulk",
+            assistant_tool_call(
+                "call-bulk",
+                "bash",
+                serde_json::json!({"command": "cargo test --locked"}),
+            ),
+        ),
+        session_message_entry(
+            "result-bulk",
+            tool_result_message("call-bulk", "bash", &bulk, None, false),
+        ),
+        session_message_entry(
+            "call-kept",
+            assistant_tool_call(
+                "call-kept",
+                "read",
+                serde_json::json!({"path": "src/kept.rs"}),
+            ),
+        ),
+        session_message_entry(
+            "result-kept",
+            tool_result_message("call-kept", "read", &kept, None, false),
+        ),
+    ];
+    let image_only_settings = idle_shake_settings(window_for_percent(
+        count_model_tokens(&bulk, provider, model)
+            + count_model_tokens(&kept, provider, model)
+            + 1_200,
+        55.0,
+    ));
+    assert!(
+        prepare_idle_shake_for_model(&image_only, image_only_settings, provider, model).is_none(),
+        "an image-bearing turn with no older history is not shaken"
+    );
+
+    let media_user = user_blocks_message(vec![
+        ContentBlock::Text(TextContent::new("MEDIA-USER-PROMPT")),
+        ContentBlock::Media(MediaContent {
+            data: "AAAA".to_string(),
+            mime_type: "audio/wav".to_string(),
+            name: Some("clip.wav".to_string()),
+        }),
+    ]);
+    let media_only = vec![
+        session_message_entry("protected-user", media_user.clone()),
+        session_message_entry(
+            "call-bulk",
+            assistant_tool_call(
+                "call-bulk",
+                "bash",
+                serde_json::json!({"command": "cargo test --locked"}),
+            ),
+        ),
+        session_message_entry(
+            "result-bulk",
+            tool_result_message("call-bulk", "bash", &bulk, None, false),
+        ),
+        session_message_entry(
+            "call-kept",
+            assistant_tool_call(
+                "call-kept",
+                "read",
+                serde_json::json!({"path": "src/kept.rs"}),
+            ),
+        ),
+        session_message_entry(
+            "result-kept",
+            tool_result_message("call-kept", "read", &kept, None, false),
+        ),
+    ];
+    assert!(
+        prepare_idle_shake_for_model(&media_only, settings.clone(), provider, model).is_none(),
+        "a media-bearing turn with no older history is not shaken"
+    );
+
+    let media_with_older = protected_user_after_older_bulk(media_user, &bulk, &kept);
+    let media_prep = prepare_idle_shake_for_model(&media_with_older, settings, provider, model)
+        .expect("older turns can shake without folding media");
+    assert_eq!(media_prep.first_kept_entry_id, "protected-user");
+    assert!(!build_shake_summary(&media_prep).contains("MEDIA-USER-PROMPT"));
+}
+
+mod mid_loop_and_idle_shake {
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use futures::stream;
+    use pi::agent::{Agent, AgentConfig, AgentEvent, AgentSession};
+    use pi::compaction::{AutoCompactionMode, CompactionRenderMode, ResolvedIdleShakeSettings};
+    use pi::config::ResolvedToolOutputClipSettings;
+    use pi::model::{
+        AssistantMessage, ContentBlock, Message, StopReason, StreamEvent, TextContent, ToolCall,
+        Usage, UserContent, UserMessage,
+    };
+    use pi::provider::{Context, Provider, StreamOptions};
+    use pi::session::{CompactionEntry, Session, SessionEntry, SessionMessage};
+    use pi::tools::ToolRegistry;
+
+    use super::{
+        count_model_tokens, idle_shake_settings, prose_between_tokens, prose_with_at_least_tokens,
+        window_for_percent,
+    };
+
+    const PROVIDER_ID: &str = "scripted";
+    const MODEL_ID: &str = "scripted-model";
+    const BULK_MARKER: &str = "BULK-TOOL-MARKER";
+    const KEPT_MARKER: &str = "KEPT-TAIL-MARKER";
+    const KEPT_TWO_MARKER: &str = "KEPT-TWO-MARKER";
+    const FINAL_MARKER: &str = "FINAL-STOP-MARKER";
+
+    #[derive(Clone, Copy)]
+    enum SummaryMode {
+        Serve,
+        Fail,
+    }
+
+    #[derive(Clone, Copy)]
+    enum FollowUpMode {
+        None,
+        Hold,
+    }
+
+    #[derive(Clone)]
+    enum ScriptedTurn {
+        Read {
+            id: &'static str,
+            path: &'static str,
+            input_tokens: u64,
+            output_tokens: u64,
+            cache_read_tokens: u64,
+            total_tokens: u64,
+        },
+        /// Assistant text plus a tool call. The text stays inside the assistant
+        /// message, so a non-zero usage total does not count it as trailing.
+        TextTool {
+            text: String,
+            id: &'static str,
+            path: &'static str,
+            input_tokens: u64,
+            output_tokens: u64,
+            cache_read_tokens: u64,
+            total_tokens: u64,
+        },
+        Stop {
+            text: &'static str,
+            input_tokens: u64,
+            output_tokens: u64,
+            cache_read_tokens: u64,
+            total_tokens: u64,
+            reason: StopReason,
+        },
+    }
+
+    #[derive(Clone)]
+    struct ContextObservation {
+        text_bytes: usize,
+        has_bulk: bool,
+        has_kept: bool,
+        has_kept_two: bool,
+        has_final: bool,
+        estimated_tokens: u64,
+    }
+
+    struct ScriptedProvider {
+        turns: Vec<ScriptedTurn>,
+        cursor: StdMutex<usize>,
+        observations: StdMutex<Vec<ContextObservation>>,
+        summary_calls: AtomicUsize,
+        fail_summary: bool,
+    }
+
+    struct ScriptedCase {
+        save_enabled: bool,
+        settings: super::ResolvedCompactionSettings,
+        files: Vec<(&'static str, String)>,
+        turns: Vec<ScriptedTurn>,
+        summary: SummaryMode,
+        follow_up: FollowUpMode,
+        /// Short messages already on the session path. A persisted run whose
+        /// pre-run history is longer than the post-compaction transcript drops
+        /// the final assistant when persistence trusts `max(start_len, cursor)`.
+        seed_messages: usize,
+    }
+
+    struct ScriptedRun {
+        assistant: AssistantMessage,
+        observations: Vec<ContextObservation>,
+        events: Vec<AgentEvent>,
+        summary_calls: usize,
+        session: AgentSession,
+        provider: Arc<ScriptedProvider>,
+    }
+
+    #[async_trait]
+    impl Provider for ScriptedProvider {
+        fn name(&self) -> &str {
+            PROVIDER_ID
+        }
+
+        fn api(&self) -> &str {
+            "openai-completions"
+        }
+
+        fn model_id(&self) -> &str {
+            MODEL_ID
+        }
+
+        async fn stream(
+            &self,
+            context: &Context<'_>,
+            _options: &StreamOptions,
+        ) -> pi::error::Result<
+            Pin<Box<dyn futures::Stream<Item = pi::error::Result<StreamEvent>> + Send>>,
+        > {
+            if context
+                .system_prompt
+                .as_deref()
+                .is_some_and(|prompt| prompt.contains("context summarization assistant"))
+            {
+                self.summary_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_summary {
+                    return Err(pi::error::Error::api("summary unavailable"));
+                }
+                let message = scripted_assistant(
+                    vec![ContentBlock::Text(TextContent::new("UNEXPECTED-SUMMARY"))],
+                    StopReason::Stop,
+                    0,
+                    0,
+                    0,
+                    0,
+                );
+                return Ok(done_stream(message));
+            }
+
+            self.observations
+                .lock()
+                .expect("observations")
+                .push(observe_context(context));
+            let turn = {
+                let mut cursor = self.cursor.lock().expect("script cursor");
+                let turn = self.turns.get(*cursor).cloned().ok_or_else(|| {
+                    pi::error::Error::api(format!(
+                        "scripted provider has no turn left after {cursor} calls"
+                    ))
+                })?;
+                *cursor = cursor.saturating_add(1);
+                turn
+            };
+            Ok(done_stream(turn_message(turn)))
+        }
+    }
+
+    fn done_stream(
+        message: AssistantMessage,
+    ) -> Pin<Box<dyn futures::Stream<Item = pi::error::Result<StreamEvent>> + Send>> {
+        let reason = message.stop_reason;
+        Box::pin(stream::iter(vec![Ok(StreamEvent::Done {
+            reason,
+            message,
+        })]))
+    }
+
+    fn scripted_assistant(
+        content: Vec<ContentBlock>,
+        stop_reason: StopReason,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        total_tokens: u64,
+    ) -> AssistantMessage {
+        AssistantMessage {
+            content,
+            api: "openai-completions".to_string(),
+            provider: PROVIDER_ID.to_string(),
+            model: MODEL_ID.to_string(),
+            stop_reason,
+            usage: Usage {
+                input: input_tokens,
+                output: output_tokens,
+                cache_read: cache_read_tokens,
+                total_tokens,
+                ..Usage::default()
+            },
+            ..AssistantMessage::default()
+        }
+    }
+
+    fn read_tool_call(id: &str, path: &str) -> ContentBlock {
+        ContentBlock::ToolCall(ToolCall {
+            id: id.to_string(),
+            name: "read".to_string(),
+            arguments: serde_json::json!({ "path": path }),
+            thought_signature: None,
+        })
+    }
+
+    fn turn_message(turn: ScriptedTurn) -> AssistantMessage {
+        match turn {
+            ScriptedTurn::Read {
+                id,
+                path,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                total_tokens,
+            } => scripted_assistant(
+                vec![read_tool_call(id, path)],
+                StopReason::ToolUse,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                total_tokens,
+            ),
+            ScriptedTurn::TextTool {
+                text,
+                id,
+                path,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                total_tokens,
+            } => scripted_assistant(
+                vec![
+                    ContentBlock::Text(TextContent::new(text)),
+                    read_tool_call(id, path),
+                ],
+                StopReason::ToolUse,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                total_tokens,
+            ),
+            ScriptedTurn::Stop {
+                text,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                total_tokens,
+                reason,
+            } => scripted_assistant(
+                vec![ContentBlock::Text(TextContent::new(text))],
+                reason,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                total_tokens,
+            ),
+        }
+    }
+
+    fn observe_context(context: &Context<'_>) -> ContextObservation {
+        let mut text_bytes: usize = 0;
+        let mut has_bulk = false;
+        let mut has_kept = false;
+        let mut has_kept_two = false;
+        let mut has_final = false;
+        for message in context.messages.iter() {
+            let text = message_text(message);
+            text_bytes = text_bytes.saturating_add(text.len());
+            has_bulk |= text.contains(BULK_MARKER);
+            has_kept |= text.contains(KEPT_MARKER);
+            has_kept_two |= text.contains(KEPT_TWO_MARKER);
+            has_final |= text.contains(FINAL_MARKER);
+        }
+        ContextObservation {
+            text_bytes,
+            has_bulk,
+            has_kept,
+            has_kept_two,
+            has_final,
+            estimated_tokens: pi::compaction::estimate_model_context_tokens(
+                context.messages.as_ref(),
+            ),
+        }
+    }
+
+    fn message_text(message: &Message) -> String {
+        match message {
+            Message::User(user) => match &user.content {
+                UserContent::Text(text) => text.clone(),
+                UserContent::Blocks(blocks) => blocks_text(blocks),
+            },
+            Message::Assistant(assistant) => blocks_text(&assistant.content),
+            Message::ToolResult(result) => blocks_text(&result.content),
+            Message::Custom(custom) => custom.content.clone(),
+        }
+    }
+
+    fn blocks_text(blocks: &[ContentBlock]) -> String {
+        let mut text = String::new();
+        for block in blocks {
+            match block {
+                ContentBlock::Text(part) => text.push_str(&part.text),
+                ContentBlock::ToolCall(call) => {
+                    text.push_str(&call.id);
+                    text.push(' ');
+                    text.push_str(&call.name);
+                }
+                ContentBlock::Thinking(_)
+                | ContentBlock::Image(_)
+                | ContentBlock::Media(_)
+                | ContentBlock::RedactedThinking(_) => {}
+            }
+        }
+        text
+    }
+
+    fn mid_loop_settings(mode: AutoCompactionMode) -> super::ResolvedCompactionSettings {
+        // `reserve_tokens: 0` keeps the 85% threshold at exactly 8_500. The
+        // default reserve is larger than this window and would collapse the
+        // trigger to zero. Idle shake stays off so a failed or successful
+        // mid-loop pass is the only auto-compaction event.
+        super::ResolvedCompactionSettings {
+            enabled: true,
+            context_window_tokens: 10_000,
+            reserve_tokens: 0,
+            keep_recent_tokens: 1_000,
+            threshold_tokens: None,
+            threshold_percent: Some(85.0),
+            shake_target_headroom_percent: 15.0,
+            idle_shake: ResolvedIdleShakeSettings {
+                enabled: false,
+                ..ResolvedIdleShakeSettings::default()
+            },
+            method_order: None,
+            mode,
+            render_mode: CompactionRenderMode::Text,
+        }
+    }
+
+    fn mid_loop_files() -> Vec<(&'static str, String)> {
+        let bulk = prose_between_tokens(BULK_MARKER, 3_000, 4_500, PROVIDER_ID, MODEL_ID);
+        let kept = prose_between_tokens(KEPT_MARKER, 1_400, 2_200, PROVIDER_ID, MODEL_ID);
+        assert!(
+            bulk.len() < 24_576 && kept.len() < 24_576,
+            "mid-loop fixtures must stay readable even if clipping were left on: bulk {} kept {}",
+            bulk.len(),
+            kept.len()
+        );
+        vec![
+            ("bulk.txt", bulk),
+            ("kept.txt", kept),
+            ("kept-two.txt", KEPT_TWO_MARKER.to_string()),
+        ]
+    }
+
+    fn mid_loop_turns() -> Vec<ScriptedTurn> {
+        vec![
+            ScriptedTurn::Read {
+                id: "call-bulk",
+                path: "bulk.txt",
+                input_tokens: 100,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                total_tokens: 0,
+            },
+            ScriptedTurn::Read {
+                id: "call-kept",
+                path: "kept.txt",
+                input_tokens: 8_600,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                total_tokens: 0,
+            },
+            ScriptedTurn::Read {
+                id: "call-kept-two",
+                path: "kept-two.txt",
+                input_tokens: 200,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                total_tokens: 0,
+            },
+            ScriptedTurn::Stop {
+                text: FINAL_MARKER,
+                input_tokens: 50,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                total_tokens: 0,
+                reason: StopReason::Stop,
+            },
+        ]
+    }
+
+    fn run_scripted(case: ScriptedCase) -> ScriptedRun {
+        let temp = tempfile::tempdir().expect("tempdir");
+        for (name, contents) in &case.files {
+            std::fs::write(temp.path().join(name), contents).expect("write fixture");
+        }
+        let mut stored = if case.save_enabled {
+            Session::create_with_dir(Some(temp.path().join("sessions")))
+        } else {
+            Session::in_memory()
+        };
+        for index in 0..case.seed_messages {
+            stored.append_model_message(Message::User(UserMessage {
+                content: UserContent::Text(format!("seed-{index}")),
+                timestamp: 0,
+            }));
+        }
+        let provider = Arc::new(ScriptedProvider {
+            turns: case.turns,
+            cursor: StdMutex::new(0),
+            observations: StdMutex::new(Vec::new()),
+            summary_calls: AtomicUsize::new(0),
+            fail_summary: matches!(case.summary, SummaryMode::Fail),
+        });
+        let mut agent = Agent::new(
+            Arc::clone(&provider) as Arc<dyn Provider>,
+            ToolRegistry::new(&["read"], temp.path(), None),
+            AgentConfig::default(),
+        );
+        agent.set_tool_output_clip(ResolvedToolOutputClipSettings {
+            enabled: false,
+            max_bytes: 24_576,
+            max_lines: 300,
+        });
+        let mut session = AgentSession::new(
+            agent,
+            Arc::new(asupersync::sync::Mutex::new(stored)),
+            case.save_enabled,
+            case.settings,
+        );
+        if matches!(case.follow_up, FollowUpMode::Hold) {
+            session.agent.set_automatic_queue_dispatch(true, false);
+            session.agent.queue_follow_up(Message::User(UserMessage {
+                content: UserContent::Text("FOLLOW-UP-STAYS-QUEUED".to_string()),
+                timestamp: 0,
+            }));
+        }
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let recorded = Arc::clone(&events);
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let assistant = runtime
+            .block_on(
+                session.run_text("Read the sample files".to_string(), move |event| {
+                    recorded.lock().expect("events").push(event);
+                }),
+            )
+            .unwrap_or_else(|err| panic!("scripted run failed: {err}"));
+        let observations = provider.observations.lock().expect("observations").clone();
+        let summary_calls = provider.summary_calls.load(Ordering::SeqCst);
+        let events = events.lock().expect("events").clone();
+        ScriptedRun {
+            assistant,
+            observations,
+            events,
+            summary_calls,
+            session,
+            provider,
+        }
+    }
+
+    fn continue_scripted(run: &mut ScriptedRun, input: &str) -> AssistantMessage {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        runtime
+            .block_on(run.session.run_text(input.to_string(), |_| {}))
+            .unwrap_or_else(|err| panic!("continued scripted run failed: {err}"))
+    }
+
+    fn auto_starts(events: &[AgentEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::AutoCompactionStart { reason } => Some(reason.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn auto_ends(events: &[AgentEvent]) -> Vec<(bool, bool, Option<&str>)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::AutoCompactionEnd {
+                    aborted,
+                    will_retry,
+                    error_message,
+                    ..
+                } => Some((*aborted, *will_retry, error_message.as_deref())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn session_entries(session: &AgentSession) -> Vec<SessionEntry> {
+        session
+            .session
+            .try_lock()
+            .expect("session lock")
+            .entries
+            .clone()
+    }
+
+    fn compaction_entries(entries: &[SessionEntry]) -> Vec<&CompactionEntry> {
+        entries
+            .iter()
+            .filter_map(|entry| match entry {
+                SessionEntry::Compaction(compaction) => Some(compaction),
+                SessionEntry::Message(_)
+                | SessionEntry::ModelChange(_)
+                | SessionEntry::ThinkingLevelChange(_)
+                | SessionEntry::BranchSummary(_)
+                | SessionEntry::Label(_)
+                | SessionEntry::SessionInfo(_)
+                | SessionEntry::Custom(_) => None,
+            })
+            .collect()
+    }
+
+    fn count_tool_id(entries: &[SessionEntry], id: &str) -> usize {
+        entries
+            .iter()
+            .filter(|entry| match entry {
+                SessionEntry::Message(message) => match &message.message {
+                    SessionMessage::Assistant { message } => {
+                        message.content.iter().any(|block| match block {
+                            ContentBlock::ToolCall(call) => call.id == id,
+                            ContentBlock::Text(_)
+                            | ContentBlock::Thinking(_)
+                            | ContentBlock::Image(_)
+                            | ContentBlock::Media(_)
+                            | ContentBlock::RedactedThinking(_) => false,
+                        })
+                    }
+                    SessionMessage::User { .. }
+                    | SessionMessage::ToolResult { .. }
+                    | SessionMessage::Custom { .. }
+                    | SessionMessage::BashExecution { .. }
+                    | SessionMessage::BranchSummary { .. }
+                    | SessionMessage::CompactionSummary { .. } => false,
+                },
+                SessionEntry::Compaction(_)
+                | SessionEntry::ModelChange(_)
+                | SessionEntry::ThinkingLevelChange(_)
+                | SessionEntry::BranchSummary(_)
+                | SessionEntry::Label(_)
+                | SessionEntry::SessionInfo(_)
+                | SessionEntry::Custom(_) => false,
+            })
+            .count()
+    }
+
+    fn count_message_text(entries: &[SessionEntry], needle: &str) -> usize {
+        entries
+            .iter()
+            .filter(|entry| match entry {
+                SessionEntry::Message(message) => {
+                    session_message_contains(&message.message, needle)
+                }
+                SessionEntry::Compaction(_)
+                | SessionEntry::ModelChange(_)
+                | SessionEntry::ThinkingLevelChange(_)
+                | SessionEntry::BranchSummary(_)
+                | SessionEntry::Label(_)
+                | SessionEntry::SessionInfo(_)
+                | SessionEntry::Custom(_) => false,
+            })
+            .count()
+    }
+
+    fn session_message_contains(message: &SessionMessage, needle: &str) -> bool {
+        match message {
+            SessionMessage::User { content, .. } => match content {
+                UserContent::Text(text) => text.contains(needle),
+                UserContent::Blocks(blocks) => blocks_text(blocks).contains(needle),
+            },
+            SessionMessage::Assistant { message } => blocks_text(&message.content).contains(needle),
+            SessionMessage::ToolResult { content, .. } => blocks_text(content).contains(needle),
+            SessionMessage::Custom { content, .. } => content.contains(needle),
+            SessionMessage::BashExecution {
+                command, output, ..
+            } => command.contains(needle) || output.contains(needle),
+            SessionMessage::BranchSummary { summary, .. }
+            | SessionMessage::CompactionSummary { summary, .. } => summary.contains(needle),
+        }
+    }
+
+    fn assert_turn_three_compacted(run: &ScriptedRun) {
+        assert_eq!(run.observations.len(), 4, "four provider iterations");
+        assert!(
+            run.observations[1].has_bulk,
+            "turn 2 still carries the bulky tool result"
+        );
+        assert!(
+            !run.observations[2].has_bulk,
+            "turn 3 must receive the compacted context without the bulky tool body"
+        );
+        assert!(run.observations[2].has_kept, "turn 3 keeps the recent tail");
+        assert!(
+            run.observations[2].text_bytes < run.observations[1].text_bytes,
+            "turn 3 context is {} bytes, turn 2 is {} bytes",
+            run.observations[2].text_bytes,
+            run.observations[1].text_bytes
+        );
+        assert!(
+            run.observations[3].has_kept_two,
+            "the turn after compaction still sees the kept-two read"
+        );
+        assert!(!run.observations[3].has_final);
+        assert_eq!(run.summary_calls, 0);
+        assert_eq!(auto_starts(&run.events), ["mid_loop_threshold"]);
+        assert_eq!(auto_ends(&run.events), [(false, false, None)]);
+    }
+
+    fn live_messages_contain(session: &AgentSession, needle: &str) -> bool {
+        live_marker_count(session, needle) > 0
+    }
+
+    fn live_marker_count(session: &AgentSession, needle: &str) -> usize {
+        session
+            .agent
+            .messages()
+            .iter()
+            .filter(|message| message_text(message).contains(needle))
+            .count()
+    }
+
+    fn idle_turns(stop_reason: StopReason) -> Vec<ScriptedTurn> {
+        idle_turns_with_usage(stop_reason, 0, 0)
+    }
+
+    /// `total_tokens` is what preparation and the mid-loop gate prefer. A small
+    /// `input` under a large total matches a cache-heavy provider response.
+    /// Zero totals fall back to the heuristic.
+    fn idle_turns_with_usage(
+        stop_reason: StopReason,
+        input_tokens: u64,
+        total_tokens: u64,
+    ) -> Vec<ScriptedTurn> {
+        vec![
+            ScriptedTurn::Read {
+                id: "call-bulk",
+                path: "idle-bulk.txt",
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                total_tokens: 0,
+            },
+            ScriptedTurn::Read {
+                id: "call-kept",
+                path: "idle-kept.txt",
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                total_tokens: 0,
+            },
+            ScriptedTurn::Stop {
+                text: FINAL_MARKER,
+                input_tokens,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                total_tokens,
+                reason: stop_reason,
+            },
+        ]
+    }
+
+    #[test]
+    fn mid_loop_autocompaction_triggers_at_85_percent_and_avoids_400() {
+        let run = run_scripted(ScriptedCase {
+            save_enabled: true,
+            settings: mid_loop_settings(AutoCompactionMode::ShakeFirst),
+            files: mid_loop_files(),
+            turns: mid_loop_turns(),
+            summary: SummaryMode::Serve,
+            follow_up: FollowUpMode::None,
+            seed_messages: 30,
+        });
+        assert_eq!(run.assistant.stop_reason, StopReason::Stop);
+        assert_turn_three_compacted(&run);
+        let entries = session_entries(&run.session);
+        let compactions = compaction_entries(&entries);
+        assert_eq!(compactions.len(), 1, "one saved compaction entry");
+        assert_eq!(
+            compactions[0]
+                .details
+                .as_ref()
+                .and_then(|details| details.get("mode"))
+                .and_then(serde_json::Value::as_str),
+            Some("shake")
+        );
+        assert_eq!(count_tool_id(&entries, "call-bulk"), 1);
+        assert_eq!(count_tool_id(&entries, "call-kept"), 1);
+        assert_eq!(count_tool_id(&entries, "call-kept-two"), 1);
+        assert_eq!(count_message_text(&entries, FINAL_MARKER), 1);
+        assert_eq!(count_message_text(&entries, KEPT_MARKER), 1);
+        assert_eq!(count_message_text(&entries, BULK_MARKER), 1);
+    }
+
+    #[test]
+    fn mid_loop_autocompaction_works_in_memory_when_save_disabled() {
+        let mut turns = mid_loop_turns();
+        turns.push(ScriptedTurn::Stop {
+            text: "SECOND-TURN-MARKER",
+            input_tokens: 20,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            total_tokens: 0,
+            reason: StopReason::Stop,
+        });
+        let mut run = run_scripted(ScriptedCase {
+            save_enabled: false,
+            settings: mid_loop_settings(AutoCompactionMode::ShakeFirst),
+            files: mid_loop_files(),
+            turns,
+            summary: SummaryMode::Serve,
+            follow_up: FollowUpMode::None,
+            seed_messages: 0,
+        });
+        assert_eq!(run.assistant.stop_reason, StopReason::Stop);
+        assert_turn_three_compacted(&run);
+        let cursor = run.session.agent.turn_checkpoint_cursor();
+        assert!(cursor > 0);
+        assert!(cursor <= run.session.agent.messages().len());
+        assert_eq!(
+            compaction_entries(&session_entries(&run.session)).len(),
+            1,
+            "in-memory compaction stays on the session"
+        );
+        assert!(!live_messages_contain(&run.session, BULK_MARKER));
+        assert!(live_messages_contain(&run.session, KEPT_MARKER));
+
+        let second = continue_scripted(&mut run, "Continue after compaction");
+        assert_eq!(second.stop_reason, StopReason::Stop);
+        let observations = run
+            .provider
+            .observations
+            .lock()
+            .expect("observations")
+            .clone();
+        let latest = observations
+            .last()
+            .expect("second turn records a provider context");
+        assert!(
+            !latest.has_bulk,
+            "second turn must not resurrect the bulky tool result"
+        );
+        assert!(latest.has_kept, "second turn keeps the retained tail");
+        assert!(
+            latest.has_final,
+            "second turn still sees the completed turn after the compaction cut"
+        );
+        assert!(!live_messages_contain(&run.session, BULK_MARKER));
+        assert!(live_messages_contain(&run.session, KEPT_MARKER));
+        assert_eq!(live_marker_count(&run.session, KEPT_MARKER), 1);
+    }
+
+    #[test]
+    fn mid_loop_compaction_failure_emits_error_and_continues_to_provider() {
+        let mut turns = mid_loop_turns();
+        turns.truncate(3);
+        turns[2] = ScriptedTurn::Stop {
+            text: FINAL_MARKER,
+            input_tokens: 50,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            total_tokens: 0,
+            reason: StopReason::Stop,
+        };
+        let run = run_scripted(ScriptedCase {
+            save_enabled: true,
+            settings: mid_loop_settings(AutoCompactionMode::Summary),
+            files: mid_loop_files(),
+            turns,
+            summary: SummaryMode::Fail,
+            follow_up: FollowUpMode::None,
+            seed_messages: 0,
+        });
+        assert_eq!(run.assistant.stop_reason, StopReason::Stop);
+        assert_eq!(run.summary_calls, 1, "one summary attempt on that boundary");
+        assert_eq!(
+            run.observations.len(),
+            3,
+            "the next provider turn still runs"
+        );
+        assert!(run.observations[2].has_bulk);
+        assert_eq!(auto_starts(&run.events), ["mid_loop_threshold"]);
+        let ends = auto_ends(&run.events);
+        assert_eq!(ends.len(), 1);
+        assert!(!ends[0].0, "not aborted");
+        assert!(!ends[0].1, "no retry");
+        assert!(
+            ends[0].2.is_some(),
+            "AutoCompactionEnd carries the compaction error"
+        );
+        assert!(compaction_entries(&session_entries(&run.session)).is_empty());
+    }
+
+    #[test]
+    fn mid_loop_cache_heavy_usage_compacts_when_heuristic_differs_from_total_tokens() {
+        let bulk = prose_between_tokens(BULK_MARKER, 3_000, 4_500, PROVIDER_ID, MODEL_ID);
+        let kept = prose_with_at_least_tokens(KEPT_MARKER, 12_000, PROVIDER_ID, MODEL_ID);
+        let run = run_scripted(ScriptedCase {
+            save_enabled: true,
+            settings: mid_loop_settings(AutoCompactionMode::ShakeFirst),
+            files: vec![
+                ("bulk.txt", bulk),
+                ("kept-two.txt", KEPT_TWO_MARKER.to_string()),
+                ("probe.txt", "probe".to_string()),
+            ],
+            turns: vec![
+                ScriptedTurn::Read {
+                    id: "call-bulk",
+                    path: "bulk.txt",
+                    input_tokens: 100,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    total_tokens: 100,
+                },
+                ScriptedTurn::TextTool {
+                    text: kept,
+                    id: "call-kept-two",
+                    path: "kept-two.txt",
+                    input_tokens: 200,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    total_tokens: 200,
+                },
+                ScriptedTurn::Read {
+                    id: "call-probe",
+                    path: "probe.txt",
+                    input_tokens: 110,
+                    output_tokens: 5,
+                    cache_read_tokens: 8_500,
+                    total_tokens: 8_615,
+                },
+                ScriptedTurn::Stop {
+                    text: FINAL_MARKER,
+                    input_tokens: 20,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    total_tokens: 20,
+                    reason: StopReason::Stop,
+                },
+            ],
+            summary: SummaryMode::Serve,
+            follow_up: FollowUpMode::None,
+            seed_messages: 0,
+        });
+        assert_eq!(run.assistant.stop_reason, StopReason::Stop);
+        assert_eq!(run.observations.len(), 4, "four provider iterations");
+        assert!(
+            run.observations[1].has_bulk,
+            "the turn before the cache-heavy response still carries the bulky tool result"
+        );
+        assert!(
+            run.observations[2].has_bulk && run.observations[2].has_kept,
+            "the cache-heavy request still sees both the bulky result and the retained text"
+        );
+        assert_ne!(
+            run.observations[2].estimated_tokens, 8_615,
+            "heuristic pre-compaction size must differ from measured usage"
+        );
+        assert!(
+            !run.observations[3].has_bulk,
+            "the turn after the 85% boundary receives the compacted context"
+        );
+        assert!(
+            run.observations[3].has_kept,
+            "compaction keeps the recent assistant text"
+        );
+        assert!(
+            run.observations[3].estimated_tokens >= 8_615,
+            "rebuilt heuristic {} would lose a comparison against measured usage 8615",
+            run.observations[3].estimated_tokens
+        );
+        assert!(
+            run.observations[3].estimated_tokens < run.observations[2].estimated_tokens,
+            "rebuilt heuristic {} is not below the pre-compaction heuristic {}",
+            run.observations[3].estimated_tokens,
+            run.observations[2].estimated_tokens
+        );
+        assert_eq!(run.summary_calls, 0);
+        assert_eq!(auto_starts(&run.events), ["mid_loop_threshold"]);
+        assert_eq!(auto_ends(&run.events), [(false, false, None)]);
+        let entries = session_entries(&run.session);
+        let compactions = compaction_entries(&entries);
+        assert_eq!(compactions.len(), 1, "the boundary compaction was saved");
+        assert_eq!(
+            compactions[0]
+                .details
+                .as_ref()
+                .and_then(|details| details.get("mode"))
+                .and_then(serde_json::Value::as_str),
+            Some("shake")
+        );
+    }
+
+    #[test]
+    fn idle_adaptive_shake_commits_when_above_floors_and_skips_when_small_or_queued() {
+        let bulk = prose_with_at_least_tokens(BULK_MARKER, 40_000, PROVIDER_ID, MODEL_ID);
+        let kept = prose_with_at_least_tokens(KEPT_MARKER, 800, PROVIDER_ID, MODEL_ID);
+        assert!(
+            bulk.len() < 900_000,
+            "idle bulk must stay under the read tool byte cap, got {}",
+            bulk.len()
+        );
+        let counted = count_model_tokens("Read the sample files", PROVIDER_ID, MODEL_ID)
+            + count_model_tokens(&bulk, PROVIDER_ID, MODEL_ID)
+            + count_model_tokens(&kept, PROVIDER_ID, MODEL_ID);
+        let settings = idle_shake_settings(window_for_percent(counted, 55.0));
+        let files = vec![("idle-bulk.txt", bulk), ("idle-kept.txt", kept)];
+
+        let committed = run_scripted(ScriptedCase {
+            save_enabled: true,
+            settings: settings.clone(),
+            files: files.clone(),
+            // Preparation and the mid-loop gate both prefer `total_tokens`.
+            // This total is about 55% of the window, above the idle floors
+            // and below the automatic trigger. Earlier turns report zero
+            // usage and fall back to the heuristic of the same span.
+            turns: idle_turns_with_usage(StopReason::Stop, 200, counted),
+            summary: SummaryMode::Serve,
+            follow_up: FollowUpMode::None,
+            seed_messages: 0,
+        });
+        assert_eq!(committed.assistant.stop_reason, StopReason::Stop);
+        assert_eq!(committed.observations.len(), 3);
+        assert_eq!(committed.summary_calls, 0, "idle shake makes no LLM call");
+        assert_eq!(auto_starts(&committed.events), ["idle_adaptive_shake"]);
+        assert_eq!(auto_ends(&committed.events), [(false, false, None)]);
+        let committed_entries = session_entries(&committed.session);
+        let compactions = compaction_entries(&committed_entries);
+        assert_eq!(compactions.len(), 1);
+        assert_eq!(
+            compactions[0]
+                .details
+                .as_ref()
+                .and_then(|details| details.get("mode"))
+                .and_then(serde_json::Value::as_str),
+            Some("shake")
+        );
+        assert!(live_messages_contain(
+            &committed.session,
+            pi::compaction_snap::COMPACTION_SUMMARY_PREFIX
+        ));
+        assert!(live_messages_contain(&committed.session, KEPT_MARKER));
+        assert!(!live_messages_contain(&committed.session, BULK_MARKER));
+
+        let queued = run_scripted(ScriptedCase {
+            save_enabled: true,
+            settings: settings.clone(),
+            files: files.clone(),
+            turns: idle_turns(StopReason::Stop),
+            summary: SummaryMode::Serve,
+            follow_up: FollowUpMode::Hold,
+            seed_messages: 0,
+        });
+        assert_eq!(queued.session.agent.queued_message_count(), 1);
+        assert_idle_skipped(&queued);
+        assert!(live_messages_contain(&queued.session, BULK_MARKER));
+
+        let errored = run_scripted(ScriptedCase {
+            save_enabled: true,
+            settings: settings.clone(),
+            files: files.clone(),
+            turns: idle_turns(StopReason::Error),
+            summary: SummaryMode::Serve,
+            follow_up: FollowUpMode::None,
+            seed_messages: 0,
+        });
+        assert_eq!(errored.assistant.stop_reason, StopReason::Error);
+        assert_idle_skipped(&errored);
+        assert!(live_messages_contain(&errored.session, BULK_MARKER));
+
+        let aborted = run_scripted(ScriptedCase {
+            save_enabled: true,
+            settings,
+            files,
+            turns: idle_turns(StopReason::Aborted),
+            summary: SummaryMode::Serve,
+            follow_up: FollowUpMode::None,
+            seed_messages: 0,
+        });
+        assert_eq!(aborted.assistant.stop_reason, StopReason::Aborted);
+        assert_idle_skipped(&aborted);
+        assert!(live_messages_contain(&aborted.session, BULK_MARKER));
+
+        let small = run_scripted(ScriptedCase {
+            save_enabled: true,
+            settings: idle_shake_settings(200_000),
+            files: vec![
+                ("idle-bulk.txt", "tiny bulk".to_string()),
+                ("idle-kept.txt", "tiny kept".to_string()),
+            ],
+            turns: idle_turns(StopReason::Stop),
+            summary: SummaryMode::Serve,
+            follow_up: FollowUpMode::None,
+            seed_messages: 0,
+        });
+        assert_eq!(small.assistant.stop_reason, StopReason::Stop);
+        assert_idle_skipped(&small);
+    }
+
+    fn assert_idle_skipped(run: &ScriptedRun) {
+        assert!(
+            auto_starts(&run.events).is_empty(),
+            "{:?}",
+            auto_starts(&run.events)
+        );
+        assert!(auto_ends(&run.events).is_empty());
+        assert!(compaction_entries(&session_entries(&run.session)).is_empty());
+        assert_eq!(run.summary_calls, 0);
+    }
 }

@@ -32,9 +32,9 @@ If `PI_CONFIG_PATH` is set, Pi loads *only* that file and skips the global/proje
 Trusted project settings override global settings on a per-field basis.
 An untrusted project's settings are excluded from the merge.
 
-Nested settings such as `compaction`, `retry`, `images`, `terminal`,
-`branch_summary`, and `thinking_budgets` also merge field by field. A project
-can override one nested value while inheriting the other global values.
+Nested settings such as `compaction`, `tool_output_clip`, `retry`, `images`,
+`terminal`, `branch_summary`, and `thinking_budgets` also merge field by field. A
+project can override one nested value while inheriting the other global values.
 Missing values fall back to built-in defaults only when neither scope supplies
 them (see `src/config.rs`).
 
@@ -722,6 +722,70 @@ rejected without installing it. Replacement summaries can change the retained
 cut or rendering outside the configured method policy. Extension replacements
 remain supported for ordinary manual compaction and the legacy automatic
 policy without a method list.
+
+#### Smart shake, mid-loop checks, and idle shake
+
+When `compaction.method_order` is unset, automatic compaction defaults to
+`shake_first`, running a local shake without a model call and falling back to
+a model-written summary when the shake leaves context above the target budget.
+
+Automatic compaction also runs at completed tool-round boundaries inside the
+agent loop so multi-step tool runs compact before reaching a provider context
+limit.
+
+- `compaction.shake_target_headroom_percent` (alias
+  `shakeTargetHeadroomPercent`): extra headroom percentage below the automatic
+  trigger that a local shake must reach to count as enough. Default: `15.0`.
+- `compaction.idle_shake` (alias `idleShake`): settings for an opportunistic
+  local shake at the end of a completed turn when the agent waits for user
+  input.
+  - `enabled` (bool): default `true`.
+  - `min_context_percent` (alias `minContextPercent`): lowest context fill
+    percentage required before an idle shake runs. Default: `45.0`.
+  - `min_reclaim_tokens` (alias `minReclaimTokens`): smallest estimated token
+    reduction required to install an idle shake. Default: `25000`.
+  - `min_reclaim_percent` (alias `minReclaimPercent`): smallest percentage of
+    current context that an idle shake must reclaim. Default: `20.0`.
+
+```json
+{
+  "compaction": {
+    "enabled": true,
+    "thresholdPercent": 85,
+    "shakeTargetHeadroomPercent": 15,
+    "idleShake": {
+      "enabled": true,
+      "minContextPercent": 45,
+      "minReclaimTokens": 25000,
+      "minReclaimPercent": 20
+    }
+  }
+}
+```
+
+### Tool output clipping (defaults)
+
+`tool_output_clip` (alias `toolOutputClip`) clips each tool result once as it
+enters conversation history. Older messages stay unchanged. The full redacted
+output spills to an artifact file referenced from the clipped entry.
+
+- `tool_output_clip.enabled` (bool): default `true`.
+- `tool_output_clip.max_bytes` (alias `maxBytes`): byte limit for a non-error
+  tool result before clipping. Error results receive `1.5x` this limit.
+  Default: `24576`.
+- `tool_output_clip.max_lines` (alias `maxLines`): line limit for a non-error
+  tool result before clipping. Error results receive `1.5x` this limit.
+  Default: `300`.
+
+```json
+{
+  "toolOutputClip": {
+    "enabled": true,
+    "maxBytes": 24576,
+    "maxLines": 300
+  }
+}
+```
 
 ### Branch summary
 

@@ -2887,7 +2887,8 @@ fn build_acp_session_with_budget(
         secrets: options.config.secrets.clone(),
     };
 
-    let agent = crate::agent::Agent::new(provider, tools, agent_config);
+    let mut agent = crate::agent::Agent::new(provider, tools, agent_config);
+    agent.set_tool_output_clip(options.config.resolved_tool_output_clip_settings());
     let session_arc = Arc::new(Mutex::new(session));
     let compaction_settings = options
         .config

@@ -3812,6 +3812,7 @@ impl PiApp {
         )));
 
         let agent = &mut agent_session.agent;
+        agent.set_tool_output_clip(config.resolved_tool_output_clip_settings());
         agent.set_queue_modes(steering_mode, follow_up_mode);
         {
             let steering_queue = Arc::clone(&message_queue);
