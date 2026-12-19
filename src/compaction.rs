@@ -2016,7 +2016,8 @@ fn format_file_operations(read_files: &[String], modified_files: &[String]) -> S
 // Token estimation
 // =============================================================================
 
-const fn calculate_context_tokens(usage: &Usage) -> u64 {
+/// `total_tokens` when the provider set it, otherwise `input + output`.
+pub(crate) const fn calculate_context_tokens(usage: &Usage) -> u64 {
     if usage.total_tokens > 0 {
         usage.total_tokens
     } else {

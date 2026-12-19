@@ -3074,11 +3074,26 @@ mod mid_loop_and_idle_shake {
             id: &'static str,
             path: &'static str,
             input_tokens: u64,
+            output_tokens: u64,
+            cache_read_tokens: u64,
+            total_tokens: u64,
+        },
+        /// Assistant text plus a tool call. The text stays inside the assistant
+        /// message, so a non-zero usage total does not count it as trailing.
+        TextTool {
+            text: String,
+            id: &'static str,
+            path: &'static str,
+            input_tokens: u64,
+            output_tokens: u64,
+            cache_read_tokens: u64,
             total_tokens: u64,
         },
         Stop {
             text: &'static str,
             input_tokens: u64,
+            output_tokens: u64,
+            cache_read_tokens: u64,
             total_tokens: u64,
             reason: StopReason,
         },
@@ -3091,6 +3106,7 @@ mod mid_loop_and_idle_shake {
         has_kept: bool,
         has_kept_two: bool,
         has_final: bool,
+        estimated_tokens: u64,
     }
 
     struct ScriptedProvider {
@@ -3158,6 +3174,8 @@ mod mid_loop_and_idle_shake {
                     StopReason::Stop,
                     0,
                     0,
+                    0,
+                    0,
                 );
                 return Ok(done_stream(message));
             }
@@ -3194,6 +3212,8 @@ mod mid_loop_and_idle_shake {
         content: Vec<ContentBlock>,
         stop_reason: StopReason,
         input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
         total_tokens: u64,
     ) -> AssistantMessage {
         AssistantMessage {
@@ -3204,11 +3224,22 @@ mod mid_loop_and_idle_shake {
             stop_reason,
             usage: Usage {
                 input: input_tokens,
+                output: output_tokens,
+                cache_read: cache_read_tokens,
                 total_tokens,
                 ..Usage::default()
             },
             ..AssistantMessage::default()
         }
+    }
+
+    fn read_tool_call(id: &str, path: &str) -> ContentBlock {
+        ContentBlock::ToolCall(ToolCall {
+            id: id.to_string(),
+            name: "read".to_string(),
+            arguments: serde_json::json!({ "path": path }),
+            thought_signature: None,
+        })
     }
 
     fn turn_message(turn: ScriptedTurn) -> AssistantMessage {
@@ -3217,27 +3248,49 @@ mod mid_loop_and_idle_shake {
                 id,
                 path,
                 input_tokens,
+                output_tokens,
+                cache_read_tokens,
                 total_tokens,
             } => scripted_assistant(
-                vec![ContentBlock::ToolCall(ToolCall {
-                    id: id.to_string(),
-                    name: "read".to_string(),
-                    arguments: serde_json::json!({ "path": path }),
-                    thought_signature: None,
-                })],
+                vec![read_tool_call(id, path)],
                 StopReason::ToolUse,
                 input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                total_tokens,
+            ),
+            ScriptedTurn::TextTool {
+                text,
+                id,
+                path,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                total_tokens,
+            } => scripted_assistant(
+                vec![
+                    ContentBlock::Text(TextContent::new(text)),
+                    read_tool_call(id, path),
+                ],
+                StopReason::ToolUse,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
                 total_tokens,
             ),
             ScriptedTurn::Stop {
                 text,
                 input_tokens,
+                output_tokens,
+                cache_read_tokens,
                 total_tokens,
                 reason,
             } => scripted_assistant(
                 vec![ContentBlock::Text(TextContent::new(text))],
                 reason,
                 input_tokens,
+                output_tokens,
+                cache_read_tokens,
                 total_tokens,
             ),
         }
@@ -3263,6 +3316,9 @@ mod mid_loop_and_idle_shake {
             has_kept,
             has_kept_two,
             has_final,
+            estimated_tokens: pi::compaction::estimate_model_context_tokens(
+                context.messages.as_ref(),
+            ),
         }
     }
 
@@ -3342,23 +3398,31 @@ mod mid_loop_and_idle_shake {
                 id: "call-bulk",
                 path: "bulk.txt",
                 input_tokens: 100,
+                output_tokens: 0,
+                cache_read_tokens: 0,
                 total_tokens: 0,
             },
             ScriptedTurn::Read {
                 id: "call-kept",
                 path: "kept.txt",
                 input_tokens: 8_600,
+                output_tokens: 0,
+                cache_read_tokens: 0,
                 total_tokens: 0,
             },
             ScriptedTurn::Read {
                 id: "call-kept-two",
                 path: "kept-two.txt",
                 input_tokens: 200,
+                output_tokens: 0,
+                cache_read_tokens: 0,
                 total_tokens: 0,
             },
             ScriptedTurn::Stop {
                 text: FINAL_MARKER,
                 input_tokens: 50,
+                output_tokens: 0,
+                cache_read_tokens: 0,
                 total_tokens: 0,
                 reason: StopReason::Stop,
             },
@@ -3607,9 +3671,9 @@ mod mid_loop_and_idle_shake {
         idle_turns_with_usage(stop_reason, 0, 0)
     }
 
-    /// `input_tokens` is the live anchor (`input + output`). `total_tokens` is
-    /// what preparation prefers. A small input under a large total matches a
-    /// provider whose measured input is below the chars/3 projection.
+    /// `total_tokens` is what preparation and the mid-loop gate prefer. A small
+    /// `input` under a large total matches a cache-heavy provider response.
+    /// Zero totals fall back to the heuristic.
     fn idle_turns_with_usage(
         stop_reason: StopReason,
         input_tokens: u64,
@@ -3620,17 +3684,23 @@ mod mid_loop_and_idle_shake {
                 id: "call-bulk",
                 path: "idle-bulk.txt",
                 input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
                 total_tokens: 0,
             },
             ScriptedTurn::Read {
                 id: "call-kept",
                 path: "idle-kept.txt",
                 input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
                 total_tokens: 0,
             },
             ScriptedTurn::Stop {
                 text: FINAL_MARKER,
                 input_tokens,
+                output_tokens: 0,
+                cache_read_tokens: 0,
                 total_tokens,
                 reason: stop_reason,
             },
@@ -3675,6 +3745,8 @@ mod mid_loop_and_idle_shake {
         turns.push(ScriptedTurn::Stop {
             text: "SECOND-TURN-MARKER",
             input_tokens: 20,
+            output_tokens: 0,
+            cache_read_tokens: 0,
             total_tokens: 0,
             reason: StopReason::Stop,
         });
@@ -3732,6 +3804,8 @@ mod mid_loop_and_idle_shake {
         turns[2] = ScriptedTurn::Stop {
             text: FINAL_MARKER,
             input_tokens: 50,
+            output_tokens: 0,
+            cache_read_tokens: 0,
             total_tokens: 0,
             reason: StopReason::Stop,
         };
@@ -3765,6 +3839,106 @@ mod mid_loop_and_idle_shake {
     }
 
     #[test]
+    fn mid_loop_cache_heavy_usage_compacts_when_heuristic_differs_from_total_tokens() {
+        let bulk = prose_between_tokens(BULK_MARKER, 3_000, 4_500, PROVIDER_ID, MODEL_ID);
+        let kept = prose_with_at_least_tokens(KEPT_MARKER, 12_000, PROVIDER_ID, MODEL_ID);
+        let run = run_scripted(ScriptedCase {
+            save_enabled: true,
+            settings: mid_loop_settings(AutoCompactionMode::ShakeFirst),
+            files: vec![
+                ("bulk.txt", bulk),
+                ("kept-two.txt", KEPT_TWO_MARKER.to_string()),
+                ("probe.txt", "probe".to_string()),
+            ],
+            turns: vec![
+                ScriptedTurn::Read {
+                    id: "call-bulk",
+                    path: "bulk.txt",
+                    input_tokens: 100,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    total_tokens: 100,
+                },
+                ScriptedTurn::TextTool {
+                    text: kept,
+                    id: "call-kept-two",
+                    path: "kept-two.txt",
+                    input_tokens: 200,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    total_tokens: 200,
+                },
+                ScriptedTurn::Read {
+                    id: "call-probe",
+                    path: "probe.txt",
+                    input_tokens: 110,
+                    output_tokens: 5,
+                    cache_read_tokens: 8_500,
+                    total_tokens: 8_615,
+                },
+                ScriptedTurn::Stop {
+                    text: FINAL_MARKER,
+                    input_tokens: 20,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    total_tokens: 20,
+                    reason: StopReason::Stop,
+                },
+            ],
+            summary: SummaryMode::Serve,
+            follow_up: FollowUpMode::None,
+            seed_messages: 0,
+        });
+        assert_eq!(run.assistant.stop_reason, StopReason::Stop);
+        assert_eq!(run.observations.len(), 4, "four provider iterations");
+        assert!(
+            run.observations[1].has_bulk,
+            "the turn before the cache-heavy response still carries the bulky tool result"
+        );
+        assert!(
+            run.observations[2].has_bulk && run.observations[2].has_kept,
+            "the cache-heavy request still sees both the bulky result and the retained text"
+        );
+        assert_ne!(
+            run.observations[2].estimated_tokens, 8_615,
+            "heuristic pre-compaction size must differ from measured usage"
+        );
+        assert!(
+            !run.observations[3].has_bulk,
+            "the turn after the 85% boundary receives the compacted context"
+        );
+        assert!(
+            run.observations[3].has_kept,
+            "compaction keeps the recent assistant text"
+        );
+        assert!(
+            run.observations[3].estimated_tokens >= 8_615,
+            "rebuilt heuristic {} would lose a comparison against measured usage 8615",
+            run.observations[3].estimated_tokens
+        );
+        assert!(
+            run.observations[3].estimated_tokens < run.observations[2].estimated_tokens,
+            "rebuilt heuristic {} is not below the pre-compaction heuristic {}",
+            run.observations[3].estimated_tokens,
+            run.observations[2].estimated_tokens
+        );
+        assert_eq!(run.summary_calls, 0);
+        assert_eq!(auto_starts(&run.events), ["mid_loop_threshold"]);
+        assert_eq!(auto_ends(&run.events), [(false, false, None)]);
+        let entries = session_entries(&run.session);
+        let compactions = compaction_entries(&entries);
+        assert_eq!(compactions.len(), 1, "the boundary compaction was saved");
+        assert_eq!(
+            compactions[0]
+                .details
+                .as_ref()
+                .and_then(|details| details.get("mode"))
+                .and_then(serde_json::Value::as_str),
+            Some("shake")
+        );
+    }
+
+    #[test]
     fn idle_adaptive_shake_commits_when_above_floors_and_skips_when_small_or_queued() {
         let bulk = prose_with_at_least_tokens(BULK_MARKER, 40_000, PROVIDER_ID, MODEL_ID);
         let kept = prose_with_at_least_tokens(KEPT_MARKER, 800, PROVIDER_ID, MODEL_ID);
@@ -3783,8 +3957,10 @@ mod mid_loop_and_idle_shake {
             save_enabled: true,
             settings: settings.clone(),
             files: files.clone(),
-            // Preparation counts `total_tokens`. The mid-loop gate counts
-            // `input`, which is far below the chars/3 size of the rebuilt tail.
+            // Preparation and the mid-loop gate both prefer `total_tokens`.
+            // This total is about 55% of the window, above the idle floors
+            // and below the automatic trigger. Earlier turns report zero
+            // usage and fall back to the heuristic of the same span.
             turns: idle_turns_with_usage(StopReason::Stop, 200, counted),
             summary: SummaryMode::Serve,
             follow_up: FollowUpMode::None,

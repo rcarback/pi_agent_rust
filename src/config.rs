@@ -217,7 +217,7 @@ pub struct Config {
 
     // Compaction
     pub compaction: Option<CompactionSettings>,
-    /// Bounds copied into older tool results before a model request.
+    /// Clips a tool result once, as that new result enters history.
     #[serde(alias = "toolOutputClip")]
     pub tool_output_clip: Option<ToolOutputClipSettings>,
 
