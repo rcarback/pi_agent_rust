@@ -2781,15 +2781,43 @@ fn prepare_idle_shake_splits_long_single_prompt_run_and_gates_on_floors() {
     idle_off.idle_shake.enabled = false;
     assert!(prepare_idle_shake_for_model(&entries, idle_off, provider, model).is_none());
 
-    let small_bulk = prose_between_tokens("SMALL-BULK ", 20_000, 23_000, provider, model);
-    let small_counted = count_model_tokens(user, provider, model)
-        + count_model_tokens(&small_bulk, provider, model)
+    // About 60_000 reclaimable tokens in a 200_000 window is near 30% of the
+    // window and still above both reclaim floors (25_000 tokens and 20%).
+    let floor_bulk = prose_between_tokens("FLOOR-BULK ", 60_000, 68_000, provider, model);
+    let floor_counted = count_model_tokens(user, provider, model)
+        + count_model_tokens(&floor_bulk, provider, model)
         + count_model_tokens(&kept, provider, model);
-    let small_entries = single_prompt_tool_run(user, &small_bulk, &kept);
-    let below_floor = idle_shake_settings(window_for_percent(small_counted, 30.0));
+    let floor_entries = single_prompt_tool_run(user, &floor_bulk, &kept);
+    let below_floor = idle_shake_settings(200_000);
     assert!(
-        prepare_idle_shake_for_model(&small_entries, below_floor, provider, model).is_none(),
+        floor_counted * 100 < u64::from(below_floor.context_window_tokens) * 45,
+        "session text stays under the 45% floor: {floor_counted}"
+    );
+    assert!(
+        floor_counted * 100 > u64::from(below_floor.context_window_tokens) * 25,
+        "session text stays above a 25% floor: {floor_counted}"
+    );
+    assert!(
+        count_model_tokens(&floor_bulk, provider, model) > idle.min_reclaim_tokens,
+        "bulky output clears the absolute reclaim floor"
+    );
+    assert!(
+        prepare_idle_shake_for_model(&floor_entries, below_floor.clone(), provider, model)
+            .is_none(),
         "30% context is below the 45% floor"
+    );
+
+    let mut lowered = below_floor;
+    lowered.idle_shake.min_context_percent = 25.0;
+    assert!(
+        prepare_idle_shake_for_model(&floor_entries, lowered, provider, model).is_some(),
+        "the same session shakes once the context floor drops to 25%"
+    );
+
+    let above_floor = idle_shake_settings(window_for_percent(floor_counted, 50.0));
+    assert!(
+        prepare_idle_shake_for_model(&floor_entries, above_floor, provider, model).is_some(),
+        "the same session shakes once context rises above 45%"
     );
 
     let prose = prose_between_tokens("PROSE-KEEP ", 40_000, 43_000, provider, model);
