@@ -3074,17 +3074,18 @@ mod mid_loop_and_idle_shake {
             id: &'static str,
             path: &'static str,
             input_tokens: u64,
+            total_tokens: u64,
         },
         Stop {
             text: &'static str,
             input_tokens: u64,
+            total_tokens: u64,
             reason: StopReason,
         },
     }
 
     #[derive(Clone)]
     struct ContextObservation {
-        message_count: usize,
         text_bytes: usize,
         has_bulk: bool,
         has_kept: bool,
@@ -3119,6 +3120,7 @@ mod mid_loop_and_idle_shake {
         events: Vec<AgentEvent>,
         summary_calls: usize,
         session: AgentSession,
+        provider: Arc<ScriptedProvider>,
     }
 
     #[async_trait]
@@ -3154,6 +3156,7 @@ mod mid_loop_and_idle_shake {
                 let message = scripted_assistant(
                     vec![ContentBlock::Text(TextContent::new("UNEXPECTED-SUMMARY"))],
                     StopReason::Stop,
+                    0,
                     0,
                 );
                 return Ok(done_stream(message));
@@ -3191,6 +3194,7 @@ mod mid_loop_and_idle_shake {
         content: Vec<ContentBlock>,
         stop_reason: StopReason,
         input_tokens: u64,
+        total_tokens: u64,
     ) -> AssistantMessage {
         AssistantMessage {
             content,
@@ -3200,6 +3204,7 @@ mod mid_loop_and_idle_shake {
             stop_reason,
             usage: Usage {
                 input: input_tokens,
+                total_tokens,
                 ..Usage::default()
             },
             ..AssistantMessage::default()
@@ -3212,6 +3217,7 @@ mod mid_loop_and_idle_shake {
                 id,
                 path,
                 input_tokens,
+                total_tokens,
             } => scripted_assistant(
                 vec![ContentBlock::ToolCall(ToolCall {
                     id: id.to_string(),
@@ -3221,15 +3227,18 @@ mod mid_loop_and_idle_shake {
                 })],
                 StopReason::ToolUse,
                 input_tokens,
+                total_tokens,
             ),
             ScriptedTurn::Stop {
                 text,
                 input_tokens,
+                total_tokens,
                 reason,
             } => scripted_assistant(
                 vec![ContentBlock::Text(TextContent::new(text))],
                 reason,
                 input_tokens,
+                total_tokens,
             ),
         }
     }
@@ -3249,7 +3258,6 @@ mod mid_loop_and_idle_shake {
             has_final |= text.contains(FINAL_MARKER);
         }
         ContextObservation {
-            message_count: context.messages.len(),
             text_bytes,
             has_bulk,
             has_kept,
@@ -3334,20 +3342,24 @@ mod mid_loop_and_idle_shake {
                 id: "call-bulk",
                 path: "bulk.txt",
                 input_tokens: 100,
+                total_tokens: 0,
             },
             ScriptedTurn::Read {
                 id: "call-kept",
                 path: "kept.txt",
                 input_tokens: 8_600,
+                total_tokens: 0,
             },
             ScriptedTurn::Read {
                 id: "call-kept-two",
                 path: "kept-two.txt",
                 input_tokens: 200,
+                total_tokens: 0,
             },
             ScriptedTurn::Stop {
                 text: FINAL_MARKER,
                 input_tokens: 50,
+                total_tokens: 0,
                 reason: StopReason::Stop,
             },
         ]
@@ -3420,7 +3432,17 @@ mod mid_loop_and_idle_shake {
             events,
             summary_calls,
             session,
+            provider,
         }
+    }
+
+    fn continue_scripted(run: &mut ScriptedRun, input: &str) -> AssistantMessage {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        runtime
+            .block_on(run.session.run_text(input.to_string(), |_| {}))
+            .unwrap_or_else(|err| panic!("continued scripted run failed: {err}"))
     }
 
     fn auto_starts(events: &[AgentEvent]) -> Vec<&str> {
@@ -3569,28 +3591,47 @@ mod mid_loop_and_idle_shake {
     }
 
     fn live_messages_contain(session: &AgentSession, needle: &str) -> bool {
+        live_marker_count(session, needle) > 0
+    }
+
+    fn live_marker_count(session: &AgentSession, needle: &str) -> usize {
         session
             .agent
             .messages()
             .iter()
-            .any(|message| message_text(message).contains(needle))
+            .filter(|message| message_text(message).contains(needle))
+            .count()
     }
 
     fn idle_turns(stop_reason: StopReason) -> Vec<ScriptedTurn> {
+        idle_turns_with_usage(stop_reason, 0, 0)
+    }
+
+    /// `input_tokens` is the live anchor (`input + output`). `total_tokens` is
+    /// what preparation prefers. A small input under a large total matches a
+    /// provider whose measured input is below the chars/3 projection.
+    fn idle_turns_with_usage(
+        stop_reason: StopReason,
+        input_tokens: u64,
+        total_tokens: u64,
+    ) -> Vec<ScriptedTurn> {
         vec![
             ScriptedTurn::Read {
                 id: "call-bulk",
                 path: "idle-bulk.txt",
                 input_tokens: 0,
+                total_tokens: 0,
             },
             ScriptedTurn::Read {
                 id: "call-kept",
                 path: "idle-kept.txt",
                 input_tokens: 0,
+                total_tokens: 0,
             },
             ScriptedTurn::Stop {
                 text: FINAL_MARKER,
-                input_tokens: 0,
+                input_tokens,
+                total_tokens,
                 reason: stop_reason,
             },
         ]
@@ -3630,11 +3671,18 @@ mod mid_loop_and_idle_shake {
 
     #[test]
     fn mid_loop_autocompaction_works_in_memory_when_save_disabled() {
-        let run = run_scripted(ScriptedCase {
+        let mut turns = mid_loop_turns();
+        turns.push(ScriptedTurn::Stop {
+            text: "SECOND-TURN-MARKER",
+            input_tokens: 20,
+            total_tokens: 0,
+            reason: StopReason::Stop,
+        });
+        let mut run = run_scripted(ScriptedCase {
             save_enabled: false,
             settings: mid_loop_settings(AutoCompactionMode::ShakeFirst),
             files: mid_loop_files(),
-            turns: mid_loop_turns(),
+            turns,
             summary: SummaryMode::Serve,
             follow_up: FollowUpMode::None,
             seed_messages: 0,
@@ -3642,12 +3690,39 @@ mod mid_loop_and_idle_shake {
         assert_eq!(run.assistant.stop_reason, StopReason::Stop);
         assert_turn_three_compacted(&run);
         let cursor = run.session.agent.turn_checkpoint_cursor();
-        let turn_three_messages = run.observations[2].message_count;
-        assert_eq!(cursor, turn_three_messages);
         assert!(cursor > 0);
         assert!(cursor <= run.session.agent.messages().len());
+        assert_eq!(
+            compaction_entries(&session_entries(&run.session)).len(),
+            1,
+            "in-memory compaction stays on the session"
+        );
         assert!(!live_messages_contain(&run.session, BULK_MARKER));
         assert!(live_messages_contain(&run.session, KEPT_MARKER));
+
+        let second = continue_scripted(&mut run, "Continue after compaction");
+        assert_eq!(second.stop_reason, StopReason::Stop);
+        let observations = run
+            .provider
+            .observations
+            .lock()
+            .expect("observations")
+            .clone();
+        let latest = observations
+            .last()
+            .expect("second turn records a provider context");
+        assert!(
+            !latest.has_bulk,
+            "second turn must not resurrect the bulky tool result"
+        );
+        assert!(latest.has_kept, "second turn keeps the retained tail");
+        assert!(
+            latest.has_final,
+            "second turn still sees the completed turn after the compaction cut"
+        );
+        assert!(!live_messages_contain(&run.session, BULK_MARKER));
+        assert!(live_messages_contain(&run.session, KEPT_MARKER));
+        assert_eq!(live_marker_count(&run.session, KEPT_MARKER), 1);
     }
 
     #[test]
@@ -3657,6 +3732,7 @@ mod mid_loop_and_idle_shake {
         turns[2] = ScriptedTurn::Stop {
             text: FINAL_MARKER,
             input_tokens: 50,
+            total_tokens: 0,
             reason: StopReason::Stop,
         };
         let run = run_scripted(ScriptedCase {
@@ -3707,7 +3783,9 @@ mod mid_loop_and_idle_shake {
             save_enabled: true,
             settings: settings.clone(),
             files: files.clone(),
-            turns: idle_turns(StopReason::Stop),
+            // Preparation counts `total_tokens`. The mid-loop gate counts
+            // `input`, which is far below the chars/3 size of the rebuilt tail.
+            turns: idle_turns_with_usage(StopReason::Stop, 200, counted),
             summary: SummaryMode::Serve,
             follow_up: FollowUpMode::None,
             seed_messages: 0,

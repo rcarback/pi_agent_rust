@@ -1808,6 +1808,9 @@ struct BoundaryCompactionInstall {
     details: Option<Value>,
     from_extension: bool,
     live_tokens: u64,
+    /// Mid-loop compares the heuristic projection with usage-anchored
+    /// `live_tokens`. Idle shake already compared one counter with itself.
+    enforce_live_reduction: bool,
 }
 
 enum MidLoopFailure {
@@ -1887,30 +1890,43 @@ fn owned_current_path(session: &Session) -> Vec<crate::session::SessionEntry> {
     entries
 }
 
-fn scratch_session_from_messages(messages: &[Message]) -> Session {
-    let mut session = Session::in_memory();
-    for message in messages {
+/// Append live messages that are not yet on the in-memory session path.
+///
+/// The projected prefix is the part the session already stored. An incomplete
+/// assistant stays out so the turn's final save can still place it last.
+fn append_completed_live_suffix(session: &mut Session, live_messages: &[Message]) {
+    let existing = session.to_messages_for_current_path().len();
+    if live_messages.len() <= existing {
+        return;
+    }
+    for message in &live_messages[existing..] {
+        if is_incomplete_assistant_message(message) {
+            continue;
+        }
         session.append_model_message(message.clone());
     }
-    session
 }
 
 async fn compaction_source_session(
     ctx: &BoundaryCompactionContext,
     live_messages: Option<&[Message]>,
 ) -> Result<Session> {
+    let cx = crate::agent_cx::AgentCx::for_request();
+    let session = OwnedMutexGuard::lock(Arc::clone(&ctx.session), cx.cx())
+        .await
+        .map_err(|err| Error::session(err.to_string()))?;
     if !ctx.save_enabled {
         let Some(live_messages) = live_messages else {
             return Err(Error::session(
                 "in-memory compaction requires the live message snapshot",
             ));
         };
-        return Ok(scratch_session_from_messages(live_messages));
+        // Copy first. A rejected install must leave the live session unchanged.
+        let mut source = session.clone();
+        drop(session);
+        append_completed_live_suffix(&mut source, live_messages);
+        return Ok(source);
     }
-    let cx = crate::agent_cx::AgentCx::for_request();
-    let session = OwnedMutexGuard::lock(Arc::clone(&ctx.session), cx.cx())
-        .await
-        .map_err(|err| Error::session(err.to_string()))?;
     Ok(session.clone())
 }
 
@@ -1926,6 +1942,7 @@ async fn commit_boundary_compaction(
         details,
         from_extension,
         live_tokens,
+        enforce_live_reduction,
     } = install;
     let from_hook = if from_extension { Some(true) } else { None };
     source.append_compaction(
@@ -1939,30 +1956,29 @@ async fn commit_boundary_compaction(
     // Heuristic only. The retained assistant still reports the pre-compaction
     // `usage.input`, which would make a usage-based projection look unchanged.
     let projected = compaction::estimate_model_context_tokens(&messages);
-    if projected >= live_tokens {
+    if enforce_live_reduction && projected >= live_tokens {
         return Err(MidLoopFailure::NoReduction {
             projected,
             previous: live_tokens,
         });
     }
-    if ctx.save_enabled {
-        let cx = crate::agent_cx::AgentCx::for_request();
-        let mut session = match OwnedMutexGuard::lock(Arc::clone(&ctx.session), cx.cx()).await {
-            Ok(session) => session,
-            Err(err) => return Err(MidLoopFailure::Failed(err.to_string())),
-        };
-        if let Err(err) = flush_turn_autosave(
+    let cx = crate::agent_cx::AgentCx::for_request();
+    let mut session = match OwnedMutexGuard::lock(Arc::clone(&ctx.session), cx.cx()).await {
+        Ok(session) => session,
+        Err(err) => return Err(MidLoopFailure::Failed(err.to_string())),
+    };
+    if ctx.save_enabled
+        && let Err(err) = flush_turn_autosave(
             &mut source,
             &ctx.admission,
             AutosaveFlushTrigger::Periodic,
             ctx.cost_budget.as_ref().map(|budget| (budget, cx.cx())),
         )
         .await
-        {
-            return Err(MidLoopFailure::Failed(err.to_string()));
-        }
-        *session = source;
+    {
+        return Err(MidLoopFailure::Failed(err.to_string()));
     }
+    *session = source;
     Ok(CompactionCommit {
         messages,
         summary,
@@ -33242,27 +33258,31 @@ impl AgentSession {
         // including aborted and failed attempts under coalesced autosave.
         *attempt_admitted = true;
         prompt_scope.session.arm_turn_checkpoint(start_len);
-        let result = if follow_up_first {
-            prompt_scope
-                .session
-                .agent
-                .run_continue_with_follow_up_on_ready_with_abort(
-                    abort.clone(),
-                    on_ready,
-                    move |event| {
+        prompt_scope.session.arm_mid_loop_compactor();
+        let result = {
+            let mid_loop = MidLoopCompactorGuard {
+                agent: &mut prompt_scope.session.agent,
+            };
+            if follow_up_first {
+                mid_loop
+                    .agent
+                    .run_continue_with_follow_up_on_ready_with_abort(
+                        abort.clone(),
+                        on_ready,
+                        move |event| {
+                            on_event_for_run(event);
+                        },
+                    )
+                    .await
+            } else {
+                on_ready();
+                mid_loop
+                    .agent
+                    .run_continue_with_abort(abort.clone(), move |event| {
                         on_event_for_run(event);
-                    },
-                )
-                .await
-        } else {
-            on_ready();
-            prompt_scope
-                .session
-                .agent
-                .run_continue_with_abort(abort.clone(), move |event| {
-                    on_event_for_run(event);
-                })
-                .await
+                    })
+                    .await
+            }
         };
         drop(streaming_guard);
         drop(prompt_scope);
@@ -33431,6 +33451,7 @@ impl AgentSession {
                     details: compaction.details,
                     from_extension: true,
                     live_tokens,
+                    enforce_live_reduction: true,
                 },
             )
             .await;
@@ -33470,6 +33491,7 @@ impl AgentSession {
                 details,
                 from_extension: false,
                 live_tokens,
+                enforce_live_reduction: true,
             },
         )
         .await
@@ -33528,8 +33550,6 @@ impl AgentSession {
                 return;
             }
         };
-        let live_tokens =
-            estimate_live_context_tokens(self.agent.messages(), &provider_id, &model_id);
         match commit_boundary_compaction(
             &ctx,
             source,
@@ -33539,7 +33559,11 @@ impl AgentSession {
                 tokens_before: shaken.tokens_before,
                 details,
                 from_extension: false,
-                live_tokens,
+                // `prepare_idle_shake_for_model` already required
+                // `projected < tokens_before` on one counter. The mid-loop
+                // usage-versus-heuristic gate does not apply here.
+                live_tokens: 0,
+                enforce_live_reduction: false,
             },
         )
         .await
@@ -33583,10 +33607,12 @@ impl AgentSession {
     /// Save each completed turn while the run goes on, as OMP saves at every
     /// message end, instead of only when the run returns. Messages before
     /// `cursor` are already in the session.
+    ///
+    /// In-memory sessions still append those turns and still arm the cursor.
+    /// They do not flush. A later compaction rewinds the cursor, and the final
+    /// save starts after the compacted suffix.
     fn arm_turn_checkpoint(&mut self, cursor: usize) {
-        if !self.save_enabled {
-            return;
-        }
+        let save_enabled = self.save_enabled;
         let session = Arc::clone(&self.session);
         let admission = self.provider_admission.clone();
         let cost_budget = self.agent.cost_budget().cloned();
@@ -33636,7 +33662,9 @@ impl AgentSession {
                             );
                         }
                     }
-                    let persist_result = if session.autosave_durability_mode()
+                    let persist_result = if !save_enabled {
+                        Ok(())
+                    } else if session.autosave_durability_mode()
                         == crate::session::AutosaveDurabilityMode::Throughput
                     {
                         cost_budget.as_ref().map_or(Ok(()), |budget| {
