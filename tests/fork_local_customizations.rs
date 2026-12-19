@@ -18,8 +18,11 @@ use pi::autocomplete::{
     AutocompleteCatalog, AutocompleteItemKind, AutocompleteProvider, NamedEntry,
 };
 use pi::compaction::{
-    AutoCompactionMode, CompactionPreparation, FileOperations, ResolvedCompactionSettings,
-    ResolvedIdleShakeSettings, compaction_preparation_from_value, compaction_preparation_to_value,
+    AutoCompactionMethod, AutoCompactionMode, CompactionPreparation, CompactionPrivacy,
+    CompactionReader, CompactionRenderMode, FileOperations, ResolvedCompactionSettings,
+    ResolvedIdleShakeSettings, ShakeProjection, build_shake_summary, compact_auto,
+    compaction_preparation_from_value, compaction_preparation_to_value,
+    prepare_idle_shake_for_model, shake_first_needs_summary,
 };
 use pi::config::{
     CompactionSettings, Config, IdleShakeSettings, ResolvedToolOutputClipSettings,
@@ -2234,4 +2237,762 @@ fn agent_applies_write_time_clipping_to_tool_results_and_never_mutates_previous_
         remove_spilled_artifact(&path);
         remove_spilled_artifact(&second_path);
     });
+}
+
+fn exact_len_text(prefix: &str, fill: &str, total: usize) -> String {
+    let mut text = String::with_capacity(total);
+    text.push_str(prefix);
+    while text.len() + fill.len() <= total {
+        text.push_str(fill);
+    }
+    while text.len() < total {
+        text.push('x');
+    }
+    assert_eq!(text.len(), total);
+    text
+}
+
+fn padded_marked_text(head: &str, middle: &str, tail: &str, total: usize) -> String {
+    assert!(head.len() + middle.len() + tail.len() <= total);
+    let mut text = String::with_capacity(total);
+    text.push_str(head);
+    let middle_at = total / 2;
+    while text.len() < middle_at {
+        text.push('m');
+    }
+    text.push_str(middle);
+    while text.len() + tail.len() < total {
+        text.push('t');
+    }
+    text.push_str(tail);
+    assert_eq!(text.len(), total);
+    text
+}
+
+fn assistant_tool_call(
+    id: &str,
+    name: &str,
+    arguments: serde_json::Value,
+) -> pi::session::SessionMessage {
+    use pi::model::{AssistantMessage, ContentBlock, StopReason, ToolCall, Usage};
+
+    pi::session::SessionMessage::Assistant {
+        message: AssistantMessage {
+            content: vec![ContentBlock::ToolCall(ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments,
+                thought_signature: None,
+            })],
+            api: "test".to_string(),
+            provider: "test".to_string(),
+            model: "test".to_string(),
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            stop_details: None,
+            error_message: None,
+            timestamp: 0,
+        },
+    }
+}
+
+fn tool_result_message(
+    tool_call_id: &str,
+    tool_name: &str,
+    text: &str,
+    details: Option<serde_json::Value>,
+    is_error: bool,
+) -> pi::session::SessionMessage {
+    use pi::model::{ContentBlock, TextContent};
+
+    pi::session::SessionMessage::ToolResult {
+        tool_call_id: tool_call_id.to_string(),
+        tool_name: tool_name.to_string(),
+        content: vec![ContentBlock::Text(TextContent::new(text))],
+        details,
+        is_error,
+        timestamp: None,
+    }
+}
+
+#[test]
+fn smart_shake_retains_arguments_deduplicates_reads_and_preserves_errors() {
+    let bash_output = exact_len_text("BASH-OUTPUT-START\n", "BASH-BULK-PAYLOAD-LINE\n", 4 * 1024);
+    let bash_lines = bash_output.lines().count();
+    let mut short_result = String::from("SHORT-RESULT-KEEP-VERBATIM-");
+    while short_result.len() < 400 {
+        short_result.push('s');
+    }
+    assert_eq!(short_result.len(), 400);
+    let error_head = "ERROR-HEAD-MARKER";
+    let error_middle = "ERROR-MIDDLE-SHOULD-DROP";
+    let error_tail = "ERROR-TAIL-MARKER-UNIQUE";
+    let error_output = padded_marked_text(error_head, error_middle, error_tail, 3_500);
+    let read_args = serde_json::json!({
+        "path": "src/foo.rs",
+        "offset": 1,
+        "limit": 100
+    });
+    let preparation = CompactionPreparation {
+        first_kept_entry_id: "kept".to_string(),
+        messages_to_summarize: vec![
+            assistant_tool_call(
+                "bash-1",
+                "bash",
+                serde_json::json!({"command": "cargo test --locked"}),
+            ),
+            tool_result_message(
+                "bash-1",
+                "bash",
+                &bash_output,
+                Some(serde_json::json!({"artifact": {"path": "/tmp/art.txt"}})),
+                false,
+            ),
+            assistant_tool_call("read-1", "read", read_args.clone()),
+            tool_result_message("read-1", "read", "READ-OLD-1-BODY", None, false),
+            assistant_tool_call("read-2", "read", read_args.clone()),
+            tool_result_message("read-2", "read", "READ-OLD-2-BODY", None, false),
+            assistant_tool_call("edit-1", "edit", serde_json::json!({"path": "src/foo.rs"})),
+            tool_result_message("edit-1", "edit", "edited src/foo.rs", None, false),
+            assistant_tool_call("read-final", "read", read_args),
+            tool_result_message("read-final", "read", "READ-FINAL-STAYS", None, false),
+            assistant_tool_call("note-1", "note", serde_json::json!({"text": "status"})),
+            tool_result_message("note-1", "note", &short_result, None, false),
+            assistant_tool_call("fail-1", "bash", serde_json::json!({"command": "false"})),
+            tool_result_message("fail-1", "bash", &error_output, None, true),
+        ],
+        turn_prefix_messages: Vec::new(),
+        is_split_turn: false,
+        tokens_before: 0,
+        retained_tokens: Some(0),
+        previous_summary: None,
+        file_ops: FileOperations::default(),
+        settings: ResolvedCompactionSettings::default(),
+    };
+
+    let summary = build_shake_summary(&preparation);
+    assert!(
+        summary.contains("cargo test --locked"),
+        "bash command retained: {summary}"
+    );
+    assert!(
+        summary.contains("/tmp/art.txt"),
+        "artifact path retained: {summary}"
+    );
+    assert!(
+        summary.contains(&format!("{bash_lines} lines")),
+        "bash stub keeps line count: {summary}"
+    );
+    assert!(
+        summary.contains(&format!("{} bytes", bash_output.len())),
+        "bash stub keeps byte count: {summary}"
+    );
+    assert!(
+        !summary.contains("BASH-BULK-PAYLOAD-LINE\nBASH-BULK-PAYLOAD-LINE"),
+        "bulky passing bash output must be stubbed"
+    );
+    let superseded = "[superseded read of src/foo.rs:1-100]";
+    assert_eq!(
+        summary.matches(superseded).count(),
+        2,
+        "earlier overlapping reads are superseded: {summary}"
+    );
+    assert!(
+        !summary.contains("READ-OLD-1-BODY") && !summary.contains("READ-OLD-2-BODY"),
+        "superseded read bodies must not survive: {summary}"
+    );
+    assert!(
+        summary.contains("READ-FINAL-STAYS"),
+        "final read of the same range stays: {summary}"
+    );
+    assert!(
+        summary.contains(&short_result),
+        "400-byte result stays verbatim: {summary}"
+    );
+    assert!(
+        summary.contains(error_head),
+        "error head retained: {summary}"
+    );
+    assert!(
+        summary.contains(error_tail),
+        "error tail retained: {summary}"
+    );
+    assert!(
+        !summary.contains(error_middle),
+        "error middle must be omitted: {summary}"
+    );
+    let head_at = summary.find(error_head).expect("error head");
+    let tail_at = summary.find(error_tail).expect("error tail") + error_tail.len();
+    assert!(
+        tail_at - head_at <= 2_048,
+        "error excerpt spans {} bytes",
+        tail_at - head_at
+    );
+}
+
+#[test]
+fn shake_first_and_method_order_enforce_headroom_target() {
+    use std::pin::Pin;
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use futures::Stream;
+    use pi::model::{AssistantMessage, ContentBlock, StopReason, StreamEvent, TextContent, Usage};
+    use pi::provider::{Context, Provider, StreamOptions};
+    use pi::session::SessionMessage;
+    use pi::token_count::count_tokens_for_model;
+
+    let settings = ResolvedCompactionSettings {
+        enabled: true,
+        context_window_tokens: 100_000,
+        reserve_tokens: 0,
+        keep_recent_tokens: 1_000,
+        threshold_tokens: None,
+        threshold_percent: Some(85.0),
+        shake_target_headroom_percent: 15.0,
+        idle_shake: ResolvedIdleShakeSettings::default(),
+        method_order: Some(vec![
+            AutoCompactionMethod::Shake,
+            AutoCompactionMethod::Soft,
+        ]),
+        mode: AutoCompactionMode::ShakeFirst,
+        render_mode: CompactionRenderMode::Text,
+    };
+    assert_eq!(settings.trigger_tokens(), 85_000);
+    assert_eq!(settings.shake_target_tokens(), 70_000);
+    assert!(shake_first_needs_summary(
+        ShakeProjection {
+            tokens_before: 90_000,
+            projected_tokens: 80_000,
+        },
+        &settings
+    ));
+    assert!(!shake_first_needs_summary(
+        ShakeProjection {
+            tokens_before: 90_000,
+            projected_tokens: 68_000,
+        },
+        &settings
+    ));
+
+    let prose =
+        prose_with_at_least_tokens("SHAKE-PROSE-MARKER ", 6_000, "scripted", "scripted-model");
+    assert!(prose.contains("SHAKE-PROSE-MARKER"));
+    let mut preparation = CompactionPreparation {
+        first_kept_entry_id: "kept".to_string(),
+        messages_to_summarize: vec![SessionMessage::User {
+            content: pi::model::UserContent::Text(prose),
+            timestamp: Some(0),
+        }],
+        turn_prefix_messages: Vec::new(),
+        is_split_turn: false,
+        tokens_before: 300_000,
+        retained_tokens: Some(0),
+        previous_summary: None,
+        file_ops: FileOperations::default(),
+        settings,
+    };
+    let summary_tokens = count_tokens_for_model(
+        &build_shake_summary(&preparation),
+        "scripted",
+        "scripted-model",
+    );
+    assert!(
+        summary_tokens < 78_000,
+        "shake summary is {summary_tokens} tokens"
+    );
+    preparation.retained_tokens = Some(78_000 - summary_tokens);
+
+    struct SoftSummaryProvider {
+        calls: Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl Provider for SoftSummaryProvider {
+        fn name(&self) -> &'static str {
+            "scripted"
+        }
+        fn api(&self) -> &'static str {
+            "scripted"
+        }
+        fn model_id(&self) -> &'static str {
+            "scripted-model"
+        }
+        async fn stream(
+            &self,
+            _context: &Context<'_>,
+            _options: &StreamOptions,
+        ) -> pi::error::Result<Pin<Box<dyn Stream<Item = pi::error::Result<StreamEvent>> + Send>>>
+        {
+            *self.calls.lock().expect("call count") += 1;
+            let message = AssistantMessage {
+                content: vec![ContentBlock::Text(TextContent::new(
+                    "SOFT-SUMMARY-ACCEPTED",
+                ))],
+                api: "scripted".to_string(),
+                provider: "scripted".to_string(),
+                model: "scripted-model".to_string(),
+                usage: Usage::default(),
+                stop_reason: StopReason::Stop,
+                stop_details: None,
+                error_message: None,
+                timestamp: 0,
+            };
+            Ok(Box::pin(futures::stream::iter([Ok(StreamEvent::Done {
+                reason: StopReason::Stop,
+                message,
+            })])))
+        }
+    }
+
+    let provider = std::sync::Arc::new(SoftSummaryProvider {
+        calls: Mutex::new(0),
+    });
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .expect("runtime");
+    let result = runtime
+        .block_on(compact_auto(
+            preparation,
+            std::sync::Arc::clone(&provider) as std::sync::Arc<dyn Provider>,
+            &StreamOptions::default(),
+            None,
+            &CompactionPrivacy::default(),
+            CompactionReader {
+                accepts_images: false,
+                source_text_budget: Some(8_192),
+            },
+        ))
+        .expect("ordered auto compaction");
+    assert_eq!(result.details.mode.as_deref(), Some("soft"));
+    assert!(result.summary.contains("SOFT-SUMMARY-ACCEPTED"));
+    assert!(!result.summary.contains("SHAKE-PROSE-MARKER"));
+    assert_eq!(*provider.calls.lock().expect("call count"), 1);
+}
+
+fn prose_with_at_least_tokens(prefix: &str, target: u64, provider: &str, model: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut text = prefix.to_string();
+    let mut index = 0_u32;
+    loop {
+        let tokens = pi::token_count::count_tokens_for_model(&text, provider, model);
+        if tokens >= target {
+            return text;
+        }
+        let remaining = target - tokens;
+        let words = if remaining > 4_000 { 1_000 } else { 40 };
+        for _ in 0..words {
+            let _ = write!(text, "tok{index} ");
+            index = index.saturating_add(1);
+        }
+        assert!(index < 2_000_000, "token target {target} did not converge");
+    }
+}
+
+fn prose_between_tokens(
+    prefix: &str,
+    min_tokens: u64,
+    max_tokens: u64,
+    provider: &str,
+    model: &str,
+) -> String {
+    let text = prose_with_at_least_tokens(prefix, min_tokens, provider, model);
+    let tokens = pi::token_count::count_tokens_for_model(&text, provider, model);
+    assert!(
+        tokens <= max_tokens,
+        "{prefix} produced {tokens} tokens, above {max_tokens}"
+    );
+    text
+}
+
+fn count_model_tokens(text: &str, provider: &str, model: &str) -> u64 {
+    pi::token_count::count_tokens_for_model(text, provider, model)
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn window_for_percent(tokens: u64, percent: f64) -> u32 {
+    let window = (tokens as f64) * 100.0 / percent;
+    u32::try_from(window.ceil() as u64).unwrap_or(u32::MAX)
+}
+
+fn idle_shake_settings(window: u32) -> ResolvedCompactionSettings {
+    ResolvedCompactionSettings {
+        enabled: true,
+        context_window_tokens: window,
+        reserve_tokens: 1_024,
+        keep_recent_tokens: 200,
+        threshold_tokens: None,
+        threshold_percent: None,
+        shake_target_headroom_percent: 15.0,
+        idle_shake: ResolvedIdleShakeSettings::default(),
+        method_order: None,
+        mode: AutoCompactionMode::ShakeFirst,
+        render_mode: CompactionRenderMode::Text,
+    }
+}
+
+fn user_text_message(text: &str) -> pi::session::SessionMessage {
+    pi::session::SessionMessage::User {
+        content: pi::model::UserContent::Text(text.to_string()),
+        timestamp: Some(0),
+    }
+}
+
+fn user_blocks_message(blocks: Vec<pi::model::ContentBlock>) -> pi::session::SessionMessage {
+    pi::session::SessionMessage::User {
+        content: pi::model::UserContent::Blocks(blocks),
+        timestamp: Some(0),
+    }
+}
+
+fn session_message_entry(
+    id: &str,
+    message: pi::session::SessionMessage,
+) -> pi::session::SessionEntry {
+    use pi::session::{EntryBase, MessageEntry, SessionEntry};
+
+    SessionEntry::Message(MessageEntry {
+        base: EntryBase {
+            id: Some(id.to_string()),
+            parent_id: None,
+            timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+        },
+        message,
+    })
+}
+
+fn single_prompt_tool_run(user: &str, bulk: &str, kept: &str) -> Vec<pi::session::SessionEntry> {
+    vec![
+        session_message_entry("user", user_text_message(user)),
+        session_message_entry(
+            "call-bulk",
+            assistant_tool_call(
+                "call-bulk",
+                "bash",
+                serde_json::json!({"command": "cargo test --locked"}),
+            ),
+        ),
+        session_message_entry(
+            "result-bulk",
+            tool_result_message("call-bulk", "bash", bulk, None, false),
+        ),
+        session_message_entry(
+            "call-kept",
+            assistant_tool_call(
+                "call-kept",
+                "read",
+                serde_json::json!({"path": "src/kept.rs"}),
+            ),
+        ),
+        session_message_entry(
+            "result-kept",
+            tool_result_message("call-kept", "read", kept, None, false),
+        ),
+    ]
+}
+
+fn protected_user_after_older_bulk(
+    protected: pi::session::SessionMessage,
+    older_bulk: &str,
+    kept: &str,
+) -> Vec<pi::session::SessionEntry> {
+    vec![
+        session_message_entry("older-user", user_text_message("OLDER-USER-TEXT")),
+        session_message_entry(
+            "older-call",
+            assistant_tool_call(
+                "older-call",
+                "bash",
+                serde_json::json!({"command": "cargo test --locked"}),
+            ),
+        ),
+        session_message_entry(
+            "older-result",
+            tool_result_message("older-call", "bash", older_bulk, None, false),
+        ),
+        session_message_entry("protected-user", protected),
+        session_message_entry(
+            "later-call",
+            assistant_tool_call(
+                "later-call",
+                "read",
+                serde_json::json!({"path": "src/kept.rs"}),
+            ),
+        ),
+        session_message_entry(
+            "later-result",
+            tool_result_message("later-call", "read", kept, None, false),
+        ),
+    ]
+}
+
+#[test]
+fn prepare_idle_shake_splits_long_single_prompt_run_and_gates_on_floors() {
+    let provider = "openai";
+    let model = "gpt-4o";
+    let idle = ResolvedIdleShakeSettings::default();
+    assert!((idle.min_context_percent - 45.0).abs() < f64::EPSILON);
+    assert_eq!(idle.min_reclaim_tokens, 25_000);
+    assert!((idle.min_reclaim_percent - 20.0).abs() < f64::EPSILON);
+
+    let user = "USER-PROMPT-KEEP-THIS investigate the parser";
+    let bulk = prose_with_at_least_tokens("BULK-TOOL-MARKER ", 70_000, provider, model);
+    let kept = prose_with_at_least_tokens("KEPT-TAIL-MARKER ", 800, provider, model);
+    let counted = count_model_tokens(user, provider, model)
+        + count_model_tokens(&bulk, provider, model)
+        + count_model_tokens(&kept, provider, model);
+    let entries = single_prompt_tool_run(user, &bulk, &kept);
+    let settings = idle_shake_settings(window_for_percent(counted, 55.0));
+    let prep = prepare_idle_shake_for_model(&entries, settings.clone(), provider, model)
+        .expect("idle shake splits a long text prompt");
+    assert!(prep.is_split_turn);
+    assert_eq!(prep.first_kept_entry_id, "call-kept");
+    assert_eq!(
+        prep.settings.keep_recent_tokens,
+        settings.keep_recent_tokens
+    );
+    let summary = build_shake_summary(&prep);
+    assert!(
+        summary.contains(user),
+        "user text stays in the shake summary: {summary}"
+    );
+    assert!(
+        summary.contains(&format!("{} bytes", bulk.len())),
+        "bulky tool output is stubbed with its byte count: {summary}"
+    );
+    assert!(
+        !summary.contains("BULK-TOOL-MARKER"),
+        "bulky tool body is not verbatim"
+    );
+    assert!(
+        !summary.contains("KEPT-TAIL-MARKER"),
+        "kept tail stays outside the summary"
+    );
+
+    let mut disabled = settings.clone();
+    disabled.enabled = false;
+    assert!(prepare_idle_shake_for_model(&entries, disabled, provider, model).is_none());
+    let mut idle_off = settings;
+    idle_off.idle_shake.enabled = false;
+    assert!(prepare_idle_shake_for_model(&entries, idle_off, provider, model).is_none());
+
+    let small_bulk = prose_between_tokens("SMALL-BULK ", 20_000, 23_000, provider, model);
+    let small_counted = count_model_tokens(user, provider, model)
+        + count_model_tokens(&small_bulk, provider, model)
+        + count_model_tokens(&kept, provider, model);
+    let small_entries = single_prompt_tool_run(user, &small_bulk, &kept);
+    let below_floor = idle_shake_settings(window_for_percent(small_counted, 30.0));
+    assert!(
+        prepare_idle_shake_for_model(&small_entries, below_floor, provider, model).is_none(),
+        "30% context is below the 45% floor"
+    );
+
+    let prose = prose_between_tokens("PROSE-KEEP ", 40_000, 43_000, provider, model);
+    let modest_bulk = prose_between_tokens("MODEST-BULK ", 16_000, 19_000, provider, model);
+    let modest_entries = vec![
+        session_message_entry("user", user_text_message(&prose)),
+        session_message_entry(
+            "call-bulk",
+            assistant_tool_call(
+                "call-bulk",
+                "bash",
+                serde_json::json!({"command": "cargo test --locked"}),
+            ),
+        ),
+        session_message_entry(
+            "result-bulk",
+            tool_result_message("call-bulk", "bash", &modest_bulk, None, false),
+        ),
+        session_message_entry(
+            "call-kept",
+            assistant_tool_call(
+                "call-kept",
+                "read",
+                serde_json::json!({"path": "src/kept.rs"}),
+            ),
+        ),
+        session_message_entry(
+            "result-kept",
+            tool_result_message("call-kept", "read", &kept, None, false),
+        ),
+    ];
+    let modest_counted = count_model_tokens(&prose, provider, model)
+        + count_model_tokens(&modest_bulk, provider, model)
+        + count_model_tokens(&kept, provider, model);
+    let modest_settings = idle_shake_settings(window_for_percent(modest_counted, 50.0));
+    assert!(
+        prepare_idle_shake_for_model(&modest_entries, modest_settings, provider, model).is_none(),
+        "reclaim under 25,000 tokens stays idle"
+    );
+
+    let wide_prose = prose_between_tokens("WIDE-PROSE ", 140_000, 145_000, provider, model);
+    let wide_bulk = prose_between_tokens("WIDE-BULK ", 28_000, 31_000, provider, model);
+    let wide_entries = vec![
+        session_message_entry("user", user_text_message(&wide_prose)),
+        session_message_entry(
+            "call-bulk",
+            assistant_tool_call(
+                "call-bulk",
+                "bash",
+                serde_json::json!({"command": "cargo test --locked"}),
+            ),
+        ),
+        session_message_entry(
+            "result-bulk",
+            tool_result_message("call-bulk", "bash", &wide_bulk, None, false),
+        ),
+        session_message_entry(
+            "call-kept",
+            assistant_tool_call(
+                "call-kept",
+                "read",
+                serde_json::json!({"path": "src/kept.rs"}),
+            ),
+        ),
+        session_message_entry(
+            "result-kept",
+            tool_result_message("call-kept", "read", &kept, None, false),
+        ),
+    ];
+    let wide_counted = count_model_tokens(&wide_prose, provider, model)
+        + count_model_tokens(&wide_bulk, provider, model)
+        + count_model_tokens(&kept, provider, model);
+    let wide_settings = idle_shake_settings(window_for_percent(wide_counted, 50.0));
+    assert!(
+        prepare_idle_shake_for_model(&wide_entries, wide_settings, provider, model).is_none(),
+        "reclaim under 20% of the live segment stays idle"
+    );
+}
+
+#[test]
+fn prepare_idle_shake_protects_latest_user_turn_with_image_or_media() {
+    use pi::model::{ContentBlock, ImageContent, MediaContent, TextContent};
+
+    let provider = "openai";
+    let model = "gpt-4o";
+    let bulk = prose_with_at_least_tokens("OLDER-BULK-MARKER ", 70_000, provider, model);
+    let kept = prose_with_at_least_tokens("KEPT-TAIL-MARKER ", 800, provider, model);
+    let image_user = user_blocks_message(vec![
+        ContentBlock::Text(TextContent::new("IMAGE-USER-PROMPT")),
+        ContentBlock::Image(ImageContent {
+            data: "AAAA".to_string(),
+            mime_type: "image/png".to_string(),
+        }),
+    ]);
+    let with_older = protected_user_after_older_bulk(image_user, &bulk, &kept);
+    let counted = count_model_tokens("OLDER-USER-TEXT", provider, model)
+        + count_model_tokens(&bulk, provider, model)
+        + count_model_tokens("IMAGE-USER-PROMPT", provider, model)
+        + count_model_tokens(&kept, provider, model)
+        + 1_200;
+    let settings = idle_shake_settings(window_for_percent(counted, 55.0));
+    let prep = prepare_idle_shake_for_model(&with_older, settings.clone(), provider, model)
+        .expect("older turns can shake without folding the image");
+    assert_eq!(prep.first_kept_entry_id, "protected-user");
+    assert!(!prep.is_split_turn);
+    let summary = build_shake_summary(&prep);
+    assert!(summary.contains("OLDER-USER-TEXT"), "{summary}");
+    assert!(!summary.contains("IMAGE-USER-PROMPT"), "{summary}");
+    assert!(
+        summary.contains(&format!("{} bytes", bulk.len())),
+        "older bulky output is shaken: {summary}"
+    );
+
+    let image_only = vec![
+        session_message_entry(
+            "protected-user",
+            user_blocks_message(vec![
+                ContentBlock::Text(TextContent::new("IMAGE-USER-PROMPT")),
+                ContentBlock::Image(ImageContent {
+                    data: "AAAA".to_string(),
+                    mime_type: "image/png".to_string(),
+                }),
+            ]),
+        ),
+        session_message_entry(
+            "call-bulk",
+            assistant_tool_call(
+                "call-bulk",
+                "bash",
+                serde_json::json!({"command": "cargo test --locked"}),
+            ),
+        ),
+        session_message_entry(
+            "result-bulk",
+            tool_result_message("call-bulk", "bash", &bulk, None, false),
+        ),
+        session_message_entry(
+            "call-kept",
+            assistant_tool_call(
+                "call-kept",
+                "read",
+                serde_json::json!({"path": "src/kept.rs"}),
+            ),
+        ),
+        session_message_entry(
+            "result-kept",
+            tool_result_message("call-kept", "read", &kept, None, false),
+        ),
+    ];
+    let image_only_settings = idle_shake_settings(window_for_percent(
+        count_model_tokens(&bulk, provider, model)
+            + count_model_tokens(&kept, provider, model)
+            + 1_200,
+        55.0,
+    ));
+    assert!(
+        prepare_idle_shake_for_model(&image_only, image_only_settings, provider, model).is_none(),
+        "an image-bearing turn with no older history is not shaken"
+    );
+
+    let media_user = user_blocks_message(vec![
+        ContentBlock::Text(TextContent::new("MEDIA-USER-PROMPT")),
+        ContentBlock::Media(MediaContent {
+            data: "AAAA".to_string(),
+            mime_type: "audio/wav".to_string(),
+            name: Some("clip.wav".to_string()),
+        }),
+    ]);
+    let media_only = vec![
+        session_message_entry("protected-user", media_user.clone()),
+        session_message_entry(
+            "call-bulk",
+            assistant_tool_call(
+                "call-bulk",
+                "bash",
+                serde_json::json!({"command": "cargo test --locked"}),
+            ),
+        ),
+        session_message_entry(
+            "result-bulk",
+            tool_result_message("call-bulk", "bash", &bulk, None, false),
+        ),
+        session_message_entry(
+            "call-kept",
+            assistant_tool_call(
+                "call-kept",
+                "read",
+                serde_json::json!({"path": "src/kept.rs"}),
+            ),
+        ),
+        session_message_entry(
+            "result-kept",
+            tool_result_message("call-kept", "read", &kept, None, false),
+        ),
+    ];
+    assert!(
+        prepare_idle_shake_for_model(&media_only, settings.clone(), provider, model).is_none(),
+        "a media-bearing turn with no older history is not shaken"
+    );
+
+    let media_with_older = protected_user_after_older_bulk(media_user, &bulk, &kept);
+    let media_prep = prepare_idle_shake_for_model(&media_with_older, settings, provider, model)
+        .expect("older turns can shake without folding media");
+    assert_eq!(media_prep.first_kept_entry_id, "protected-user");
+    assert!(!build_shake_summary(&media_prep).contains("MEDIA-USER-PROMPT"));
 }

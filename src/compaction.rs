@@ -3302,29 +3302,13 @@ pub(crate) fn overflow_compaction_preserves_current_turn<E: Borrow<SessionEntry>
         .any(|entry| entry.base_id().is_some_and(|id| id == first_kept_entry_id))
 }
 
-#[allow(clippy::too_many_lines)]
-fn prepare_compaction_impl(
+fn counted_segment_tokens(
     path_entries: &[SessionEntry],
-    settings: ResolvedCompactionSettings,
-    force: bool,
-    preserve_complete_turn: bool,
+    prev_compaction_index: Option<usize>,
+    boundary_start: usize,
+    boundary_end: usize,
     model: Option<(&str, &str)>,
-) -> Option<CompactionPreparation> {
-    let settings = settings.with_mode_applied();
-    if path_entries.is_empty() {
-        return None;
-    }
-
-    if path_entries
-        .last()
-        .is_some_and(|entry| matches!(entry, SessionEntry::Compaction(_)))
-    {
-        return None;
-    }
-
-    let (prev_compaction_index, boundary_start) = compaction_boundary(path_entries);
-    let boundary_end = path_entries.len();
-
+) -> u64 {
     let usage_start = prev_compaction_index.map_or(0, |prev| prev.min(boundary_start));
     let mut usage_messages = Vec::new();
     for (idx, entry) in path_entries
@@ -3345,50 +3329,33 @@ fn prepare_compaction_impl(
     // If the segment includes a previous compaction summary, this counts the *summary* tokens,
     // not the original uncompressed history tokens. This effectively tracks the "compressed size"
     // of the history prior to the new cut point.
-    let tokens_before = estimate_context_tokens_for_model(&usage_messages, model).tokens;
+    estimate_context_tokens_for_model(&usage_messages, model).tokens
+}
 
-    if !force && !should_compact(tokens_before, settings.context_window_tokens, &settings) {
-        return None;
-    }
+struct PreparationAssembly {
+    boundary_start: usize,
+    boundary_end: usize,
+    prev_compaction_index: Option<usize>,
+    cut_point: CutPointResult,
+    tokens_before: u64,
+    table: Option<crate::token_count::TokenTable>,
+}
 
-    let mut cut_point = find_cut_point(
-        path_entries,
+fn finish_preparation(
+    path_entries: &[SessionEntry],
+    settings: ResolvedCompactionSettings,
+    assembly: PreparationAssembly,
+) -> Option<CompactionPreparation> {
+    let PreparationAssembly {
         boundary_start,
         boundary_end,
-        settings.keep_recent_tokens,
-        model.map(|(provider, model_id)| crate::token_count::table_for_model(provider, model_id)),
-    );
-    if force {
-        // An overflowing current tool result may exceed keep_recent_tokens by
-        // itself. The ordinary split-turn cut then lands at its assistant call,
-        // moving the authored request (and native attachments) into a text-only
-        // prefix summary. Overflow may compact older history only. An actual
-        // User entry is required; BashExecution/BranchSummary pseudo-turns do
-        // not supersede the authored request. Search only live history.
-        let user_index = boundary_start + latest_authored_user(&path_entries[boundary_start..])?;
-        if cut_point.first_kept_entry_index > user_index {
-            cut_point = CutPointResult {
-                first_kept_entry_index: user_index,
-                turn_start_index: None,
-                is_split_turn: false,
-            };
-        }
-    }
-    if preserve_complete_turn && cut_point.is_split_turn {
-        // A manual handoff retains complete turns. The budget can land in an
-        // older turn, before the latest authored user protected above; keep
-        // that whole turn instead of summarizing its attachments or tool head.
-        cut_point = CutPointResult {
-            first_kept_entry_index: cut_point.turn_start_index?,
-            turn_start_index: None,
-            is_split_turn: false,
-        };
-    }
-
+        prev_compaction_index,
+        cut_point,
+        tokens_before,
+        table,
+    } = assembly;
     let first_kept_entry = &path_entries[cut_point.first_kept_entry_index];
     let first_kept_entry_id = first_kept_entry.base_id()?.clone();
-    let table =
-        model.map(|(provider, model_id)| crate::token_count::table_for_model(provider, model_id));
     let retained_tokens = path_entries[cut_point.first_kept_entry_index..boundary_end]
         .iter()
         .filter(|entry| !entry_is_compaction_boundary(entry))
@@ -3510,6 +3477,211 @@ fn prepare_compaction_impl(
         file_ops,
         settings,
     })
+}
+
+fn percent_floor_tokens(tokens: u64, percent: f64) -> u64 {
+    if !percent.is_finite() || percent <= 0.0 || tokens == 0 {
+        return 0;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let scaled = (tokens as f64) * percent / 100.0;
+    if !scaled.is_finite() || scaled <= 0.0 {
+        return 0;
+    }
+    let floor = scaled.floor();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let truncated = floor as u64;
+    truncated
+}
+
+fn entry_has_image_or_media(entry: &SessionEntry) -> bool {
+    let SessionEntry::Message(message) = entry else {
+        return false;
+    };
+    let SessionMessage::User { content, .. } = &message.message else {
+        return false;
+    };
+    let UserContent::Blocks(blocks) = content else {
+        return false;
+    };
+    blocks
+        .iter()
+        .any(|block| matches!(block, ContentBlock::Image(_) | ContentBlock::Media(_)))
+}
+
+/// Prepare an opportunistic idle shake below the automatic trigger.
+///
+/// The live segment must clear the idle context floor. A text user turn may
+/// split on a tool boundary. A user turn that carries an image or other media
+/// is kept whole. The shake must also reclaim both the token floor and the
+/// percentage floor, using the exact retained tail.
+#[must_use]
+pub fn prepare_idle_shake_for_model(
+    path_entries: &[SessionEntry],
+    settings: ResolvedCompactionSettings,
+    provider_id: &str,
+    model_id: &str,
+) -> Option<CompactionPreparation> {
+    if !settings.enabled || !settings.idle_shake.enabled {
+        return None;
+    }
+    let settings = settings.with_mode_applied();
+    if path_entries.is_empty()
+        || path_entries
+            .last()
+            .is_some_and(|entry| matches!(entry, SessionEntry::Compaction(_)))
+    {
+        return None;
+    }
+
+    let (prev_compaction_index, boundary_start) = compaction_boundary(path_entries);
+    let boundary_end = path_entries.len();
+    let tokens_before = counted_segment_tokens(
+        path_entries,
+        prev_compaction_index,
+        boundary_start,
+        boundary_end,
+        Some((provider_id, model_id)),
+    );
+    if tokens_before
+        < percent_floor_tokens(
+            u64::from(settings.context_window_tokens),
+            settings.idle_shake.min_context_percent,
+        )
+    {
+        return None;
+    }
+
+    let table = crate::token_count::table_for_model(provider_id, model_id);
+    let mut cut_point = find_cut_point(
+        path_entries,
+        boundary_start,
+        boundary_end,
+        settings.keep_recent_tokens,
+        Some(table),
+    );
+    if let Some(user_offset) = latest_authored_user(&path_entries[boundary_start..]) {
+        let user_index = boundary_start + user_offset;
+        if cut_point.first_kept_entry_index > user_index
+            && entry_has_image_or_media(&path_entries[user_index])
+        {
+            cut_point = CutPointResult {
+                first_kept_entry_index: user_index,
+                turn_start_index: None,
+                is_split_turn: false,
+            };
+        }
+    }
+
+    let preparation = finish_preparation(
+        path_entries,
+        settings,
+        PreparationAssembly {
+            boundary_start,
+            boundary_end,
+            prev_compaction_index,
+            cut_point,
+            tokens_before,
+            table: Some(table),
+        },
+    )?;
+    let retained = preparation.retained_tokens?;
+    let summary_tokens =
+        crate::token_count::active_counter().count(&build_shake_summary(&preparation), table);
+    let projected = summary_tokens.saturating_add(retained);
+    let reclaimed = preparation.tokens_before.saturating_sub(projected);
+    let percent_floor = percent_floor_tokens(
+        preparation.tokens_before,
+        preparation.settings.idle_shake.min_reclaim_percent,
+    );
+    if reclaimed < preparation.settings.idle_shake.min_reclaim_tokens || reclaimed < percent_floor {
+        return None;
+    }
+    Some(preparation)
+}
+
+#[allow(clippy::too_many_lines)]
+fn prepare_compaction_impl(
+    path_entries: &[SessionEntry],
+    settings: ResolvedCompactionSettings,
+    force: bool,
+    preserve_complete_turn: bool,
+    model: Option<(&str, &str)>,
+) -> Option<CompactionPreparation> {
+    let settings = settings.with_mode_applied();
+    if path_entries.is_empty() {
+        return None;
+    }
+
+    if path_entries
+        .last()
+        .is_some_and(|entry| matches!(entry, SessionEntry::Compaction(_)))
+    {
+        return None;
+    }
+
+    let (prev_compaction_index, boundary_start) = compaction_boundary(path_entries);
+    let boundary_end = path_entries.len();
+    let tokens_before = counted_segment_tokens(
+        path_entries,
+        prev_compaction_index,
+        boundary_start,
+        boundary_end,
+        model,
+    );
+
+    if !force && !should_compact(tokens_before, settings.context_window_tokens, &settings) {
+        return None;
+    }
+
+    let table =
+        model.map(|(provider, model_id)| crate::token_count::table_for_model(provider, model_id));
+    let mut cut_point = find_cut_point(
+        path_entries,
+        boundary_start,
+        boundary_end,
+        settings.keep_recent_tokens,
+        table,
+    );
+    if force {
+        // An overflowing current tool result may exceed keep_recent_tokens by
+        // itself. The ordinary split-turn cut then lands at its assistant call,
+        // moving the authored request (and native attachments) into a text-only
+        // prefix summary. Overflow may compact older history only. An actual
+        // User entry is required; BashExecution/BranchSummary pseudo-turns do
+        // not supersede the authored request. Search only live history.
+        let user_index = boundary_start + latest_authored_user(&path_entries[boundary_start..])?;
+        if cut_point.first_kept_entry_index > user_index {
+            cut_point = CutPointResult {
+                first_kept_entry_index: user_index,
+                turn_start_index: None,
+                is_split_turn: false,
+            };
+        }
+    }
+    if preserve_complete_turn && cut_point.is_split_turn {
+        // A manual handoff retains complete turns. The budget can land in an
+        // older turn, before the latest authored user protected above; keep
+        // that whole turn instead of summarizing its attachments or tool head.
+        cut_point = CutPointResult {
+            first_kept_entry_index: cut_point.turn_start_index?,
+            turn_start_index: None,
+            is_split_turn: false,
+        };
+    }
+
+    finish_preparation(
+        path_entries,
+        settings,
+        PreparationAssembly {
+            boundary_start,
+            boundary_end,
+            prev_compaction_index,
+            cut_point,
+            tokens_before,
+            table,
+        },
+    )
 }
 
 pub async fn summarize_entries(
@@ -3951,8 +4123,14 @@ fn finish_local_compaction(
 
 // ── Shake compaction (bd-cv653.3.18) ────────────────────────────────
 
-/// Tool-result payloads at or below this size survive a shake verbatim.
-pub const SHAKE_KEEP_RESULT_CHARS: usize = 512;
+/// Tool-result payloads at or below this byte length survive a shake verbatim.
+pub const SHAKE_KEEP_RESULT_CHARS: usize = 1_024;
+
+/// Failed tool results above [`SHAKE_KEEP_RESULT_CHARS`] keep a UTF-8-safe
+/// head and tail whose combined excerpt stays within this byte budget.
+const SHAKE_ERROR_EXCERPT_BYTES: usize = 2_048;
+
+const SHAKE_BASH_COMMAND_BYTES: usize = 200;
 
 /// Projected effect of a shake on the to-be-compacted span.
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -3982,6 +4160,247 @@ fn content_blocks_text(content: &[ContentBlock]) -> String {
     text
 }
 
+struct ShakeReadSpan {
+    call_id: String,
+    path: String,
+    range: String,
+    start: u64,
+    end: Option<u64>,
+}
+
+fn tool_arg_str<'a>(arguments: &'a Value, key: &str) -> Option<&'a str> {
+    arguments
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+}
+
+fn json_positive_u64(arguments: &Value, key: &str) -> Option<u64> {
+    let number = arguments.get(key)?.as_i64()?;
+    u64::try_from(number).ok().filter(|number| *number > 0)
+}
+
+fn read_span_from_call(call: &ToolCall) -> Option<ShakeReadSpan> {
+    if call.name != "read" {
+        return None;
+    }
+    let path = tool_arg_str(&call.arguments, "path")?;
+    let offset = json_positive_u64(&call.arguments, "offset");
+    let limit = json_positive_u64(&call.arguments, "limit");
+    let (start, end, range) = match (offset, limit) {
+        (None, None) => (1, None, "all".to_string()),
+        (Some(start), None) => (start, None, format!("{start}-end")),
+        (None, Some(limit)) => (1, Some(limit), format!("1-{limit}")),
+        (Some(start), Some(limit)) => {
+            let end = start.saturating_add(limit).saturating_sub(1);
+            (start, Some(end), format!("{start}-{end}"))
+        }
+    };
+    Some(ShakeReadSpan {
+        call_id: call.id.clone(),
+        path: path.to_string(),
+        range,
+        start,
+        end,
+    })
+}
+
+fn read_spans_overlap(earlier: &ShakeReadSpan, later: &ShakeReadSpan) -> bool {
+    if earlier.path != later.path {
+        return false;
+    }
+    let earlier_end = earlier.end.unwrap_or(u64::MAX);
+    let later_end = later.end.unwrap_or(u64::MAX);
+    earlier.start <= later_end && later.start <= earlier_end
+}
+
+fn truncate_shake_text(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes || max_bytes == 0 {
+        return text.to_string();
+    }
+    let end = text.floor_char_boundary(max_bytes.saturating_sub(1));
+    format!("{}…", &text[..end])
+}
+
+fn compact_tool_arguments(call: &ToolCall) -> String {
+    match call.name.as_str() {
+        "bash" => tool_arg_str(&call.arguments, "command")
+            .map(|command| truncate_shake_text(command, SHAKE_BASH_COMMAND_BYTES))
+            .unwrap_or_default(),
+        "read" => read_span_from_call(call)
+            .map(|span| format!("{}:{}", span.path, span.range))
+            .or_else(|| tool_arg_str(&call.arguments, "path").map(str::to_string))
+            .unwrap_or_default(),
+        "edit" | "write" => tool_arg_str(&call.arguments, "path")
+            .unwrap_or_default()
+            .to_string(),
+        "grep" => match (
+            tool_arg_str(&call.arguments, "pattern"),
+            tool_arg_str(&call.arguments, "path"),
+        ) {
+            (Some(pattern), Some(path)) => format!("{pattern} {path}"),
+            (Some(pattern), None) => pattern.to_string(),
+            (None, Some(path)) => path.to_string(),
+            (None, None) => String::new(),
+        },
+        _ => call
+            .arguments
+            .as_object()
+            .and_then(|object| object.iter().next())
+            .map(|(key, value)| {
+                let rendered = value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_string);
+                format!("{key}={}", truncate_shake_text(&rendered, 80))
+            })
+            .unwrap_or_default(),
+    }
+}
+
+fn tool_calls_by_id<'a>(messages: &[&'a SessionMessage]) -> HashMap<&'a str, &'a ToolCall> {
+    let mut calls = HashMap::new();
+    for message in messages {
+        let SessionMessage::Assistant { message } = message else {
+            continue;
+        };
+        for block in &message.content {
+            if let ContentBlock::ToolCall(call) = block {
+                calls.insert(call.id.as_str(), call);
+            }
+        }
+    }
+    calls
+}
+
+/// Maps a superseded `read` tool-call id to `{path}:{range}`.
+fn superseded_read_targets(messages: &[&SessionMessage]) -> HashMap<String, String> {
+    let mut reads = Vec::new();
+    let mut superseded = HashMap::new();
+    for message in messages {
+        let SessionMessage::Assistant { message } = message else {
+            continue;
+        };
+        for block in &message.content {
+            let ContentBlock::ToolCall(call) = block else {
+                continue;
+            };
+            if let Some(span) = read_span_from_call(call) {
+                for earlier in &reads {
+                    if read_spans_overlap(earlier, &span) {
+                        superseded
+                            .entry(earlier.call_id.clone())
+                            .or_insert_with(|| format!("{}:{}", earlier.path, earlier.range));
+                    }
+                }
+                reads.push(span);
+                continue;
+            }
+            if call.name == "edit" || call.name == "write" {
+                let Some(path) = tool_arg_str(&call.arguments, "path") else {
+                    continue;
+                };
+                for earlier in &reads {
+                    if earlier.path == path {
+                        superseded
+                            .entry(earlier.call_id.clone())
+                            .or_insert_with(|| format!("{}:{}", earlier.path, earlier.range));
+                    }
+                }
+            }
+        }
+    }
+    superseded
+}
+
+fn artifact_path(details: Option<&Value>) -> Option<&str> {
+    details
+        .and_then(|details| details.get("artifact"))
+        .and_then(|artifact| artifact.get("path"))
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+}
+
+fn shake_error_excerpt(text: &str) -> String {
+    const MARKER: &str = "\n[... omitted ...]\n";
+    if text.len() <= SHAKE_ERROR_EXCERPT_BYTES {
+        return text.to_string();
+    }
+    let budget = SHAKE_ERROR_EXCERPT_BYTES.saturating_sub(MARKER.len());
+    if budget == 0 {
+        return String::new();
+    }
+    let head_budget = budget / 2;
+    let tail_budget = budget - head_budget;
+    let head_end = text.floor_char_boundary(head_budget);
+    let tail_start = text
+        .ceil_char_boundary(text.len().saturating_sub(tail_budget))
+        .max(head_end);
+    let mut excerpt = String::with_capacity(SHAKE_ERROR_EXCERPT_BYTES);
+    excerpt.push_str(&text[..head_end]);
+    excerpt.push_str(MARKER);
+    excerpt.push_str(&text[tail_start..]);
+    if excerpt.len() > SHAKE_ERROR_EXCERPT_BYTES {
+        let keep = excerpt.floor_char_boundary(SHAKE_ERROR_EXCERPT_BYTES);
+        excerpt.truncate(keep);
+    }
+    excerpt
+}
+
+struct ShakeRenderedResult<'a> {
+    tool_name: &'a str,
+    tool_call_id: &'a str,
+    content: &'a [ContentBlock],
+    is_error: bool,
+    details: Option<&'a Value>,
+    call: Option<&'a ToolCall>,
+}
+
+fn render_shake_tool_result(
+    out: &mut String,
+    result: ShakeRenderedResult<'_>,
+    superseded: &HashMap<String, String>,
+) {
+    let ShakeRenderedResult {
+        tool_name,
+        tool_call_id,
+        content,
+        is_error,
+        details,
+        call,
+    } = result;
+    if let Some(target) = superseded.get(tool_call_id) {
+        let _ = write!(out, "\n\n[superseded read of {target}]");
+        return;
+    }
+    let text = content_blocks_text(content);
+    let status = if is_error { "failed " } else { "" };
+    if text.len() <= SHAKE_KEEP_RESULT_CHARS {
+        let _ = write!(out, "\n\n[{status}tool result {tool_name}]\n{text}");
+        return;
+    }
+    if is_error {
+        let excerpt = shake_error_excerpt(&text);
+        let _ = write!(out, "\n\n[{status}tool result {tool_name}]\n{excerpt}");
+        if let Some(path) = artifact_path(details) {
+            let _ = write!(out, "\nartifact {path}");
+        }
+        return;
+    }
+    let lines = text.lines().count();
+    let target = call
+        .map(compact_tool_arguments)
+        .filter(|target| !target.is_empty());
+    let _ = write!(out, "\n\n[{status}tool result {tool_name}");
+    if let Some(target) = target {
+        let _ = write!(out, " — {target}");
+    }
+    let _ = write!(out, " — {lines} lines / {} bytes", text.len());
+    if let Some(path) = artifact_path(details) {
+        let _ = write!(out, " — artifact {path}");
+    }
+    out.push_str(" dropped; re-run if needed]");
+}
+
 /// Deterministic no-LLM "shake" summary: screened conversation text preserved,
 /// bulky tool-result payloads dropped to one-line stubs. Cheap and
 /// instant — the reclaim comes entirely from tool output bulk.
@@ -4003,11 +4422,15 @@ pub fn build_shake_summary(preparation: &CompactionPreparation) -> String {
         out.push_str(previous);
     }
 
-    for message in preparation
+    let messages = preparation
         .messages_to_summarize
         .iter()
         .chain(preparation.turn_prefix_messages.iter())
-    {
+        .collect::<Vec<_>>();
+    let calls = tool_calls_by_id(&messages);
+    let superseded = superseded_read_targets(&messages);
+
+    for message in messages {
         match message {
             SessionMessage::User { content, .. } => {
                 let text = match content {
@@ -4025,29 +4448,34 @@ pub fn build_shake_summary(preparation: &CompactionPreparation) -> String {
                 }
                 for block in &message.content {
                     if let ContentBlock::ToolCall(call) = block {
-                        let _ = write!(out, "\n[assistant called {}]", call.name);
+                        let arguments = compact_tool_arguments(call);
+                        if arguments.is_empty() {
+                            let _ = write!(out, "\n[assistant called {}]", call.name);
+                        } else {
+                            let _ = write!(out, "\n[assistant called {} {arguments}]", call.name);
+                        }
                     }
                 }
             }
             SessionMessage::ToolResult {
+                tool_call_id,
                 tool_name,
                 content,
+                details,
                 is_error,
                 ..
-            } => {
-                let text = content_blocks_text(content);
-                let status = if *is_error { "failed " } else { "" };
-                if text.len() <= SHAKE_KEEP_RESULT_CHARS {
-                    let _ = write!(out, "\n\n[{status}tool result {tool_name}]\n{text}");
-                } else {
-                    let lines = text.lines().count();
-                    let _ = write!(
-                        out,
-                        "\n\n[{status}tool result {tool_name} — {lines} lines / {} bytes dropped; re-run if needed]",
-                        text.len()
-                    );
-                }
-            }
+            } => render_shake_tool_result(
+                &mut out,
+                ShakeRenderedResult {
+                    tool_name,
+                    tool_call_id,
+                    content,
+                    is_error: *is_error,
+                    details: details.as_ref(),
+                    call: calls.get(tool_call_id.as_str()).copied(),
+                },
+                &superseded,
+            ),
             _ => {}
         }
     }
@@ -4195,9 +4623,14 @@ async fn compact_ordered_auto(
             Err(error) => return Err(error),
         };
         let projected_tokens = projection.tokens(&result.summary, retained_tokens, &mut privacy)?;
-        if projected_tokens < preparation.tokens_before
-            && projected_tokens < preparation.settings.trigger_tokens()
-        {
+        let under_budget = match method {
+            AutoCompactionMethod::Shake => {
+                projected_tokens <= preparation.settings.shake_target_tokens()
+            }
+            AutoCompactionMethod::Soft => projected_tokens < preparation.settings.trigger_tokens(),
+            AutoCompactionMethod::Remote => false,
+        };
+        if projected_tokens < preparation.tokens_before && under_budget {
             result.details.mode = Some(method.as_str().to_string());
             result.snap_payload = projection.payload.take();
             return Ok(result);
@@ -4367,19 +4800,14 @@ pub fn shake_projection(preparation: &CompactionPreparation) -> ShakeProjection 
     }
 }
 
-/// Shake-first auto policy (bd-cv653.3.18): after a shake, would the span
-/// still trip the compaction threshold? True means escalate to the LLM
-/// summary; false means the shake alone reclaims enough.
+/// Shake-first auto policy: after a shake, would the span still sit above the
+/// no-LLM headroom target? True means escalate to the LLM summary.
 #[must_use]
 pub fn shake_first_needs_summary(
     projection: ShakeProjection,
     settings: &ResolvedCompactionSettings,
 ) -> bool {
-    should_compact(
-        projection.projected_tokens,
-        settings.context_window_tokens,
-        settings,
-    )
+    projection.projected_tokens > settings.shake_target_tokens()
 }
 
 pub fn compaction_details_to_value(details: &CompactionDetails) -> Result<Value> {
