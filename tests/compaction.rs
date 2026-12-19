@@ -867,6 +867,13 @@ const fn make_settings(keep_recent_tokens: u32) -> pi::compaction::ResolvedCompa
         keep_recent_tokens,
         threshold_tokens: None,
         threshold_percent: None,
+        shake_target_headroom_percent: 15.0,
+        idle_shake: pi::compaction::ResolvedIdleShakeSettings {
+            enabled: true,
+            min_context_percent: 45.0,
+            min_reclaim_tokens: 25_000,
+            min_reclaim_percent: 20.0,
+        },
         method_order: None,
         mode: pi::compaction::AutoCompactionMode::Summary,
         render_mode: pi::compaction::CompactionRenderMode::Text,

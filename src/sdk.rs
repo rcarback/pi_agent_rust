@@ -12920,6 +12920,8 @@ printf sdk-owned-command-key
             keep_recent_tokens: 4_321,
             threshold_tokens: Some(20_000),
             threshold_percent: Some(50.0),
+            shake_target_headroom_percent: 15.0,
+            idle_shake: crate::compaction::ResolvedIdleShakeSettings::default(),
             method_order: Some(vec![
                 AutoCompactionMethod::Shake,
                 AutoCompactionMethod::Soft,

@@ -217,6 +217,9 @@ pub struct Config {
 
     // Compaction
     pub compaction: Option<CompactionSettings>,
+    /// Bounds copied into older tool results before a model request.
+    #[serde(alias = "toolOutputClip")]
+    pub tool_output_clip: Option<ToolOutputClipSettings>,
 
     // Branch Summarization
     #[serde(alias = "branchSummary")]
@@ -288,8 +291,8 @@ pub struct Config {
     #[serde(alias = "extensionStartupTimeoutMs")]
     pub extension_startup_timeout_ms: Option<u64>,
 
-    /// Auto-compaction mode (bd-cv653.3.18): "summary" (default) |
-    /// "shake-first" | "aggressive".
+    /// Auto-compaction mode (bd-cv653.3.18): "summary" |
+    /// "shake-first" (default) | "aggressive".
     #[serde(
         default,
         alias = "compactionMode",
@@ -424,6 +427,62 @@ pub struct ResolvedExtensionRisk {
     pub settings: crate::extensions::RuntimeRiskConfig,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IdleShakeSettings {
+    pub enabled: Option<bool>,
+    #[serde(
+        alias = "minContextPercent",
+        deserialize_with = "deserialize_idle_shake_context_percent",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub min_context_percent: Option<f64>,
+    #[serde(alias = "minReclaimTokens", skip_serializing_if = "Option::is_none")]
+    pub min_reclaim_tokens: Option<u64>,
+    #[serde(
+        alias = "minReclaimPercent",
+        deserialize_with = "deserialize_idle_shake_reclaim_percent",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub min_reclaim_percent: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolOutputClipSettings {
+    pub enabled: Option<bool>,
+    #[serde(
+        alias = "maxBytes",
+        deserialize_with = "deserialize_positive_usize_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_bytes: Option<usize>,
+    #[serde(
+        alias = "maxLines",
+        deserialize_with = "deserialize_positive_usize_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_lines: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedToolOutputClipSettings {
+    pub enabled: bool,
+    pub max_bytes: usize,
+    pub max_lines: usize,
+}
+
+impl Default for ResolvedToolOutputClipSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_bytes: 24_576,
+            max_lines: 300,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompactionSettings {
@@ -446,6 +505,16 @@ pub struct CompactionSettings {
         skip_serializing_if = "Option::is_none"
     )]
     pub threshold_percent: Option<f64>,
+    /// Extra headroom below the compaction trigger targeted by a no-LLM shake.
+    #[serde(
+        alias = "shakeTargetHeadroomPercent",
+        deserialize_with = "deserialize_compaction_headroom_percent",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub shake_target_headroom_percent: Option<f64>,
+    /// Opportunistic end-of-turn idle shake thresholds.
+    #[serde(alias = "idleShake", skip_serializing_if = "Option::is_none")]
+    pub idle_shake: Option<IdleShakeSettings>,
     /// Optional ordered automatic methods; absent keeps the legacy mode policy.
     #[serde(
         alias = "methodOrder",
@@ -457,6 +526,10 @@ pub struct CompactionSettings {
     /// (bd-cv653.7.6).
     #[serde(alias = "mode")]
     pub mode: Option<crate::compaction::CompactionRenderMode>,
+}
+
+fn validate_percent_option(value: Option<f64>) -> bool {
+    !value.is_some_and(|percent| !percent.is_finite() || percent <= 0.0 || percent > 100.0)
 }
 
 fn deserialize_compaction_token_threshold<'de, D>(
@@ -481,9 +554,69 @@ where
     D: serde::Deserializer<'de>,
 {
     let value = Option::<f64>::deserialize(deserializer)?;
-    if value.is_some_and(|percent| !percent.is_finite() || percent <= 0.0 || percent > 100.0) {
+    if !validate_percent_option(value) {
         return Err(serde::de::Error::custom(
             "compaction thresholdPercent must be greater than 0 and at most 100",
+        ));
+    }
+    Ok(value)
+}
+
+fn deserialize_compaction_headroom_percent<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<f64>::deserialize(deserializer)?;
+    if !validate_percent_option(value) {
+        return Err(serde::de::Error::custom(
+            "compaction shakeTargetHeadroomPercent must be greater than 0 and at most 100",
+        ));
+    }
+    Ok(value)
+}
+
+fn deserialize_idle_shake_context_percent<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<f64>::deserialize(deserializer)?;
+    if !validate_percent_option(value) {
+        return Err(serde::de::Error::custom(
+            "compaction idleShake.minContextPercent must be greater than 0 and at most 100",
+        ));
+    }
+    Ok(value)
+}
+
+fn deserialize_idle_shake_reclaim_percent<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<f64>::deserialize(deserializer)?;
+    if !validate_percent_option(value) {
+        return Err(serde::de::Error::custom(
+            "compaction idleShake.minReclaimPercent must be greater than 0 and at most 100",
+        ));
+    }
+    Ok(value)
+}
+
+fn deserialize_positive_usize_option<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<usize>::deserialize(deserializer)?;
+    if value == Some(0) {
+        return Err(serde::de::Error::custom(
+            "toolOutputClip bounds must be positive integers",
         ));
     }
     Ok(value)
@@ -1272,6 +1405,7 @@ impl Config {
 
             // Compaction
             compaction: merge_compaction(base.compaction, other.compaction),
+            tool_output_clip: merge_tool_output_clip(base.tool_output_clip, other.tool_output_clip),
 
             // Branch Summarization
             branch_summary: merge_branch_summary(base.branch_summary, other.branch_summary),
@@ -1569,10 +1703,31 @@ impl Config {
         &self,
         context_window_tokens: u32,
     ) -> crate::compaction::ResolvedCompactionSettings {
+        let default_compaction = crate::compaction::ResolvedCompactionSettings::default();
+        let default_idle_shake = crate::compaction::ResolvedIdleShakeSettings::default();
+        let idle_shake = self
+            .compaction
+            .as_ref()
+            .and_then(|c| c.idle_shake.as_ref())
+            .map_or(default_idle_shake, |idle| {
+                crate::compaction::ResolvedIdleShakeSettings {
+                    enabled: idle.enabled.unwrap_or(default_idle_shake.enabled),
+                    min_context_percent: idle
+                        .min_context_percent
+                        .unwrap_or(default_idle_shake.min_context_percent),
+                    min_reclaim_tokens: idle
+                        .min_reclaim_tokens
+                        .unwrap_or(default_idle_shake.min_reclaim_tokens),
+                    min_reclaim_percent: idle
+                        .min_reclaim_percent
+                        .unwrap_or(default_idle_shake.min_reclaim_percent),
+                }
+            });
+
         crate::compaction::ResolvedCompactionSettings {
             enabled: self.compaction_enabled(),
             context_window_tokens: if context_window_tokens == 0 {
-                crate::compaction::ResolvedCompactionSettings::default().context_window_tokens
+                default_compaction.context_window_tokens
             } else {
                 context_window_tokens
             },
@@ -1580,12 +1735,32 @@ impl Config {
             keep_recent_tokens: self.compaction_keep_recent_tokens(),
             threshold_tokens: self.compaction.as_ref().and_then(|c| c.threshold_tokens),
             threshold_percent: self.compaction.as_ref().and_then(|c| c.threshold_percent),
+            shake_target_headroom_percent: self
+                .compaction
+                .as_ref()
+                .and_then(|c| c.shake_target_headroom_percent)
+                .unwrap_or(default_compaction.shake_target_headroom_percent),
+            idle_shake,
             method_order: self
                 .compaction
                 .as_ref()
                 .and_then(|c| c.method_order.clone()),
             mode: self.compaction_mode(),
             render_mode: self.compaction_render_mode(),
+        }
+    }
+
+    /// Resolve tool output clipping bounds for LLM-facing history.
+    #[must_use]
+    pub fn resolved_tool_output_clip_settings(&self) -> ResolvedToolOutputClipSettings {
+        let defaults = ResolvedToolOutputClipSettings::default();
+        let Some(clip) = self.tool_output_clip.as_ref() else {
+            return defaults;
+        };
+        ResolvedToolOutputClipSettings {
+            enabled: clip.enabled.unwrap_or(defaults.enabled),
+            max_bytes: clip.max_bytes.unwrap_or(defaults.max_bytes),
+            max_lines: clip.max_lines.unwrap_or(defaults.max_lines),
         }
     }
 
@@ -2461,6 +2636,23 @@ fn emit_queue_mode_diagnostic(setting: &'static str, mode: Option<&str>) {
     );
 }
 
+fn merge_idle_shake(
+    base: Option<IdleShakeSettings>,
+    other: Option<IdleShakeSettings>,
+) -> Option<IdleShakeSettings> {
+    match (base, other) {
+        (Some(base), Some(other)) => Some(IdleShakeSettings {
+            enabled: other.enabled.or(base.enabled),
+            min_context_percent: other.min_context_percent.or(base.min_context_percent),
+            min_reclaim_tokens: other.min_reclaim_tokens.or(base.min_reclaim_tokens),
+            min_reclaim_percent: other.min_reclaim_percent.or(base.min_reclaim_percent),
+        }),
+        (None, Some(other)) => Some(other),
+        (Some(base), None) => Some(base),
+        (None, None) => None,
+    }
+}
+
 fn merge_compaction(
     base: Option<CompactionSettings>,
     other: Option<CompactionSettings>,
@@ -2472,8 +2664,28 @@ fn merge_compaction(
             keep_recent_tokens: other.keep_recent_tokens.or(base.keep_recent_tokens),
             threshold_tokens: other.threshold_tokens.or(base.threshold_tokens),
             threshold_percent: other.threshold_percent.or(base.threshold_percent),
+            shake_target_headroom_percent: other
+                .shake_target_headroom_percent
+                .or(base.shake_target_headroom_percent),
+            idle_shake: merge_idle_shake(base.idle_shake, other.idle_shake),
             method_order: other.method_order.or(base.method_order),
             mode: other.mode.or(base.mode),
+        }),
+        (None, Some(other)) => Some(other),
+        (Some(base), None) => Some(base),
+        (None, None) => None,
+    }
+}
+
+fn merge_tool_output_clip(
+    base: Option<ToolOutputClipSettings>,
+    other: Option<ToolOutputClipSettings>,
+) -> Option<ToolOutputClipSettings> {
+    match (base, other) {
+        (Some(base), Some(other)) => Some(ToolOutputClipSettings {
+            enabled: other.enabled.or(base.enabled),
+            max_bytes: other.max_bytes.or(base.max_bytes),
+            max_lines: other.max_lines.or(base.max_lines),
         }),
         (None, Some(other)) => Some(other),
         (Some(base), None) => Some(base),

@@ -17,8 +17,14 @@ use pi::auth::AuthStorage;
 use pi::autocomplete::{
     AutocompleteCatalog, AutocompleteItemKind, AutocompleteProvider, NamedEntry,
 };
-use pi::compaction::ResolvedCompactionSettings;
-use pi::config::Config;
+use pi::compaction::{
+    AutoCompactionMode, CompactionPreparation, FileOperations, ResolvedCompactionSettings,
+    ResolvedIdleShakeSettings, compaction_preparation_from_value, compaction_preparation_to_value,
+};
+use pi::config::{
+    CompactionSettings, Config, IdleShakeSettings, ResolvedToolOutputClipSettings,
+    ToolOutputClipSettings,
+};
 use pi::models::{CompatConfig, ModelRegistry};
 use pi::package_manager::PackageManager;
 use pi::providers;
@@ -1425,4 +1431,262 @@ fn openai_provider_replays_reasoning_content_when_compat_enabled() {
             .get("reasoning_content")
             .is_none()
     );
+}
+
+#[test]
+fn smart_autocompaction_config_defaults_and_camel_case_parsing() {
+    assert_eq!(
+        AutoCompactionMode::default(),
+        AutoCompactionMode::ShakeFirst
+    );
+
+    let default_config = Config::default();
+    assert_eq!(
+        default_config.compaction_mode(),
+        AutoCompactionMode::ShakeFirst
+    );
+    assert_eq!(
+        default_config.resolved_tool_output_clip_settings(),
+        ResolvedToolOutputClipSettings {
+            enabled: true,
+            max_bytes: 24_576,
+            max_lines: 300,
+        }
+    );
+
+    let default_resolved = default_config.resolved_compaction_settings(262_144);
+    assert_eq!(default_resolved.mode, AutoCompactionMode::ShakeFirst);
+    assert!(
+        (default_resolved.shake_target_headroom_percent - 15.0).abs() < f64::EPSILON,
+        "expected default shake_target_headroom_percent 15.0, got {}",
+        default_resolved.shake_target_headroom_percent
+    );
+    assert_eq!(
+        default_resolved.idle_shake,
+        ResolvedIdleShakeSettings {
+            enabled: true,
+            min_context_percent: 45.0,
+            min_reclaim_tokens: 25_000,
+            min_reclaim_percent: 20.0,
+        }
+    );
+
+    let parsed: Config = serde_json::from_str(
+        r#"{
+            "compaction": {
+                "thresholdPercent": 85,
+                "shakeTargetHeadroomPercent": 15,
+                "idleShake": {
+                    "enabled": true,
+                    "minContextPercent": 50,
+                    "minReclaimTokens": 30000,
+                    "minReclaimPercent": 25
+                }
+            },
+            "toolOutputClip": {
+                "enabled": false,
+                "maxBytes": 16384,
+                "maxLines": 200
+            }
+        }"#,
+    )
+    .expect("parse smart autocompaction camelCase JSON");
+
+    let raw_compaction = parsed.compaction.as_ref().expect("compaction section");
+    assert_eq!(raw_compaction.threshold_percent, Some(85.0));
+    assert_eq!(raw_compaction.shake_target_headroom_percent, Some(15.0));
+    assert_eq!(
+        raw_compaction.idle_shake,
+        Some(IdleShakeSettings {
+            enabled: Some(true),
+            min_context_percent: Some(50.0),
+            min_reclaim_tokens: Some(30_000),
+            min_reclaim_percent: Some(25.0),
+        })
+    );
+    assert_eq!(
+        parsed.tool_output_clip,
+        Some(ToolOutputClipSettings {
+            enabled: Some(false),
+            max_bytes: Some(16_384),
+            max_lines: Some(200),
+        })
+    );
+
+    let resolved = parsed.resolved_compaction_settings(262_144);
+    assert!(resolved.enabled);
+    assert_eq!(resolved.context_window_tokens, 262_144);
+    assert_eq!(resolved.threshold_percent, Some(85.0));
+    assert_eq!(resolved.mode, AutoCompactionMode::ShakeFirst);
+    assert!((resolved.shake_target_headroom_percent - 15.0).abs() < f64::EPSILON);
+    assert_eq!(
+        resolved.idle_shake,
+        ResolvedIdleShakeSettings {
+            enabled: true,
+            min_context_percent: 50.0,
+            min_reclaim_tokens: 30_000,
+            min_reclaim_percent: 25.0,
+        }
+    );
+    assert_eq!(
+        parsed.resolved_tool_output_clip_settings(),
+        ResolvedToolOutputClipSettings {
+            enabled: false,
+            max_bytes: 16_384,
+            max_lines: 200,
+        }
+    );
+
+    // Field-wise merge across global and project overlays (including snake_case).
+    let overlay: Config = serde_json::from_str(
+        r#"{
+            "compaction": {
+                "shake_target_headroom_percent": 20,
+                "idle_shake": {
+                    "enabled": false,
+                    "min_reclaim_tokens": 40000
+                }
+            },
+            "tool_output_clip": {
+                "max_lines": 150
+            }
+        }"#,
+    )
+    .expect("parse snake_case overlay");
+    let merged = Config::merge(parsed, overlay);
+    let merged_resolved = merged.resolved_compaction_settings(262_144);
+    assert_eq!(merged_resolved.threshold_percent, Some(85.0));
+    assert!((merged_resolved.shake_target_headroom_percent - 20.0).abs() < f64::EPSILON);
+    assert_eq!(
+        merged_resolved.idle_shake,
+        ResolvedIdleShakeSettings {
+            enabled: false,
+            min_context_percent: 50.0,
+            min_reclaim_tokens: 40_000,
+            min_reclaim_percent: 25.0,
+        }
+    );
+    assert_eq!(
+        merged.resolved_tool_output_clip_settings(),
+        ResolvedToolOutputClipSettings {
+            enabled: false,
+            max_bytes: 16_384,
+            max_lines: 150,
+        }
+    );
+
+    // Extension preparation JSON round-trip and defaults when absent.
+    let prep = CompactionPreparation {
+        first_kept_entry_id: "entry-1".to_string(),
+        messages_to_summarize: Vec::new(),
+        turn_prefix_messages: Vec::new(),
+        is_split_turn: false,
+        tokens_before: 100_000,
+        retained_tokens: Some(10_000),
+        previous_summary: None,
+        file_ops: FileOperations::default(),
+        settings: merged_resolved.clone(),
+    };
+    let value = compaction_preparation_to_value(&prep);
+    let round_tripped =
+        compaction_preparation_from_value(&value).expect("round-trip preparation JSON");
+    assert!((round_tripped.settings.shake_target_headroom_percent - 20.0).abs() < f64::EPSILON);
+    assert_eq!(
+        round_tripped.settings.idle_shake,
+        merged_resolved.idle_shake
+    );
+
+    let mut legacy_value = value;
+    let settings_obj = legacy_value["settings"]
+        .as_object_mut()
+        .expect("settings object");
+    settings_obj.remove("shakeTargetHeadroomPercent");
+    settings_obj.remove("idleShake");
+    settings_obj.remove("autoMode");
+    let defaulted = compaction_preparation_from_value(&legacy_value)
+        .expect("legacy preparation defaults new fields");
+    assert_eq!(defaulted.settings.mode, AutoCompactionMode::ShakeFirst);
+    assert!((defaulted.settings.shake_target_headroom_percent - 15.0).abs() < f64::EPSILON);
+    assert_eq!(
+        defaulted.settings.idle_shake,
+        ResolvedIdleShakeSettings::default()
+    );
+}
+
+#[test]
+fn smart_autocompaction_config_validation_and_shake_target_tokens() {
+    use serde::Deserialize as _;
+    use serde::de::IntoDeserializer as _;
+
+    let parsed: Config = serde_json::from_str(
+        r#"{
+            "compaction": {
+                "thresholdPercent": 85,
+                "shakeTargetHeadroomPercent": 15
+            }
+        }"#,
+    )
+    .expect("parse compaction threshold and headroom");
+    let resolved = parsed.resolved_compaction_settings(262_144);
+    assert_eq!(resolved.trigger_tokens(), 222_822);
+    assert_eq!(resolved.shake_target_tokens(), 183_501);
+
+    // Saturating subtraction and non-finite / non-positive headroom handling.
+    let mut low_trigger = resolved.clone();
+    low_trigger.threshold_tokens = Some(20_000);
+    assert_eq!(low_trigger.trigger_tokens(), 20_000);
+    assert_eq!(low_trigger.shake_target_tokens(), 0);
+
+    for ignored_headroom in [0.0, -5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut copy = resolved.clone();
+        copy.shake_target_headroom_percent = ignored_headroom;
+        assert_eq!(copy.shake_target_tokens(), 222_822);
+    }
+
+    // Out-of-range percentages (<= 0, > 100, non-finite) fail deserialization.
+    for bad_percent in [
+        "0", "0.0", "-1", "-0.01", "100.01", "150", "1e999", "\"NaN\"",
+    ] {
+        for json in [
+            format!(r#"{{"compaction":{{"thresholdPercent":{bad_percent}}}}}"#),
+            format!(r#"{{"compaction":{{"shakeTargetHeadroomPercent":{bad_percent}}}}}"#),
+            format!(r#"{{"compaction":{{"idleShake":{{"minContextPercent":{bad_percent}}}}}}}"#),
+            format!(r#"{{"compaction":{{"idleShake":{{"minReclaimPercent":{bad_percent}}}}}}}"#),
+        ] {
+            assert!(
+                serde_json::from_str::<Config>(&json).is_err(),
+                "expected invalid percentage JSON to fail: {json}"
+            );
+        }
+    }
+
+    // True IEEE-754 NaN and +/-Infinity values also fail custom percent deserializers.
+    for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let headroom_de = serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+            [("shakeTargetHeadroomPercent", non_finite)].into_iter(),
+        );
+        assert!(CompactionSettings::deserialize(headroom_de).is_err());
+
+        for field in ["minContextPercent", "minReclaimPercent"] {
+            let idle_de = serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+                [(field, non_finite)].into_iter(),
+            );
+            assert!(IdleShakeSettings::deserialize(idle_de).is_err());
+        }
+    }
+    let _ =
+        1.0_f64.into_deserializer() as serde::de::value::F64Deserializer<serde::de::value::Error>;
+
+    // Zero maxBytes or maxLines fail deserialization.
+    for bad_clip_json in [
+        r#"{"toolOutputClip":{"maxBytes":0}}"#,
+        r#"{"toolOutputClip":{"maxLines":0}}"#,
+        r#"{"tool_output_clip":{"max_bytes":0}}"#,
+        r#"{"tool_output_clip":{"max_lines":0}}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Config>(bad_clip_json).is_err(),
+            "expected zero clip bound to fail: {bad_clip_json}"
+        );
+    }
 }

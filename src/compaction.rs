@@ -120,10 +120,10 @@ pub enum ManualCompactionMode {
 #[serde(rename_all = "kebab-case")]
 pub enum AutoCompactionMode {
     /// Always run the LLM summary (previous behavior).
-    #[default]
     Summary,
     /// Try the instant no-LLM shake first; escalate to the LLM summary only
     /// when the shaken span would still trip the threshold.
+    #[default]
     ShakeFirst,
     /// LLM summary with a halved keep-recent window.
     Aggressive,
@@ -200,6 +200,26 @@ impl std::str::FromStr for CompactionRenderMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedIdleShakeSettings {
+    pub enabled: bool,
+    pub min_context_percent: f64,
+    pub min_reclaim_tokens: u64,
+    pub min_reclaim_percent: f64,
+}
+
+impl Default for ResolvedIdleShakeSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_context_percent: 45.0,
+            min_reclaim_tokens: 25_000,
+            min_reclaim_percent: 20.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedCompactionSettings {
     pub enabled: bool,
@@ -210,6 +230,10 @@ pub struct ResolvedCompactionSettings {
     pub threshold_tokens: Option<u32>,
     /// Optional earlier trigger as a percentage of the active model's window.
     pub threshold_percent: Option<f64>,
+    /// Extra headroom below [`Self::trigger_tokens`] targeted by a no-LLM shake.
+    pub shake_target_headroom_percent: f64,
+    /// Opportunistic end-of-turn idle shake thresholds.
+    pub idle_shake: ResolvedIdleShakeSettings,
     /// Explicit bounded automatic fallback policy. `None` retains `mode`.
     pub method_order: Option<Vec<AutoCompactionMethod>>,
     pub mode: AutoCompactionMode,
@@ -253,6 +277,25 @@ impl ResolvedCompactionSettings {
         trigger
     }
 
+    /// Target token ceiling after a no-LLM shake: subtracts
+    /// `floor(context_window_tokens * shake_target_headroom_percent / 100.0)`
+    /// from [`Self::trigger_tokens`] with saturating subtraction (treating
+    /// non-finite or `<= 0.0` headroom as `0`).
+    #[must_use]
+    pub fn shake_target_tokens(&self) -> u64 {
+        let trigger = self.trigger_tokens();
+        let headroom_percent = self.shake_target_headroom_percent;
+        if !headroom_percent.is_finite() || headroom_percent <= 0.0 {
+            return trigger;
+        }
+        // Out-of-range magnitudes saturate in the float-to-int cast, then
+        // saturating subtraction keeps the result at zero.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let headroom_tokens =
+            (f64::from(self.context_window_tokens) * headroom_percent / 100.0).floor() as u64;
+        trigger.saturating_sub(headroom_tokens)
+    }
+
     /// Apply the mode's settings adjustments (aggressive halves keep-recent).
     #[must_use]
     pub const fn with_mode_applied(mut self) -> Self {
@@ -283,6 +326,8 @@ impl Default for ResolvedCompactionSettings {
             keep_recent_tokens: 12_800,
             threshold_tokens: None,
             threshold_percent: None,
+            shake_target_headroom_percent: 15.0,
+            idle_shake: ResolvedIdleShakeSettings::default(),
             method_order: None,
             mode: AutoCompactionMode::default(),
             render_mode: CompactionRenderMode::default(),
@@ -1403,6 +1448,19 @@ fn compaction_settings_to_value(settings: &ResolvedCompactionSettings) -> Value 
     {
         obj.insert("thresholdPercent".to_string(), Value::from(percent));
     }
+    if settings.shake_target_headroom_percent.is_finite()
+        && settings.shake_target_headroom_percent > 0.0
+        && settings.shake_target_headroom_percent <= 100.0
+    {
+        obj.insert(
+            "shakeTargetHeadroomPercent".to_string(),
+            Value::from(settings.shake_target_headroom_percent),
+        );
+    }
+    obj.insert(
+        "idleShake".to_string(),
+        idle_shake_settings_to_value(&settings.idle_shake),
+    );
     if let Some(methods) = &settings.method_order {
         obj.insert(
             "methodOrder".to_string(),
@@ -1414,19 +1472,17 @@ fn compaction_settings_to_value(settings: &ResolvedCompactionSettings) -> Value 
             ),
         );
     }
-    if settings.mode != AutoCompactionMode::Summary {
-        obj.insert(
-            "autoMode".to_string(),
-            Value::String(
-                match settings.mode {
-                    AutoCompactionMode::Summary => "summary",
-                    AutoCompactionMode::ShakeFirst => "shake-first",
-                    AutoCompactionMode::Aggressive => "aggressive",
-                }
-                .to_string(),
-            ),
-        );
-    }
+    obj.insert(
+        "autoMode".to_string(),
+        Value::String(
+            match settings.mode {
+                AutoCompactionMode::Summary => "summary",
+                AutoCompactionMode::ShakeFirst => "shake-first",
+                AutoCompactionMode::Aggressive => "aggressive",
+            }
+            .to_string(),
+        ),
+    );
     obj.insert(
         "renderMode".to_string(),
         Value::String(
@@ -1437,6 +1493,34 @@ fn compaction_settings_to_value(settings: &ResolvedCompactionSettings) -> Value 
             .to_string(),
         ),
     );
+    Value::Object(obj)
+}
+
+fn idle_shake_settings_to_value(settings: &ResolvedIdleShakeSettings) -> Value {
+    let mut obj = Map::new();
+    obj.insert("enabled".to_string(), Value::Bool(settings.enabled));
+    if settings.min_context_percent.is_finite()
+        && settings.min_context_percent > 0.0
+        && settings.min_context_percent <= 100.0
+    {
+        obj.insert(
+            "minContextPercent".to_string(),
+            Value::from(settings.min_context_percent),
+        );
+    }
+    obj.insert(
+        "minReclaimTokens".to_string(),
+        Value::from(settings.min_reclaim_tokens),
+    );
+    if settings.min_reclaim_percent.is_finite()
+        && settings.min_reclaim_percent > 0.0
+        && settings.min_reclaim_percent <= 100.0
+    {
+        obj.insert(
+            "minReclaimPercent".to_string(),
+            Value::from(settings.min_reclaim_percent),
+        );
+    }
     Value::Object(obj)
 }
 
@@ -1580,6 +1664,27 @@ fn compaction_settings_from_value(value: &Value) -> Result<ResolvedCompactionSet
                 })?,
         ),
     };
+    let shake_target_headroom_percent = match preparation_field(
+        obj,
+        "shakeTargetHeadroomPercent",
+        "shake_target_headroom_percent",
+    ) {
+        None | Some(Value::Null) => {
+            ResolvedCompactionSettings::default().shake_target_headroom_percent
+        }
+        Some(value) => value
+            .as_f64()
+            .filter(|percent| percent.is_finite() && *percent > 0.0 && *percent <= 100.0)
+            .ok_or_else(|| {
+                Error::validation(
+                    "compaction preparation: `settings.shakeTargetHeadroomPercent` must be greater than 0 and at most 100",
+                )
+            })?,
+    };
+    let idle_shake = match preparation_field(obj, "idleShake", "idle_shake") {
+        None | Some(Value::Null) => ResolvedIdleShakeSettings::default(),
+        Some(value) => idle_shake_settings_from_value(value)?,
+    };
     let method_order = match preparation_field(obj, "methodOrder", "method_order") {
         None | Some(Value::Null) => None,
         Some(value) => {
@@ -1617,6 +1722,8 @@ fn compaction_settings_from_value(value: &Value) -> Result<ResolvedCompactionSet
         enabled,
         threshold_tokens,
         threshold_percent,
+        shake_target_headroom_percent,
+        idle_shake,
         method_order,
         mode,
         render_mode: match obj.get("renderMode") {
@@ -1642,6 +1749,68 @@ fn compaction_settings_from_value(value: &Value) -> Result<ResolvedCompactionSet
             "keepRecentTokens",
             "keep_recent_tokens",
         )?,
+    })
+}
+
+fn idle_shake_settings_from_value(value: &Value) -> Result<ResolvedIdleShakeSettings> {
+    let obj = value.as_object().ok_or_else(|| {
+        Error::validation(
+            "compaction preparation: `settings.idleShake` must be an object".to_string(),
+        )
+    })?;
+    let defaults = ResolvedIdleShakeSettings::default();
+    let enabled = match obj.get("enabled") {
+        None | Some(Value::Null) => defaults.enabled,
+        Some(v) => v.as_bool().ok_or_else(|| {
+            Error::validation(
+                "compaction preparation: `settings.idleShake.enabled` must be a boolean",
+            )
+        })?,
+    };
+    let min_context_percent = match preparation_field(
+        obj,
+        "minContextPercent",
+        "min_context_percent",
+    ) {
+        None | Some(Value::Null) => defaults.min_context_percent,
+        Some(v) => v
+            .as_f64()
+            .filter(|percent| percent.is_finite() && *percent > 0.0 && *percent <= 100.0)
+            .ok_or_else(|| {
+                Error::validation(
+                    "compaction preparation: `settings.idleShake.minContextPercent` must be greater than 0 and at most 100",
+                )
+            })?,
+    };
+    let min_reclaim_tokens =
+        match preparation_field(obj, "minReclaimTokens", "min_reclaim_tokens") {
+            None | Some(Value::Null) => defaults.min_reclaim_tokens,
+            Some(v) => v.as_u64().ok_or_else(|| {
+                Error::validation(
+                    "compaction preparation: `settings.idleShake.minReclaimTokens` must be an unsigned integer",
+                )
+            })?,
+        };
+    let min_reclaim_percent = match preparation_field(
+        obj,
+        "minReclaimPercent",
+        "min_reclaim_percent",
+    ) {
+        None | Some(Value::Null) => defaults.min_reclaim_percent,
+        Some(v) => v
+            .as_f64()
+            .filter(|percent| percent.is_finite() && *percent > 0.0 && *percent <= 100.0)
+            .ok_or_else(|| {
+                Error::validation(
+                    "compaction preparation: `settings.idleShake.minReclaimPercent` must be greater than 0 and at most 100",
+                )
+            })?,
+    };
+    Ok(ResolvedIdleShakeSettings {
+        enabled,
+        min_context_percent,
+        min_reclaim_tokens,
+        min_reclaim_percent,
     })
 }
 
@@ -2526,23 +2695,19 @@ fn append_tool_call_arguments(out: &mut String, arguments: &Value) {
             }
             out.push_str(k);
             out.push('=');
-            match serde_json::to_string(v) {
-                Ok(s) => append_compaction_bounded(out, &s, COMPACTION_TOOL_ARG_MAX_CHARS),
-                Err(_) => {
-                    let rendered = v.to_string();
-                    append_compaction_bounded(out, &rendered, COMPACTION_TOOL_ARG_MAX_CHARS);
-                }
+            if let Ok(rendered) = serde_json::to_string(v) {
+                append_compaction_bounded(out, &rendered, COMPACTION_TOOL_ARG_MAX_CHARS);
+            } else {
+                let rendered = v.to_string();
+                append_compaction_bounded(out, &rendered, COMPACTION_TOOL_ARG_MAX_CHARS);
             }
             first_kv = false;
         }
+    } else if let Ok(rendered) = serde_json::to_string(arguments) {
+        append_compaction_bounded(out, &rendered, COMPACTION_TOOL_ARG_MAX_CHARS);
     } else {
-        match serde_json::to_string(arguments) {
-            Ok(s) => append_compaction_bounded(out, &s, COMPACTION_TOOL_ARG_MAX_CHARS),
-            Err(_) => {
-                let rendered = arguments.to_string();
-                append_compaction_bounded(out, &rendered, COMPACTION_TOOL_ARG_MAX_CHARS);
-            }
-        }
+        let rendered = arguments.to_string();
+        append_compaction_bounded(out, &rendered, COMPACTION_TOOL_ARG_MAX_CHARS);
     }
 }
 
@@ -6647,6 +6812,8 @@ mod tests {
             keep_recent_tokens: 5,
             threshold_tokens: None,
             threshold_percent: None,
+            shake_target_headroom_percent: 15.0,
+            idle_shake: ResolvedIdleShakeSettings::default(),
             method_order: None,
             mode: AutoCompactionMode::default(),
             render_mode: CompactionRenderMode::default(),
@@ -6961,6 +7128,8 @@ mod tests {
             keep_recent_tokens: u32::try_from(latest_turn_tokens + 1).unwrap(),
             threshold_tokens: None,
             threshold_percent: None,
+            shake_target_headroom_percent: 15.0,
+            idle_shake: ResolvedIdleShakeSettings::default(),
             method_order: None,
             mode: AutoCompactionMode::Aggressive,
             render_mode: CompactionRenderMode::SnapCompact,
@@ -7074,6 +7243,8 @@ mod tests {
             keep_recent_tokens: 5,
             threshold_tokens: None,
             threshold_percent: None,
+            shake_target_headroom_percent: 15.0,
+            idle_shake: ResolvedIdleShakeSettings::default(),
             method_order: None,
             mode: AutoCompactionMode::ShakeFirst,
             render_mode: CompactionRenderMode::default(),
@@ -7108,6 +7279,8 @@ mod tests {
             keep_recent_tokens: 12_800,
             threshold_tokens: None,
             threshold_percent: None,
+            shake_target_headroom_percent: 15.0,
+            idle_shake: ResolvedIdleShakeSettings::default(),
             method_order: None,
             mode: AutoCompactionMode::Aggressive,
             render_mode: CompactionRenderMode::default(),
@@ -7146,6 +7319,8 @@ mod tests {
             keep_recent_tokens: 5,
             threshold_tokens: None,
             threshold_percent: None,
+            shake_target_headroom_percent: 15.0,
+            idle_shake: ResolvedIdleShakeSettings::default(),
             method_order: None,
             mode: AutoCompactionMode::default(),
             render_mode: CompactionRenderMode::default(),
@@ -7192,6 +7367,8 @@ mod tests {
             keep_recent_tokens: 5,
             threshold_tokens: None,
             threshold_percent: None,
+            shake_target_headroom_percent: 15.0,
+            idle_shake: ResolvedIdleShakeSettings::default(),
             method_order: None,
             mode: AutoCompactionMode::default(),
             render_mode: CompactionRenderMode::default(),
@@ -7217,6 +7394,8 @@ mod tests {
             keep_recent_tokens: 5,
             threshold_tokens: None,
             threshold_percent: None,
+            shake_target_headroom_percent: 15.0,
+            idle_shake: ResolvedIdleShakeSettings::default(),
             method_order: None,
             mode: AutoCompactionMode::default(),
             render_mode: CompactionRenderMode::default(),
@@ -7276,6 +7455,8 @@ mod tests {
             keep_recent_tokens: 5,
             threshold_tokens: None,
             threshold_percent: None,
+            shake_target_headroom_percent: 15.0,
+            idle_shake: ResolvedIdleShakeSettings::default(),
             method_order: None,
             mode: AutoCompactionMode::default(),
             render_mode: CompactionRenderMode::default(),
@@ -7420,6 +7601,8 @@ mod tests {
             keep_recent_tokens: 100,
             threshold_tokens: None,
             threshold_percent: None,
+            shake_target_headroom_percent: 15.0,
+            idle_shake: ResolvedIdleShakeSettings::default(),
             method_order: None,
             mode: AutoCompactionMode::default(),
             render_mode: CompactionRenderMode::default(),
@@ -7487,6 +7670,8 @@ mod tests {
             keep_recent_tokens: 150,
             threshold_tokens: None,
             threshold_percent: None,
+            shake_target_headroom_percent: 15.0,
+            idle_shake: ResolvedIdleShakeSettings::default(),
             method_order: None,
             mode: AutoCompactionMode::default(),
             render_mode: CompactionRenderMode::default(),
@@ -7633,10 +7818,19 @@ mod tests {
             }
             let mut legacy = compaction_preparation_to_value(&make_preparation());
             legacy.as_object_mut().unwrap().remove("retainedTokens");
+            let legacy_settings = legacy["settings"].as_object_mut().unwrap();
+            legacy_settings.remove("autoMode");
+            legacy_settings.remove("shakeTargetHeadroomPercent");
+            legacy_settings.remove("idleShake");
             let parsed = compaction_preparation_from_value(&legacy).expect("legacy preparation");
             assert!(parsed.retained_tokens.is_none());
             assert!(parsed.settings.method_order.is_none());
-            assert_eq!(parsed.settings.mode, AutoCompactionMode::Summary);
+            assert_eq!(parsed.settings.mode, AutoCompactionMode::ShakeFirst);
+            assert!((parsed.settings.shake_target_headroom_percent - 15.0).abs() < f64::EPSILON);
+            assert_eq!(
+                parsed.settings.idle_shake,
+                ResolvedIdleShakeSettings::default()
+            );
         }
 
         #[test]
@@ -8192,7 +8386,10 @@ mod tests {
                 retained_tokens: Some(500),
                 previous_summary: Some("## Goal\nShip the scheduler fix".to_string()),
                 file_ops,
-                settings: ResolvedCompactionSettings::default(),
+                settings: ResolvedCompactionSettings {
+                    mode: AutoCompactionMode::Summary,
+                    ..ResolvedCompactionSettings::default()
+                },
             }
         }
 
@@ -9176,6 +9373,8 @@ mod tests {
                     keep_recent_tokens: 20_000,
                     threshold_tokens: None,
                     threshold_percent: None,
+                    shake_target_headroom_percent: 15.0,
+                    idle_shake: ResolvedIdleShakeSettings::default(),
                     method_order: None,
                     mode: AutoCompactionMode::default(),
                     render_mode: CompactionRenderMode::default(),
@@ -9197,6 +9396,8 @@ mod tests {
                     keep_recent_tokens: 20_000,
                     threshold_tokens: None,
                     threshold_percent: None,
+                    shake_target_headroom_percent: 15.0,
+                    idle_shake: ResolvedIdleShakeSettings::default(),
                     method_order: None,
                     mode: AutoCompactionMode::default(),
                     render_mode: CompactionRenderMode::default(),
