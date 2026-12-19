@@ -3842,6 +3842,9 @@ async fn run_with_input(
         let mut guard = OwnedMutexGuard::lock(Arc::clone(&session), &cx)
             .await
             .map_err(|err| Error::session(format!("session lock failed: {err}")))?;
+        guard
+            .agent
+            .set_tool_output_clip(options.config.resolved_tool_output_clip_settings());
         // `--prewalk-into` armed this same session before the server started.
         // The reset clears it with the other session-scoped state, so re-arm it.
         let armed_prewalk = guard.agent.prewalk_target().cloned();

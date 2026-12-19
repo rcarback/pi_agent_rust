@@ -2947,6 +2947,10 @@ pub struct Agent {
     /// Private dispatch views reuse the ordinary executor under this lease;
     /// they never own a conversation or extend the parent Agent's lifetime.
     background_dispatch: Option<background_tools::DispatchLease>,
+
+    /// Write-time cap for tool text entering `messages`. Hosts replace the
+    /// default with `Config::resolved_tool_output_clip_settings`.
+    tool_output_clip: crate::config::ResolvedToolOutputClipSettings,
 }
 
 /// Restore temporary keyword settings even if an in-flight run is dropped.
@@ -3165,7 +3169,16 @@ impl Agent {
             compaction_privacy_state,
             background_tools: Arc::new(background_tools::Owner::default()),
             background_dispatch: None,
+            tool_output_clip: crate::config::ResolvedToolOutputClipSettings::default(),
         }
+    }
+
+    /// Install the resolved tool-output clip used when results enter history.
+    pub fn set_tool_output_clip(
+        &mut self,
+        settings: crate::config::ResolvedToolOutputClipSettings,
+    ) {
+        self.tool_output_clip = settings;
     }
 
     /// Dialect repair (bd-cv653.7.8): when a weak model emits its tool call
@@ -7614,7 +7627,7 @@ impl Agent {
                 results.push(self.skip_tool_call(tool_call, &on_event, new_messages));
             } else {
                 // Aborted or otherwise failed to run (e.g. abort signal).
-                let output = Self::tool_cancellation_output(
+                let mut output = Self::tool_cancellation_output(
                     &tool_call.name,
                     cancellation.reason().unwrap_or("abort_signal"),
                 );
@@ -7641,6 +7654,13 @@ impl Agent {
                     is_error: true,
                 });
 
+                self.clip_tool_output_for_history(
+                    &tool_call.name,
+                    &tool_call.id,
+                    &mut output.content,
+                    &mut output.details,
+                    true,
+                );
                 let tool_result = Arc::new(ToolResultMessage {
                     tool_call_id: tool_call.id.clone(),
                     tool_name: tool_call.name.clone(),
@@ -7688,6 +7708,14 @@ impl Agent {
             },
         });
 
+        let mut output = output;
+        self.clip_tool_output_for_history(
+            &tool_call.name,
+            &tool_call.id,
+            &mut output.content,
+            &mut output.details,
+            is_error,
+        );
         let tool_result = Arc::new(ToolResultMessage {
             tool_call_id: tool_call.id.clone(),
             tool_name: tool_call.name.clone(),
@@ -7717,6 +7745,25 @@ impl Agent {
         on_event(AgentEvent::MessageEnd { message: msg });
 
         tool_result
+    }
+
+    fn clip_tool_output_for_history(
+        &self,
+        tool_name: &str,
+        tool_call_id: &str,
+        content: &mut Vec<ContentBlock>,
+        details: &mut Option<Value>,
+        is_error: bool,
+    ) {
+        crate::tools::clip_tool_output_for_history(
+            tool_name,
+            tool_call_id,
+            content.as_mut_slice(),
+            details,
+            is_error,
+            &self.tool_output_clip,
+            None,
+        );
     }
 
     async fn execute_tool(

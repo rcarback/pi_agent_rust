@@ -1690,3 +1690,548 @@ fn smart_autocompaction_config_validation_and_shake_target_tokens() {
         );
     }
 }
+
+fn history_line_count(text: &str) -> usize {
+    if text.is_empty() {
+        0
+    } else {
+        text.split('\n').count()
+    }
+}
+
+fn clip_history_text(
+    tool_name: &str,
+    tool_call_id: &str,
+    text: &str,
+    is_error: bool,
+    settings: &ResolvedToolOutputClipSettings,
+    root: &std::path::Path,
+    details: Option<serde_json::Value>,
+) -> (bool, String, Option<serde_json::Value>) {
+    let mut content = vec![pi::model::ContentBlock::Text(pi::model::TextContent::new(
+        text,
+    ))];
+    let mut details = details;
+    let changed = pi::tools::clip_tool_output_for_history(
+        tool_name,
+        tool_call_id,
+        &mut content,
+        &mut details,
+        is_error,
+        settings,
+        Some(root),
+    );
+    let clipped = match &content[0] {
+        pi::model::ContentBlock::Text(block) => block.text.clone(),
+        other => panic!("text block missing after clip, got {other:?}"),
+    };
+    (changed, clipped, details)
+}
+
+fn forty_kib_shell_transcript() -> String {
+    let mut lines = Vec::with_capacity(500);
+    for index in 0..500 {
+        lines.push(format!("L{index:04} {}", "x".repeat(72)));
+    }
+    let mut text = lines.join("\n");
+    let target = 40 * 1024;
+    if text.len() < target {
+        text.push_str(&"y".repeat(target - text.len()));
+    }
+    assert_eq!(history_line_count(&text), 500);
+    assert!(text.len() >= target, "sample is {} bytes", text.len());
+    text
+}
+
+fn directory_is_empty(root: &std::path::Path) -> bool {
+    std::fs::read_dir(root)
+        .expect("read artifact root")
+        .next()
+        .is_none()
+}
+
+#[test]
+fn tool_output_clip_bash_keeps_head_tail_and_spills_artifact() {
+    let root = tempfile::tempdir().expect("artifact root");
+    let original = forty_kib_shell_transcript();
+    let (changed, clipped, details) = clip_history_text(
+        "Bash",
+        "bash-clip-1",
+        &original,
+        false,
+        &ResolvedToolOutputClipSettings::default(),
+        root.path(),
+        None,
+    );
+    assert!(changed, "over-cap shell output must clip");
+    assert!(
+        clipped.len() <= 24_576 + 1_024,
+        "clipped bytes {} exceed cap plus a short footer",
+        clipped.len()
+    );
+    assert!(
+        history_line_count(&clipped) <= 300,
+        "clipped lines {}",
+        history_line_count(&clipped)
+    );
+    assert!(clipped.contains("L0000"), "head line missing");
+    assert!(clipped.contains("L0020"), "early head line missing");
+    assert!(
+        !clipped.contains("L0250"),
+        "middle of the shell transcript must be omitted"
+    );
+    assert!(clipped.contains("L0470"), "trailing shell line missing");
+    assert!(clipped.contains("L0499"), "final shell line missing");
+    assert!(clipped.contains("500"), "footer must carry total lines");
+    assert!(
+        clipped.contains(&original.len().to_string()),
+        "footer must carry total bytes"
+    );
+    assert!(
+        clipped.contains("omitted"),
+        "footer must carry the omitted span"
+    );
+
+    let details = details.expect("artifact details");
+    let path = details["artifact"]["path"]
+        .as_str()
+        .expect("artifact path")
+        .to_string();
+    assert!(
+        clipped.contains(&path),
+        "footer must carry the artifact path"
+    );
+    assert!(path.starts_with(root.path().to_string_lossy().as_ref()));
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read spilled artifact"),
+        original,
+        "artifact file must keep the full shell transcript"
+    );
+}
+
+#[test]
+fn tool_output_clip_read_keeps_head_and_error_gets_higher_budget() {
+    let root = tempfile::tempdir().expect("artifact root");
+    let settings = ResolvedToolOutputClipSettings::default();
+
+    let mut read_output = String::from("READ-HEAD-START\n");
+    read_output.push_str(&"m".repeat(50 * 1024));
+    read_output.push_str("\nREAD-TAIL-END");
+    let (changed, clipped, details) = clip_history_text(
+        "read",
+        "read-clip-1",
+        &read_output,
+        false,
+        &settings,
+        root.path(),
+        None,
+    );
+    assert!(changed);
+    assert!(clipped.starts_with("READ-HEAD-START"));
+    assert!(
+        !clipped.contains("READ-TAIL-END"),
+        "read clipping is head-only"
+    );
+    assert!(
+        clipped.len() <= 24_576 + 1_024,
+        "clipped bytes {}",
+        clipped.len()
+    );
+    let read_path = details.expect("read artifact")["artifact"]["path"]
+        .as_str()
+        .expect("read artifact path")
+        .to_string();
+    assert_eq!(
+        std::fs::read_to_string(&read_path).expect("read artifact file"),
+        read_output
+    );
+
+    let within_error_budget = "e".repeat(32 * 1024);
+    let (changed, clipped, details) = clip_history_text(
+        "read",
+        "read-clip-error-fit",
+        &within_error_budget,
+        true,
+        &settings,
+        root.path(),
+        None,
+    );
+    assert!(!changed, "32 KiB error output fits in the 1.5x budget");
+    assert_eq!(clipped, within_error_budget);
+    assert!(details.is_none());
+
+    let mut over_error_budget = String::from("ERR-HEAD-");
+    over_error_budget.push_str(&"z".repeat(45 * 1024));
+    over_error_budget.push_str("ERR-TAIL-DROP");
+    let (changed, clipped, details) = clip_history_text(
+        "read",
+        "read-clip-error-over",
+        &over_error_budget,
+        true,
+        &settings,
+        root.path(),
+        None,
+    );
+    assert!(changed, "45 KiB error output exceeds the 1.5x cap");
+    assert!(clipped.starts_with("ERR-HEAD-"));
+    assert!(!clipped.contains("ERR-TAIL-DROP"));
+    assert!(
+        clipped.len() <= 36_864 + 1_024,
+        "error clip bytes {}",
+        clipped.len()
+    );
+    let error_path = details.expect("error artifact")["artifact"]["path"]
+        .as_str()
+        .expect("error artifact path")
+        .to_string();
+    assert_eq!(
+        std::fs::read_to_string(&error_path).expect("error artifact file"),
+        over_error_budget
+    );
+}
+
+#[test]
+fn tool_output_clip_handles_multibyte_utf8_and_line_only_overflow() {
+    let root = tempfile::tempdir().expect("artifact root");
+    let settings = ResolvedToolOutputClipSettings::default();
+    let lines: Vec<String> = (0..400).map(|index| format!("😀{index:03}")).collect();
+    let original = lines.join("\n");
+    assert!(
+        original.len() < 24_576,
+        "sample is {} bytes",
+        original.len()
+    );
+    assert_eq!(history_line_count(&original), 400);
+
+    let (changed, clipped, details) = clip_history_text(
+        "bash",
+        "utf8-lines",
+        &original,
+        false,
+        &settings,
+        root.path(),
+        None,
+    );
+    assert!(changed);
+    assert!(clipped.is_char_boundary(clipped.len()));
+    assert!(clipped.contains('😀'));
+    assert!(clipped.contains("😀000"));
+    assert!(clipped.contains("😀020"));
+    assert!(
+        !clipped.contains("😀150"),
+        "middle utf-8 line must be omitted"
+    );
+    assert!(clipped.contains("😀350"));
+    assert!(clipped.contains("😀399"));
+    assert!(history_line_count(&clipped) <= 300);
+    let path = details.expect("line artifact")["artifact"]["path"]
+        .as_str()
+        .expect("line artifact path")
+        .to_string();
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("line artifact file"),
+        original
+    );
+
+    let mut misaligned = String::from("Q");
+    while misaligned.len() < 30_000 {
+        misaligned.push('😀');
+    }
+    misaligned.push_str("\nTAIL-UTF8-END");
+    let cut = 24_576 * 3 / 10;
+    assert!(
+        !misaligned.is_char_boundary(cut),
+        "30% byte split must land inside a 4-byte character"
+    );
+    let (changed, clipped, details) = clip_history_text(
+        "bash",
+        "utf8-bytes",
+        &misaligned,
+        false,
+        &settings,
+        root.path(),
+        None,
+    );
+    assert!(changed);
+    assert!(clipped.starts_with('Q'));
+    assert!(clipped.contains("TAIL-UTF8-END"));
+    assert!(clipped.len() <= 24_576 + 1_024);
+    assert!(clipped.chars().all(|ch| ch != '\u{FFFD}'));
+    let path = details.expect("byte artifact")["artifact"]["path"]
+        .as_str()
+        .expect("byte artifact path")
+        .to_string();
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("byte artifact file"),
+        misaligned
+    );
+}
+
+#[test]
+fn tool_output_clip_preserves_existing_artifact_without_overwriting() {
+    let root = tempfile::tempdir().expect("artifact root");
+    let original = forty_kib_shell_transcript();
+    let existing = serde_json::json!({
+        "artifact": {"path": "/existing/path.txt", "id": "keep-me"},
+        "other": 1
+    });
+    let (changed, clipped, details) = clip_history_text(
+        "bash",
+        "bash-existing-artifact",
+        &original,
+        false,
+        &ResolvedToolOutputClipSettings::default(),
+        root.path(),
+        Some(existing),
+    );
+    assert!(changed);
+    assert!(directory_is_empty(root.path()));
+    let details = details.expect("details preserved");
+    assert_eq!(details["artifact"]["path"], "/existing/path.txt");
+    assert_eq!(details["artifact"]["id"], "keep-me");
+    assert_eq!(details["other"], 1);
+    assert!(clipped.contains("/existing/path.txt"));
+    assert!(clipped.contains("omitted"));
+    assert!(!clipped.contains("artifact persistence failed"));
+}
+
+#[test]
+fn tool_output_clip_disabled_leaves_output_unchanged() {
+    let root = tempfile::tempdir().expect("artifact root");
+    let original = "z".repeat(80_000);
+    let details = serde_json::json!({"keep": true});
+    let settings = ResolvedToolOutputClipSettings {
+        enabled: false,
+        ..ResolvedToolOutputClipSettings::default()
+    };
+    let (changed, clipped, clipped_details) = clip_history_text(
+        "bash",
+        "bash-disabled",
+        &original,
+        false,
+        &settings,
+        root.path(),
+        Some(details.clone()),
+    );
+    assert!(!changed);
+    assert_eq!(clipped, original);
+    assert_eq!(clipped_details, Some(details));
+    assert!(directory_is_empty(root.path()));
+}
+
+#[test]
+fn agent_applies_write_time_clipping_to_tool_results_and_never_mutates_previous_turns() {
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use futures::Stream;
+    use pi::model::{
+        AssistantMessage, ContentBlock, Message, StopReason, StreamEvent, TextContent, ToolCall,
+        Usage,
+    };
+    use pi::provider::{Context, Provider, StreamOptions};
+    use pi::tools::{Tool, ToolOutput, ToolRegistry, ToolUpdate};
+
+    struct BulkTool {
+        output: String,
+    }
+
+    #[async_trait]
+    impl Tool for BulkTool {
+        fn name(&self) -> &str {
+            "bash"
+        }
+
+        fn label(&self) -> &str {
+            "bash"
+        }
+
+        fn description(&self) -> &str {
+            "returns a bulky shell transcript"
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+
+        async fn execute(
+            &self,
+            _tool_call_id: &str,
+            _input: serde_json::Value,
+            _on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+        ) -> pi::error::Result<ToolOutput> {
+            Ok(ToolOutput {
+                content: vec![ContentBlock::Text(TextContent::new(self.output.clone()))],
+                details: None,
+                is_error: false,
+            })
+        }
+    }
+
+    struct TwoTurnProvider {
+        calls: AtomicUsize,
+    }
+
+    fn assistant_message(content: Vec<ContentBlock>, stop_reason: StopReason) -> AssistantMessage {
+        AssistantMessage {
+            content,
+            api: "clip-test".to_string(),
+            provider: "clip-test".to_string(),
+            model: "clip-test".to_string(),
+            usage: Usage {
+                total_tokens: 8,
+                output: 8,
+                ..Usage::default()
+            },
+            stop_reason,
+            timestamp: 0,
+            ..AssistantMessage::default()
+        }
+    }
+
+    fn tool_use(id: &str) -> AssistantMessage {
+        assistant_message(
+            vec![ContentBlock::ToolCall(ToolCall {
+                id: id.to_string(),
+                name: "bash".to_string(),
+                arguments: serde_json::json!({"turn": id}),
+                thought_signature: None,
+            })],
+            StopReason::ToolUse,
+        )
+    }
+
+    fn stop_message(text: &str) -> AssistantMessage {
+        assistant_message(
+            vec![ContentBlock::Text(TextContent::new(text))],
+            StopReason::Stop,
+        )
+    }
+
+    fn stream_message(
+        message: AssistantMessage,
+    ) -> pi::error::Result<Pin<Box<dyn Stream<Item = pi::error::Result<StreamEvent>> + Send>>> {
+        let partial = AssistantMessage {
+            content: Vec::new(),
+            stop_reason: StopReason::Stop,
+            ..message.clone()
+        };
+        let reason = message.stop_reason;
+        Ok(Box::pin(futures::stream::iter([
+            Ok(StreamEvent::Start { partial }),
+            Ok(StreamEvent::Done { reason, message }),
+        ])))
+    }
+
+    #[async_trait]
+    impl Provider for TwoTurnProvider {
+        fn name(&self) -> &str {
+            "clip-test"
+        }
+
+        fn api(&self) -> &str {
+            "clip-test"
+        }
+
+        fn model_id(&self) -> &str {
+            "clip-test"
+        }
+
+        async fn stream(
+            &self,
+            _context: &Context<'_>,
+            _options: &StreamOptions,
+        ) -> pi::error::Result<Pin<Box<dyn Stream<Item = pi::error::Result<StreamEvent>> + Send>>>
+        {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let message = match call {
+                0 => tool_use("turn-1"),
+                1 => stop_message("turn-1-done"),
+                2 => tool_use("turn-2"),
+                3 => stop_message("turn-2-done"),
+                _ => {
+                    return Err(pi::error::Error::api("unexpected provider call"));
+                }
+            };
+            stream_message(message)
+        }
+    }
+
+    fn recorded_tool_result(agent: &Agent, index: usize) -> (String, Option<serde_json::Value>) {
+        let results: Vec<_> = agent
+            .messages()
+            .iter()
+            .filter_map(|message| match message {
+                Message::ToolResult(result) => Some(result.clone()),
+                _ => None,
+            })
+            .collect();
+        let result = results.get(index).expect("recorded tool result");
+        let text = match result.content.first() {
+            Some(ContentBlock::Text(block)) => block.text.clone(),
+            other => panic!("expected text tool result, got {other:?}"),
+        };
+        (text, result.details.clone())
+    }
+
+    fn remove_spilled_artifact(path: &str) {
+        let path = std::path::PathBuf::from(path);
+        let _ = std::fs::remove_file(&path);
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if let Some(stem) = path.file_stem() {
+            let metadata = parent.join(format!("{}.json", stem.to_string_lossy()));
+            let _ = std::fs::remove_file(metadata);
+        }
+        let _ = std::fs::remove_dir(parent);
+    }
+
+    let original = forty_kib_shell_transcript();
+    let mut tools = ToolRegistry::new(&[], std::path::Path::new("."), None);
+    tools.push(Box::new(BulkTool {
+        output: original.clone(),
+    }));
+    let mut agent = Agent::new(
+        std::sync::Arc::new(TwoTurnProvider {
+            calls: AtomicUsize::new(0),
+        }),
+        tools,
+        AgentConfig::default(),
+    );
+    agent.set_tool_output_clip(ResolvedToolOutputClipSettings::default());
+
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        agent.run("turn 1", |_| {}).await.expect("turn 1 completes");
+        let (first_text, first_details) = recorded_tool_result(&agent, 0);
+        assert!(first_text.len() < original.len());
+        assert!(first_text.len() <= 24_576 + 1_024);
+        assert!(history_line_count(&first_text) <= 300);
+        let path = first_details.expect("turn 1 artifact")["artifact"]["path"]
+            .as_str()
+            .expect("turn 1 artifact path")
+            .to_string();
+        assert!(first_text.contains(&path));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("turn 1 artifact file"),
+            original
+        );
+
+        agent.run("turn 2", |_| {}).await.expect("turn 2 completes");
+        let (first_after, _) = recorded_tool_result(&agent, 0);
+        assert_eq!(first_after, first_text);
+        let (second_text, second_details) = recorded_tool_result(&agent, 1);
+        assert!(second_text.len() <= 24_576 + 1_024);
+        assert_ne!(second_text, original);
+        let second_path = second_details.expect("turn 2 artifact")["artifact"]["path"]
+            .as_str()
+            .expect("turn 2 artifact path")
+            .to_string();
+        remove_spilled_artifact(&path);
+        remove_spilled_artifact(&second_path);
+    });
+}

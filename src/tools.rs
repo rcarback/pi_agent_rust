@@ -7,7 +7,7 @@
 //! rendering in the TUI and for inclusion in provider messages as tool results.
 
 use crate::agent_cx::AgentCx;
-use crate::config::Config;
+use crate::config::{Config, ResolvedToolOutputClipSettings};
 use crate::error::{Error, Result};
 use crate::extensions::{safe_canonicalize, strip_unc_prefix};
 use crate::model::{ContentBlock, ImageContent, MediaContent, TextContent};
@@ -2050,6 +2050,281 @@ pub(crate) fn attach_truncated_text_artifact(
         source_kind,
         full_text,
     )
+}
+
+/// Clip tool-result text before it enters model history.
+///
+/// Shell tools keep a 30% head and a 70% tail. Every other tool keeps the
+/// head. Error results use 1.5x the configured byte and line caps. Full text
+/// is spilled to an artifact unless `details` already names one.
+pub fn clip_tool_output_for_history(
+    tool_name: &str,
+    tool_call_id: &str,
+    content: &mut [ContentBlock],
+    details: &mut Option<serde_json::Value>,
+    is_error: bool,
+    settings: &ResolvedToolOutputClipSettings,
+    artifact_root: Option<&Path>,
+) -> bool {
+    if !settings.enabled {
+        return false;
+    }
+    let max_bytes = scaled_clip_limit(settings.max_bytes, is_error);
+    let max_lines = scaled_clip_limit(settings.max_lines, is_error);
+    let preexisting_artifact = existing_artifact_path(details.as_ref());
+    let mut changed = false;
+    for block in content.iter_mut() {
+        let ContentBlock::Text(text_block) = block else {
+            continue;
+        };
+        if !text_exceeds_clip(&text_block.text, max_bytes, max_lines) {
+            continue;
+        }
+        let original = text_block.text.clone();
+        let (mut clipped, omitted_lines, omitted_bytes) = if is_shell_history_tool(tool_name) {
+            clip_shell_history_excerpt(&original, max_bytes, max_lines)
+        } else {
+            clip_head_history_excerpt(&original, max_bytes, max_lines)
+        };
+        if clipped.ends_with('\n') {
+            clipped.pop();
+        }
+        let total_lines = content_line_count(&original);
+        let total_bytes = original.len();
+        let path = if let Some(path) = preexisting_artifact.clone() {
+            Some(path)
+        } else {
+            attach_truncated_text_artifact(
+                artifact_root,
+                &mut clipped,
+                details,
+                tool_name,
+                tool_call_id,
+                "history_clip",
+                &original,
+            );
+            existing_artifact_path(details.as_ref())
+        };
+        append_clip_line(
+            &mut clipped,
+            &history_clip_footer(
+                total_lines,
+                total_bytes,
+                omitted_lines,
+                omitted_bytes,
+                path.as_deref(),
+            ),
+        );
+        text_block.text = clipped;
+        changed = true;
+    }
+    changed
+}
+
+fn scaled_clip_limit(limit: usize, is_error: bool) -> usize {
+    if is_error {
+        limit.saturating_mul(3) / 2
+    } else {
+        limit
+    }
+}
+
+fn is_shell_history_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name.to_ascii_lowercase().as_str(),
+        "bash" | "shell" | "exec"
+    )
+}
+
+fn text_exceeds_clip(text: &str, max_bytes: usize, max_lines: usize) -> bool {
+    text.len() > max_bytes || content_line_count(text) > max_lines
+}
+
+fn content_line_count(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut count = text.split('\n').count();
+    if text.ends_with('\n') {
+        count -= 1;
+    }
+    count
+}
+
+fn existing_artifact_path(details: Option<&serde_json::Value>) -> Option<String> {
+    let path = details?
+        .get("artifact")?
+        .as_object()?
+        .get("path")?
+        .as_str()?;
+    if path.is_empty() {
+        None
+    } else {
+        Some(path.to_string())
+    }
+}
+
+fn history_clip_footer(
+    total_lines: usize,
+    total_bytes: usize,
+    omitted_lines: usize,
+    omitted_bytes: usize,
+    path: Option<&str>,
+) -> String {
+    match path {
+        Some(path) => format!(
+            "[history clip: {total_lines} lines, {total_bytes} bytes; omitted {omitted_lines} lines, {omitted_bytes} bytes; artifact: {path}]"
+        ),
+        None => format!(
+            "[history clip: {total_lines} lines, {total_bytes} bytes; omitted {omitted_lines} lines, {omitted_bytes} bytes]"
+        ),
+    }
+}
+
+fn append_clip_line(text: &mut String, line: &str) {
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(line);
+}
+
+fn prefix_limited(text: &str, max_bytes: usize, max_lines: usize) -> &str {
+    if text.is_empty() || max_bytes == 0 || max_lines == 0 {
+        return "";
+    }
+    let mut end = 0usize;
+    let mut lines = 0usize;
+    for (index, ch) in text.char_indices() {
+        let next = index + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+        if ch == '\n' {
+            lines += 1;
+            if lines >= max_lines {
+                break;
+            }
+        }
+    }
+    if end < text.len()
+        && end > 0
+        && !text[..end].ends_with('\n')
+        && let Some(newline) = text[..end].rfind('\n')
+    {
+        let snapped = newline + 1;
+        let discarded = end - snapped;
+        if discarded <= 160 || snapped.saturating_mul(2) >= end {
+            end = snapped;
+        }
+    }
+    &text[..end]
+}
+
+fn line_start(text: &str, line_index: usize) -> usize {
+    if line_index == 0 {
+        return 0;
+    }
+    let mut seen = 0usize;
+    for (index, byte) in text.bytes().enumerate() {
+        if byte == b'\n' {
+            seen += 1;
+            if seen == line_index {
+                return index + 1;
+            }
+        }
+    }
+    text.len()
+}
+
+fn suffix_limited(text: &str, max_bytes: usize, max_lines: usize) -> &str {
+    if text.is_empty() || max_bytes == 0 || max_lines == 0 {
+        return "";
+    }
+    let start_line = content_line_count(text).saturating_sub(max_lines);
+    let mut start = line_start(text, start_line);
+    if text.len().saturating_sub(start) > max_bytes {
+        let mut byte_start = text.len().saturating_sub(max_bytes);
+        if byte_start < start {
+            byte_start = start;
+        }
+        while byte_start < text.len() && !text.is_char_boundary(byte_start) {
+            byte_start += 1;
+        }
+        if byte_start > start {
+            start = byte_start;
+        }
+        if start < text.len()
+            && (start == 0 || !text[..start].ends_with('\n'))
+            && let Some(relative) = text[start..].find('\n')
+        {
+            let snapped = start + relative + 1;
+            if relative <= 160 && snapped < text.len() {
+                start = snapped;
+            }
+        }
+    }
+    &text[start..]
+}
+
+fn clip_shell_history_excerpt(
+    text: &str,
+    max_bytes: usize,
+    max_lines: usize,
+) -> (String, usize, usize) {
+    // Marker, artifact notice, and history footer each consume lines. The
+    // notice is two lines (`\n\n` plus the path). Keep their sum inside the cap.
+    let reserved_lines = 4;
+    let marker_bytes = 80;
+    let usable_lines = max_lines.saturating_sub(reserved_lines);
+    let usable_bytes = max_bytes.saturating_sub(marker_bytes);
+    let head_lines = usable_lines * 3 / 10;
+    let tail_lines = usable_lines.saturating_sub(head_lines);
+    let head_bytes = usable_bytes * 3 / 10;
+    let tail_bytes = usable_bytes.saturating_sub(head_bytes);
+    let head = prefix_limited(text, head_bytes, head_lines);
+    let tail = suffix_limited(text, tail_bytes, tail_lines);
+    let tail = if head.len() + tail.len() > text.len() {
+        suffix_limited(&text[head.len()..], tail_bytes, tail_lines)
+    } else {
+        tail
+    };
+    let omitted_end = text.len() - tail.len();
+    let omitted = if omitted_end >= head.len() {
+        &text[head.len()..omitted_end]
+    } else {
+        ""
+    };
+    let omitted_lines = content_line_count(text)
+        .saturating_sub(content_line_count(head))
+        .saturating_sub(content_line_count(tail));
+    let omitted_bytes = omitted.len();
+    let mut clipped = String::with_capacity(head.len() + tail.len() + marker_bytes);
+    clipped.push_str(head);
+    append_clip_line(
+        &mut clipped,
+        &format!("[... omitted {omitted_lines} lines, {omitted_bytes} bytes ...]"),
+    );
+    // The marker line ends at a newline so the tail stays on its own lines.
+    if !clipped.ends_with('\n') {
+        clipped.push('\n');
+    }
+    clipped.push_str(tail);
+    (clipped, omitted_lines, omitted_bytes)
+}
+
+fn clip_head_history_excerpt(
+    text: &str,
+    max_bytes: usize,
+    max_lines: usize,
+) -> (String, usize, usize) {
+    // Artifact notice (two lines) plus the history footer.
+    let reserved_lines = 3;
+    let head_lines = max_lines.saturating_sub(reserved_lines).max(1);
+    let head = prefix_limited(text, max_bytes, head_lines.min(max_lines));
+    let omitted = &text[head.len()..];
+    let omitted_lines = content_line_count(text).saturating_sub(content_line_count(head));
+    (head.to_string(), omitted_lines, omitted.len())
 }
 
 fn attach_text_artifact_if_needed(
@@ -7582,7 +7857,6 @@ fn resource_read_effects(path: &str) -> Option<ToolEffects> {
     let scheme = path.split_once("://").map_or("", |(scheme, _)| scheme);
     let transport = match scheme {
         "http" | "https" => ToolEffects::network(),
-        "pr" | "issue" | "ssh" => ToolEffects::process().union(ToolEffects::network()),
         "conflict" => ToolEffects::process(),
         "agent" if crate::agent_hub::ipc::inherited_channel_present() => {
             ToolEffects::network()

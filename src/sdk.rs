@@ -5776,6 +5776,7 @@ pub(crate) async fn create_agent_session_deferred_mcp(
     // capability. Every registry owns one picker even when "ask" is disabled.
     let host_ask = tools.host_ask_tool();
     let mut agent = Agent::new(provider, tools, agent_config);
+    agent.set_tool_output_clip(config.resolved_tool_output_clip_settings());
     agent.restore_session_plan_restrictions(&session)?;
     let session_arc = Arc::new(asupersync::sync::Mutex::new(session));
 
