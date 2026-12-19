@@ -1750,6 +1750,286 @@ struct TurnCheckpointReceipt {
 type TurnCheckpoint =
     Arc<dyn Fn(Vec<(Message, bool)>) -> BoxFuture<'static, TurnCheckpointReceipt> + Send + Sync>;
 
+/// One synchronous compaction attempt at a tool-loop boundary.
+///
+/// The owning session installs this for a single run. `Agent::run_loop_inner`
+/// passes a snapshot of the live messages because an in-memory session has not
+/// persisted the turns that the checkpoint would have saved.
+type MidLoopCompactor = Arc<
+    dyn Fn(
+            Vec<Message>,
+            AgentEventHandler,
+            Option<AbortSignal>,
+        ) -> BoxFuture<'static, Option<Vec<Message>>>
+        + Send
+        + Sync,
+>;
+
+/// Clears the mid-loop hook when the run future finishes or is dropped.
+struct MidLoopCompactorGuard<'a> {
+    agent: &'a mut Agent,
+}
+
+impl Drop for MidLoopCompactorGuard<'_> {
+    fn drop(&mut self) {
+        self.agent.clear_mid_loop_compactor();
+    }
+}
+
+/// Owned pieces of an `AgentSession` that a `'static` compaction hook can
+/// keep while the agent loop holds `&mut Agent`.
+#[derive(Clone)]
+struct BoundaryCompactionContext {
+    session: Arc<Mutex<Session>>,
+    save_enabled: bool,
+    settings: ResolvedCompactionSettings,
+    provider: Arc<dyn Provider>,
+    stream_options: StreamOptions,
+    privacy: compaction::CompactionPrivacy,
+    reader: compaction::CompactionReader,
+    extensions: Option<ExtensionManager>,
+    admission: ProviderAdmissionGate,
+    cost_budget: Option<crate::cost::CostBudget>,
+}
+
+struct CompactionCommit {
+    messages: Vec<Message>,
+    summary: String,
+    first_kept_entry_id: String,
+    tokens_before: u64,
+    tokens_after: u64,
+    details: Option<Value>,
+}
+
+struct BoundaryCompactionInstall {
+    summary: String,
+    first_kept_entry_id: String,
+    tokens_before: u64,
+    details: Option<Value>,
+    from_extension: bool,
+    live_tokens: u64,
+}
+
+enum MidLoopFailure {
+    Aborted,
+    Cancelled,
+    NoReduction { projected: u64, previous: u64 },
+    Failed(String),
+}
+
+/// Usage-anchored size of the live provider context.
+///
+/// Measured usage is `input + output` from the newest assistant turn for this
+/// provider and model. `total_tokens` is ignored: a retained assistant still
+/// carries the pre-compaction request total. A zero measurement, a foreign
+/// model, or a compaction summary falls back to the heuristic counter.
+fn estimate_live_context_tokens(messages: &[Message], provider_id: &str, model_id: &str) -> u64 {
+    let mut anchor: Option<(u64, usize)> = None;
+    for (index, message) in messages.iter().enumerate().rev() {
+        if message_is_compaction_summary(message) {
+            break;
+        }
+        let Message::Assistant(assistant) = message else {
+            continue;
+        };
+        match assistant.stop_reason {
+            StopReason::Aborted | StopReason::Error => continue,
+            StopReason::Stop
+            | StopReason::Length
+            | StopReason::ToolUse
+            | StopReason::PauseTurn
+            | StopReason::Refusal => {}
+        }
+        if assistant.provider == provider_id && assistant.model == model_id {
+            let usage_tokens = assistant.usage.input.saturating_add(assistant.usage.output);
+            anchor = Some((usage_tokens, index));
+        }
+        break;
+    }
+    let Some((usage_tokens, usage_index)) = anchor else {
+        return compaction::estimate_model_context_tokens(messages);
+    };
+    if usage_tokens == 0 {
+        return compaction::estimate_model_context_tokens(messages);
+    }
+    let trailing = compaction::estimate_model_context_tokens(&messages[usage_index + 1..]);
+    usage_tokens.saturating_add(trailing)
+}
+
+fn message_is_compaction_summary(message: &Message) -> bool {
+    let Message::User(user) = message else {
+        return false;
+    };
+    let prefix = crate::compaction_snap::COMPACTION_SUMMARY_PREFIX;
+    match &user.content {
+        UserContent::Text(text) => text.starts_with(prefix),
+        UserContent::Blocks(blocks) => {
+            for block in blocks {
+                match block {
+                    ContentBlock::Text(text) => return text.text.starts_with(prefix),
+                    ContentBlock::Thinking(_)
+                    | ContentBlock::RedactedThinking(_)
+                    | ContentBlock::Image(_)
+                    | ContentBlock::Media(_)
+                    | ContentBlock::ToolCall(_) => {}
+                }
+            }
+            false
+        }
+    }
+}
+
+fn owned_current_path(session: &Session) -> Vec<crate::session::SessionEntry> {
+    let mut entries = Vec::new();
+    for entry in session.entries_for_current_path() {
+        entries.push(entry.clone());
+    }
+    entries
+}
+
+fn scratch_session_from_messages(messages: &[Message]) -> Session {
+    let mut session = Session::in_memory();
+    for message in messages {
+        session.append_model_message(message.clone());
+    }
+    session
+}
+
+async fn compaction_source_session(
+    ctx: &BoundaryCompactionContext,
+    live_messages: Option<&[Message]>,
+) -> Result<Session> {
+    if !ctx.save_enabled {
+        let Some(live_messages) = live_messages else {
+            return Err(Error::session(
+                "in-memory compaction requires the live message snapshot",
+            ));
+        };
+        return Ok(scratch_session_from_messages(live_messages));
+    }
+    let cx = crate::agent_cx::AgentCx::for_request();
+    let session = OwnedMutexGuard::lock(Arc::clone(&ctx.session), cx.cx())
+        .await
+        .map_err(|err| Error::session(err.to_string()))?;
+    Ok(session.clone())
+}
+
+async fn commit_boundary_compaction(
+    ctx: &BoundaryCompactionContext,
+    mut source: Session,
+    install: BoundaryCompactionInstall,
+) -> std::result::Result<CompactionCommit, MidLoopFailure> {
+    let BoundaryCompactionInstall {
+        summary,
+        first_kept_entry_id,
+        tokens_before,
+        details,
+        from_extension,
+        live_tokens,
+    } = install;
+    let from_hook = if from_extension { Some(true) } else { None };
+    source.append_compaction(
+        summary.clone(),
+        first_kept_entry_id.clone(),
+        tokens_before,
+        details.clone(),
+        from_hook,
+    );
+    let messages = source.to_messages_for_current_path();
+    // Heuristic only. The retained assistant still reports the pre-compaction
+    // `usage.input`, which would make a usage-based projection look unchanged.
+    let projected = compaction::estimate_model_context_tokens(&messages);
+    if projected >= live_tokens {
+        return Err(MidLoopFailure::NoReduction {
+            projected,
+            previous: live_tokens,
+        });
+    }
+    if ctx.save_enabled {
+        let cx = crate::agent_cx::AgentCx::for_request();
+        let mut session = match OwnedMutexGuard::lock(Arc::clone(&ctx.session), cx.cx()).await {
+            Ok(session) => session,
+            Err(err) => return Err(MidLoopFailure::Failed(err.to_string())),
+        };
+        if let Err(err) = flush_turn_autosave(
+            &mut source,
+            &ctx.admission,
+            AutosaveFlushTrigger::Periodic,
+            ctx.cost_budget.as_ref().map(|budget| (budget, cx.cx())),
+        )
+        .await
+        {
+            return Err(MidLoopFailure::Failed(err.to_string()));
+        }
+        *session = source;
+    }
+    Ok(CompactionCommit {
+        messages,
+        summary,
+        first_kept_entry_id,
+        tokens_before,
+        tokens_after: projected,
+        details,
+    })
+}
+
+fn refresh_retained_tokens(
+    preparation: &mut compaction::CompactionPreparation,
+    entries: &[crate::session::SessionEntry],
+    ctx: &BoundaryCompactionContext,
+    provider_id: &str,
+    model_id: &str,
+) -> Result<()> {
+    if preparation.settings.method_order.is_none() {
+        return Ok(());
+    }
+    let retained =
+        Session::messages_retained_after_compaction(entries, &preparation.first_kept_entry_id)?;
+    preparation.retained_tokens = Some(compaction::estimate_model_context_tokens_for_model(
+        &retained,
+        ctx.reader.accepts_images,
+        ctx.reader.source_text_budget,
+        provider_id,
+        model_id,
+    ));
+    Ok(())
+}
+
+fn mid_loop_failure_status(failure: &MidLoopFailure) -> (bool, String) {
+    match failure {
+        MidLoopFailure::Aborted => (true, "mid-loop compaction aborted".to_string()),
+        MidLoopFailure::Cancelled => (
+            true,
+            "mid-loop compaction cancelled by session_before_compact".to_string(),
+        ),
+        MidLoopFailure::NoReduction {
+            projected,
+            previous,
+        } => (
+            false,
+            format!(
+                "mid-loop compaction did not reduce context: projected {projected} tokens, previous {previous}"
+            ),
+        ),
+        MidLoopFailure::Failed(message) => {
+            (false, format!("mid-loop compaction failed: {message}"))
+        }
+    }
+}
+
+fn compaction_end_event(
+    result: Option<Value>,
+    aborted: bool,
+    error_message: Option<String>,
+) -> AgentEvent {
+    AgentEvent::AutoCompactionEnd {
+        result,
+        aborted,
+        will_retry: false,
+        error_message,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueMode {
     All,
@@ -2819,6 +3099,10 @@ pub struct Agent {
     turn_checkpoint: Option<TurnCheckpoint>,
     turn_checkpoint_cursor: usize,
 
+    /// Session-owned compaction attempt invoked after each completed turn
+    /// inside the tool loop. Cleared when the run drops.
+    mid_loop_compactor: Option<MidLoopCompactor>,
+
     /// Tool dispatch may have effects before the owning Session receives the
     /// complete result span. Shared with the native turn's drop guard so an
     /// abandoned future cannot rehydrate an older history and replay the work.
@@ -3127,6 +3411,7 @@ impl Agent {
             authored_queue_delivery_indices: Vec::new(),
             turn_checkpoint: None,
             turn_checkpoint_cursor: 0,
+            mid_loop_compactor: None,
             unpersisted_tool_effects: Arc::new(AtomicBool::new(false)),
             steering_fetchers: Vec::new(),
             initial_follow_up_fetcher: None,
@@ -3580,6 +3865,37 @@ impl Agent {
         self.turn_checkpoint
             .take()
             .map(|_| self.turn_checkpoint_cursor)
+    }
+
+    /// First unsaved message index. Mid-loop compaction resets this to the
+    /// rebuilt history length even when no checkpoint is armed.
+    #[must_use]
+    pub const fn turn_checkpoint_cursor(&self) -> usize {
+        self.turn_checkpoint_cursor
+    }
+
+    fn arm_mid_loop_compactor(&mut self, compactor: MidLoopCompactor) {
+        self.mid_loop_compactor = Some(compactor);
+    }
+
+    fn clear_mid_loop_compactor(&mut self) {
+        self.mid_loop_compactor = None;
+    }
+
+    async fn maybe_run_mid_loop_compaction(
+        &mut self,
+        on_event: &AgentEventHandler,
+        abort: Option<&AbortSignal>,
+    ) {
+        let Some(compactor) = self.mid_loop_compactor.clone() else {
+            return;
+        };
+        let messages = self.messages.clone();
+        let rebuilt = compactor(messages, Arc::clone(on_event), abort.cloned()).await;
+        if let Some(rebuilt) = rebuilt {
+            self.replace_messages(rebuilt);
+            self.turn_checkpoint_cursor = self.messages.len();
+        }
     }
 
     /// At a turn boundary every message is complete. Stop at a failed or
@@ -5209,6 +5525,10 @@ impl Agent {
                         .await;
                     on_event(agent_end_event);
                     return Err(err);
+                }
+                if turn_index > 0 && cancellation.reason().is_none() {
+                    self.maybe_run_mid_loop_compaction(&on_event, abort.as_ref())
+                        .await;
                 }
                 // Saving completed work may outlast the run or its owner. Let
                 // the boundary restore staged input before admitting a turn.
@@ -31475,6 +31795,22 @@ impl AgentSession {
             .is_some_and(crate::prewalk::PrewalkState::yielded)
             && !abort.is_some_and(AbortSignal::is_aborted)
             && !turn.time_exhausted()
+            && self.compaction_settings.enabled
+            && self.compaction_settings.idle_shake.enabled
+            && self.agent.queued_message_count() == 0
+        {
+            self.maybe_idle_adaptive_shake(turn.event_handler(), abort)
+                .await;
+        }
+        if result.as_ref().is_ok_and(|message| {
+            message.stop_reason == StopReason::Stop && time_cap_marker(message).is_none()
+        }) && !self
+            .agent
+            .prewalk
+            .as_ref()
+            .is_some_and(crate::prewalk::PrewalkState::yielded)
+            && !abort.is_some_and(AbortSignal::is_aborted)
+            && !turn.time_exhausted()
             && let Some(settings) = self
                 .memory_settings
                 .as_ref()
@@ -31897,15 +32233,33 @@ impl AgentSession {
         custom_instructions: Option<&str>,
         abort: Option<&AbortSignal>,
     ) -> BoxFuture<'static, Result<SessionBeforeCompactOutcome>> {
+        let manager = self
+            .extensions
+            .as_ref()
+            .map(|region| region.manager().clone());
+        Self::dispatch_before_compact_with_manager(
+            manager,
+            preparation,
+            branch_entries,
+            reason,
+            custom_instructions,
+            abort,
+        )
+    }
+
+    fn dispatch_before_compact_with_manager(
+        manager: Option<ExtensionManager>,
+        preparation: &compaction::CompactionPreparation,
+        branch_entries: &[crate::session::SessionEntry],
+        reason: ExtensionCompactionReason,
+        custom_instructions: Option<&str>,
+        abort: Option<&AbortSignal>,
+    ) -> BoxFuture<'static, Result<SessionBeforeCompactOutcome>> {
         if abort.is_some_and(AbortSignal::is_aborted) {
             return futures::future::ready(Err(Error::Aborted)).boxed();
         }
         let abort = abort.cloned();
-        let Some(manager) = self
-            .extensions
-            .as_ref()
-            .map(|region| region.manager().clone())
-        else {
+        let Some(manager) = manager else {
             return futures::future::ready(Ok(SessionBeforeCompactOutcome::default())).boxed();
         };
         let tokens_before = preparation.tokens_before;
@@ -32398,12 +32752,18 @@ impl AgentSession {
         let on_event_for_run = Arc::clone(&on_event);
         prompts.extend(semantic_context_messages);
         self.arm_turn_checkpoint(start_len + 1);
-        let result = self
-            .agent
-            .run_with_messages_with_abort(prompts, abort.clone(), move |event| {
-                on_event_for_run(event);
-            })
-            .await;
+        self.arm_mid_loop_compactor();
+        let result = {
+            let mid_loop = MidLoopCompactorGuard {
+                agent: &mut self.agent,
+            };
+            mid_loop
+                .agent
+                .run_with_messages_with_abort(prompts, abort.clone(), move |event| {
+                    on_event_for_run(event);
+                })
+                .await
+        };
         drop(streaming_guard);
         self.agent.set_system_prompt(base_system_prompt);
 
@@ -32509,12 +32869,18 @@ impl AgentSession {
             ));
         let on_event_for_run = Arc::clone(&on_event);
         self.arm_turn_checkpoint(start_len + 1);
-        let result = self
-            .agent
-            .run_with_messages_with_abort(prompts, abort.clone(), move |event| {
-                on_event_for_run(event);
-            })
-            .await;
+        self.arm_mid_loop_compactor();
+        let result = {
+            let mid_loop = MidLoopCompactorGuard {
+                agent: &mut self.agent,
+            };
+            mid_loop
+                .agent
+                .run_with_messages_with_abort(prompts, abort.clone(), move |event| {
+                    on_event_for_run(event);
+                })
+                .await
+        };
         drop(streaming_guard);
         self.agent.set_system_prompt(base_system_prompt);
 
@@ -32622,12 +32988,18 @@ impl AgentSession {
             ));
         let on_event_for_run = Arc::clone(&on_event);
         self.arm_turn_checkpoint(start_len + 1);
-        let result = self
-            .agent
-            .run_with_messages_with_abort(prompts, abort.clone(), move |event| {
-                on_event_for_run(event);
-            })
-            .await;
+        self.arm_mid_loop_compactor();
+        let result = {
+            let mid_loop = MidLoopCompactorGuard {
+                agent: &mut self.agent,
+            };
+            mid_loop
+                .agent
+                .run_with_messages_with_abort(prompts, abort.clone(), move |event| {
+                    on_event_for_run(event);
+                })
+                .await
+        };
         drop(streaming_guard);
         self.agent.set_system_prompt(base_system_prompt);
 
@@ -32907,6 +33279,302 @@ impl AgentSession {
         finish_turn_persistence(&self.provider_admission, result, persist_result)
     }
 
+    fn boundary_compaction_context(&self) -> BoundaryCompactionContext {
+        BoundaryCompactionContext {
+            session: Arc::clone(&self.session),
+            save_enabled: self.save_enabled,
+            settings: self.compaction_settings.clone(),
+            provider: self.agent.provider(),
+            stream_options: self.agent.stream_options().clone(),
+            privacy: self.agent.compaction_privacy(),
+            reader: self.agent.compaction_reader(),
+            extensions: self
+                .extensions
+                .as_ref()
+                .map(|region| region.manager().clone()),
+            admission: self.provider_admission.clone(),
+            cost_budget: self.agent.cost_budget().cloned(),
+        }
+    }
+
+    fn arm_mid_loop_compactor(&mut self) {
+        let ctx = self.boundary_compaction_context();
+        let compactor: MidLoopCompactor = Arc::new(
+            move |messages, on_event, abort| -> BoxFuture<'static, Option<Vec<Message>>> {
+                let ctx = ctx.clone();
+                Box::pin(async move {
+                    Self::maybe_compact_mid_loop(ctx, messages, on_event, abort).await
+                })
+            },
+        );
+        self.agent.arm_mid_loop_compactor(compactor);
+    }
+
+    async fn maybe_compact_mid_loop(
+        ctx: BoundaryCompactionContext,
+        messages: Vec<Message>,
+        on_event: AgentEventHandler,
+        abort: Option<AbortSignal>,
+    ) -> Option<Vec<Message>> {
+        if !ctx.settings.enabled || abort.as_ref().is_some_and(AbortSignal::is_aborted) {
+            return None;
+        }
+        let provider_id = ctx.provider.name().to_string();
+        let model_id = ctx.provider.model_id().to_string();
+        let live_tokens = estimate_live_context_tokens(&messages, &provider_id, &model_id);
+        if live_tokens < ctx.settings.trigger_tokens() {
+            return None;
+        }
+        on_event(AgentEvent::AutoCompactionStart {
+            reason: "mid_loop_threshold".to_string(),
+        });
+        match Self::compact_mid_loop_attempt(
+            &ctx,
+            &messages,
+            &provider_id,
+            &model_id,
+            live_tokens,
+            abort.as_ref(),
+        )
+        .await
+        {
+            Ok(commit) => {
+                let result = Some(Self::auto_compaction_result_payload(
+                    commit.summary,
+                    commit.first_kept_entry_id,
+                    commit.tokens_before,
+                    commit.tokens_after,
+                    commit.details,
+                ));
+                on_event(compaction_end_event(result, false, None));
+                Some(commit.messages)
+            }
+            Err(failure) => {
+                let (aborted, message) = mid_loop_failure_status(&failure);
+                tracing::warn!(error = %message, "mid-loop compaction was not installed");
+                on_event(compaction_end_event(None, aborted, Some(message)));
+                None
+            }
+        }
+    }
+
+    async fn compact_mid_loop_attempt(
+        ctx: &BoundaryCompactionContext,
+        messages: &[Message],
+        provider_id: &str,
+        model_id: &str,
+        live_tokens: u64,
+        abort: Option<&AbortSignal>,
+    ) -> std::result::Result<CompactionCommit, MidLoopFailure> {
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            return Err(MidLoopFailure::Aborted);
+        }
+        let source = match compaction_source_session(ctx, Some(messages)).await {
+            Ok(source) => source,
+            Err(err) => return Err(MidLoopFailure::Failed(err.to_string())),
+        };
+        let entries = owned_current_path(&source);
+        let Some(mut preparation) = compaction::prepare_compaction_for_model(
+            &entries,
+            ctx.settings.clone(),
+            provider_id,
+            model_id,
+        ) else {
+            return Err(MidLoopFailure::Failed(
+                "preparation found nothing to compact".to_string(),
+            ));
+        };
+        if let Err(err) =
+            refresh_retained_tokens(&mut preparation, &entries, ctx, provider_id, model_id)
+        {
+            return Err(MidLoopFailure::Failed(err.to_string()));
+        }
+        let before = match Self::dispatch_before_compact_with_manager(
+            ctx.extensions.clone(),
+            &preparation,
+            &entries,
+            ExtensionCompactionReason::Threshold,
+            None,
+            abort,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                return Err(match err {
+                    Error::Aborted => MidLoopFailure::Aborted,
+                    other => MidLoopFailure::Failed(other.to_string()),
+                });
+            }
+        };
+        if before.cancel || abort.is_some_and(AbortSignal::is_aborted) {
+            return Err(if abort.is_some_and(AbortSignal::is_aborted) {
+                MidLoopFailure::Aborted
+            } else {
+                MidLoopFailure::Cancelled
+            });
+        }
+        if let Some(compaction) = before.compaction {
+            if preparation.settings.method_order.is_some() {
+                return Err(MidLoopFailure::Failed(
+                    "explicit compaction methodOrder does not accept extension replacement summaries"
+                        .to_string(),
+                ));
+            }
+            return commit_boundary_compaction(
+                ctx,
+                source,
+                BoundaryCompactionInstall {
+                    summary: compaction.summary,
+                    first_kept_entry_id: compaction.first_kept_entry_id,
+                    tokens_before: compaction.tokens_before,
+                    details: compaction.details,
+                    from_extension: true,
+                    live_tokens,
+                },
+            )
+            .await;
+        }
+        let compacted = match compaction::compact_auto(
+            preparation,
+            Arc::clone(&ctx.provider),
+            &ctx.stream_options,
+            None,
+            &ctx.privacy,
+            ctx.reader,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                return Err(match err {
+                    Error::Aborted => MidLoopFailure::Aborted,
+                    other => MidLoopFailure::Failed(other.to_string()),
+                });
+            }
+        };
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            return Err(MidLoopFailure::Aborted);
+        }
+        let details = match compaction::compaction_details_to_value(&compacted.details) {
+            Ok(details) => Some(details),
+            Err(err) => return Err(MidLoopFailure::Failed(err.to_string())),
+        };
+        commit_boundary_compaction(
+            ctx,
+            source,
+            BoundaryCompactionInstall {
+                summary: compacted.summary,
+                first_kept_entry_id: compacted.first_kept_entry_id,
+                tokens_before: compacted.tokens_before,
+                details,
+                from_extension: false,
+                live_tokens,
+            },
+        )
+        .await
+    }
+
+    async fn maybe_idle_adaptive_shake(
+        &mut self,
+        on_event: AgentEventHandler,
+        abort: Option<&AbortSignal>,
+    ) {
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            return;
+        }
+        let ctx = self.boundary_compaction_context();
+        let live_messages = if ctx.save_enabled {
+            None
+        } else {
+            Some(self.agent.messages().to_vec())
+        };
+        let source = match compaction_source_session(&ctx, live_messages.as_deref()).await {
+            Ok(source) => source,
+            Err(err) => {
+                tracing::warn!(error = %err, "idle adaptive shake could not read the session");
+                return;
+            }
+        };
+        let entries = owned_current_path(&source);
+        let provider_id = ctx.provider.name().to_string();
+        let model_id = ctx.provider.model_id().to_string();
+        let Some(preparation) = compaction::prepare_idle_shake_for_model(
+            &entries,
+            ctx.settings.clone(),
+            &provider_id,
+            &model_id,
+        ) else {
+            return;
+        };
+        on_event(AgentEvent::AutoCompactionStart {
+            reason: "idle_adaptive_shake".to_string(),
+        });
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            on_event(compaction_end_event(
+                None,
+                true,
+                Some("idle adaptive shake aborted".to_string()),
+            ));
+            return;
+        }
+        let shaken = compaction::compact_shake(preparation, &ctx.privacy);
+        let details = match compaction::compaction_details_to_value(&shaken.details) {
+            Ok(details) => Some(details),
+            Err(err) => {
+                let message = format!("idle adaptive shake failed: {err}");
+                tracing::warn!(error = %message, "idle adaptive shake was not installed");
+                on_event(compaction_end_event(None, false, Some(message)));
+                return;
+            }
+        };
+        let live_tokens =
+            estimate_live_context_tokens(self.agent.messages(), &provider_id, &model_id);
+        match commit_boundary_compaction(
+            &ctx,
+            source,
+            BoundaryCompactionInstall {
+                summary: shaken.summary,
+                first_kept_entry_id: shaken.first_kept_entry_id,
+                tokens_before: shaken.tokens_before,
+                details,
+                from_extension: false,
+                live_tokens,
+            },
+        )
+        .await
+        {
+            Ok(commit) => {
+                let payload = Some(Self::auto_compaction_result_payload(
+                    commit.summary,
+                    commit.first_kept_entry_id,
+                    commit.tokens_before,
+                    commit.tokens_after,
+                    commit.details,
+                ));
+                self.agent.replace_messages(commit.messages);
+                on_event(compaction_end_event(payload, false, None));
+            }
+            Err(failure) => {
+                let message = match failure {
+                    MidLoopFailure::NoReduction {
+                        projected,
+                        previous,
+                    } => format!(
+                        "idle adaptive shake did not reduce context: projected {projected} tokens, previous {previous}"
+                    ),
+                    MidLoopFailure::Aborted => "idle adaptive shake aborted".to_string(),
+                    MidLoopFailure::Cancelled => "idle adaptive shake cancelled".to_string(),
+                    MidLoopFailure::Failed(message) => {
+                        format!("idle adaptive shake failed: {message}")
+                    }
+                };
+                tracing::warn!(error = %message, "idle adaptive shake was not installed");
+                on_event(compaction_end_event(None, false, Some(message)));
+            }
+        }
+    }
+
     /// Persist the turn transcript and both audit ledgers under one session
     /// lock. On a failed/aborted turn the incomplete assistant is deliberately
     /// appended last, after audit and queued-steering entries, so
@@ -33009,12 +33677,13 @@ impl AgentSession {
         run_incomplete: bool,
     ) -> Result<()> {
         // Mid-run checkpoints have already accepted messages below their cursor.
-        // Input persistence can precede a loop-entry validation failure, so its
-        // reserved boundary may exceed the still-unmodified live history.
+        // Mid-loop compaction rewinds that cursor to the rebuilt history, which
+        // can sit below the pre-run `start_len`. Trust the armed cursor.
+        // `min` covers a reserved boundary that the loop never filled.
         let start_len = self
             .agent
             .disarm_turn_checkpoint()
-            .map_or(start_len, |cursor| cursor.max(start_len))
+            .unwrap_or(start_len)
             .min(self.agent.messages().len());
         let mut new_messages = self.agent.messages()[start_len..]
             .iter()
