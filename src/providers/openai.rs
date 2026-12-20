@@ -1268,9 +1268,16 @@ where
                     }
                     return Some((Err(Error::sse(&error)), None));
                 }
-                // A clean EOF is not a completion without [DONE]. The agent
-                // retains the partial content delivered before this error.
+                // A clean EOF is not a completion without [DONE]. Preserve an
+                // explicit provider error frame already delivered before EOF
+                // instead of masking it as a generic unexpected EOF.
                 None => {
+                    if state.partial.stop_reason == StopReason::Error
+                        && state.partial.error_message.is_some()
+                    {
+                        state.finish_response();
+                        continue;
+                    }
                     return Some((
                         Err(Error::api(
                             "OpenAI stream ended before [DONE] sentinel (unexpected EOF)",

@@ -9917,6 +9917,7 @@ const __piOverflowSubstrings = [
   "exceeds the context window",
   "reduce the length of the messages",
   "exceeds the available context size",
+  "exceeds configured context limit",
   "greater than the context length",
   "context window exceeds limit",
   "exceeded model token limit",

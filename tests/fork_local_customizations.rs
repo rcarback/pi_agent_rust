@@ -4055,3 +4055,97 @@ mod mid_loop_and_idle_shake {
         assert_eq!(run.summary_calls, 0);
     }
 }
+
+#[test]
+fn is_context_overflow_matches_configured_context_limit_error() {
+    let msg = r#"OpenAI API error (HTTP 400): {"error":{"message":"prompt length (232191) plus max output tokens (32768) exceeds configured context limit of 262144 tokens","type":"invalid_request_error"}}"#;
+    assert!(
+        pi::error::is_context_overflow(msg, None, None),
+        "expected is_context_overflow to match local server configured context limit wording"
+    );
+}
+
+#[test]
+fn openai_stream_surfaces_midstream_error_frame_on_eof_without_done() {
+    use futures::StreamExt as _;
+    use pi::model::{ContentBlock, Message, StopReason, StreamEvent, UserContent, UserMessage};
+    use pi::provider::{Context, Provider as _, StreamOptions};
+    use pi::providers::openai::OpenAIProvider;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock sse server");
+    let addr = listener.local_addr().expect("local addr");
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut req_buf = [0u8; 4096];
+        let _ = stream.read(&mut req_buf);
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"partial thinking\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"a.md\\\"}\"}}]}}]}\n\n",
+            "data: {\"error\":{\"message\":\"incomplete <think> block\",\"type\":\"server_error\"}}\n\n"
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(response.as_bytes()).expect("write sse");
+        let _ = stream.flush();
+    });
+
+    let provider = OpenAIProvider::new("qwen4-35b-a3b")
+        .with_provider_name("qwen4-local")
+        .with_base_url(format!("http://{addr}/v1/chat/completions"));
+    let context = Context::owned(
+        None,
+        vec![Message::User(UserMessage {
+            content: UserContent::Text("hello".to_string()),
+            timestamp: 1,
+        })],
+        Vec::new(),
+    );
+    let options = StreamOptions {
+        api_key: Some("test-key".to_string()),
+        ..StreamOptions::default()
+    };
+
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .expect("runtime");
+    let events: Vec<StreamEvent> = runtime.block_on(async {
+        let mut stream = provider
+            .stream(&context, &options)
+            .await
+            .expect("open sse stream");
+        let mut out = Vec::new();
+        while let Some(item) = stream.next().await {
+            let ev = item.expect("mid-stream provider error must surface in Done, not Err(EOF)");
+            out.push(ev);
+        }
+        out
+    });
+    server.join().expect("server thread");
+
+    let Some(StreamEvent::Done { reason, message }) = events.last() else {
+        panic!("expected terminal Done event with StopReason::Error, got {events:?}");
+    };
+    assert_eq!(*reason, StopReason::Error);
+    assert_eq!(message.stop_reason, StopReason::Error);
+    assert_eq!(
+        message.error_message.as_deref(),
+        Some("incomplete <think> block")
+    );
+    assert!(
+        message.content.iter().any(|b| matches!(
+            b,
+            ContentBlock::Thinking(t) if t.thinking == "partial thinking"
+        )),
+        "partial thinking delivered before the error must be retained"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|ev| matches!(ev, StreamEvent::ToolCallEnd { .. })),
+        "staged tool calls must be withheld after a mid-stream error"
+    );
+}
