@@ -654,6 +654,47 @@ impl AgentSessionHandle {
             polled: false,
         }
     }
+
+    /// Run a pending background-job completion notice as one controlled turn
+    /// with the same turn-scoped steering, follow-up, cancellation, retry and
+    /// persistence guarantees as a user-initiated prompt.
+    pub(crate) fn prompt_controlled_job_follow_up(
+        &mut self,
+        on_event: impl Fn(AgentEvent) + Send + Sync + 'static,
+    ) -> ControlledTurn<impl Future<Output = Result<AssistantMessage>> + '_> {
+        let active: ActiveRun = Arc::new(Mutex::new(Weak::new()));
+        let (run, signal) = Run::new();
+        *lock(&active) = Arc::downgrade(&run);
+        let fetcher_lifetime = Arc::new(());
+        self.session_mut().agent.register_scoped_message_fetchers(
+            &fetcher_lifetime,
+            Some(fetcher(&active, InputKind::Steering)),
+            Some(fetcher(&active, InputKind::FollowUp)),
+        );
+        let yield_run = Arc::downgrade(&run);
+        self.session_mut().agent.register_scoped_yield_check(
+            &fetcher_lifetime,
+            Arc::new(move || yield_run.upgrade().is_some_and(|run| run.yield_ready())),
+        );
+        let guard = TurnGuard {
+            active,
+            run,
+            fetcher_lifetime,
+        };
+        let control = SessionControlHandle {
+            run: Arc::clone(&guard.run),
+        };
+        let session = self;
+        let future = async move {
+            let _guard = guard;
+            session.run_recoverable_job_follow_up(signal, on_event).await
+        };
+        ControlledTurn {
+            future: Box::pin(execution::OwnedTurn::new(future, control.clone())),
+            control,
+            polled: false,
+        }
+    }
 }
 
 impl ControllableSession {

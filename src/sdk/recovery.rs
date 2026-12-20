@@ -132,6 +132,12 @@ impl LogicalTurn {
     }
 }
 
+enum RecoverableTurnInput {
+    User(UserContent),
+    Continue,
+    PendingJobFollowUp,
+}
+
 impl AgentSessionHandle {
     /// Send one user prompt, applying this handle's configured retry/failover policy.
     ///
@@ -287,9 +293,35 @@ impl AgentSessionHandle {
         on_event: impl Fn(AgentEvent) + Send + Sync + 'static,
         handoff_input: impl FnOnce(&mut crate::agent::Agent) + Send,
     ) -> Result<AssistantMessage> {
+        let turn_input = input.map_or(RecoverableTurnInput::Continue, RecoverableTurnInput::User);
+        self.run_recoverable_turn_inner(turn_input, abort_signal, on_event, handoff_input)
+            .await
+    }
+
+    pub(crate) async fn run_recoverable_job_follow_up(
+        &mut self,
+        abort_signal: AbortSignal,
+        on_event: impl Fn(AgentEvent) + Send + Sync + 'static,
+    ) -> Result<AssistantMessage> {
+        self.run_recoverable_turn_inner(
+            RecoverableTurnInput::PendingJobFollowUp,
+            abort_signal,
+            on_event,
+            |_| {},
+        )
+        .await
+    }
+
+    async fn run_recoverable_turn_inner(
+        &mut self,
+        input: RecoverableTurnInput,
+        abort_signal: AbortSignal,
+        on_event: impl Fn(AgentEvent) + Send + Sync + 'static,
+        handoff_input: impl FnOnce(&mut crate::agent::Agent) + Send,
+    ) -> Result<AssistantMessage> {
         ensure_not_aborted(&abort_signal)?;
         self.session.ensure_provider_reentry_allowed()?;
-        if let Some(UserContent::Blocks(blocks)) = &input
+        if let RecoverableTurnInput::User(UserContent::Blocks(blocks)) = &input
             && let Err(error) = AgentSession::validate_user_content_blocks(blocks)
         {
             // Rejected input consumes its one-shot keyword provenance just
@@ -322,7 +354,7 @@ impl AgentSessionHandle {
         let mut turn_system_prompt = self.session.agent.system_prompt().map(str::to_string);
         let prewalk_turn = self.session.begin_prewalk_turn();
         let first = match input {
-            Some(UserContent::Text(input)) => {
+            RecoverableTurnInput::User(UserContent::Text(input)) => {
                 self.session
                     .run_text_with_abort_capturing_prompt_and_handoff(
                         input,
@@ -333,7 +365,7 @@ impl AgentSessionHandle {
                     )
                     .await
             }
-            Some(UserContent::Blocks(content)) => {
+            RecoverableTurnInput::User(UserContent::Blocks(content)) => {
                 self.session
                     .run_with_content_with_abort_capturing_prompt_and_handoff(
                         content,
@@ -344,11 +376,20 @@ impl AgentSessionHandle {
                     )
                     .await
             }
-            None => {
+            RecoverableTurnInput::Continue => {
                 self.session
                     .run_continue_with_abort_and_system_prompt(
                         Some(abort_signal.clone()),
                         turn_system_prompt.as_deref(),
+                        move |event| forwarded(event),
+                    )
+                    .await
+            }
+            RecoverableTurnInput::PendingJobFollowUp => {
+                self.session
+                    .run_pending_job_follow_up_with_abort(
+                        None,
+                        Some(abort_signal.clone()),
                         move |event| forwarded(event),
                     )
                     .await

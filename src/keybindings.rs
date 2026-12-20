@@ -1642,7 +1642,10 @@ impl KeyBindings {
         );
 
         // Models & Thinking
-        m.insert(AppAction::SelectModel, vec![KeyBinding::ctrl("l")]);
+        m.insert(
+            AppAction::SelectModel,
+            vec![KeyBinding::alt("p"), KeyBinding::ctrl("l")],
+        );
         m.insert(AppAction::CycleModelForward, vec![KeyBinding::ctrl("p")]);
         m.insert(
             AppAction::CycleModelBackward,
@@ -1655,7 +1658,10 @@ impl KeyBindings {
 
         // Display
         m.insert(AppAction::ExpandTools, vec![KeyBinding::ctrl("o")]);
-        m.insert(AppAction::ToggleThinking, vec![KeyBinding::ctrl("t")]);
+        m.insert(
+            AppAction::ToggleThinking,
+            vec![KeyBinding::alt("t"), KeyBinding::ctrl("t")],
+        );
 
         // Message Queue
         m.insert(AppAction::FollowUp, vec![KeyBinding::alt("enter")]);

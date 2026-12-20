@@ -595,11 +595,11 @@ fn drain_agent_events(
 /// round-4). Returns the post-resume terminal size so the caller can feed a
 /// repaint.
 ///
-/// Mirrors exactly the features `ProgramConfig` enables by default —
-/// bracketed paste, SGR mouse, alternate screen (fullscreen only); kitty
-/// keyboard and focus reporting stay off, so no sequences are needed for
-/// them. Disabling a feature that was never enabled is ignored by the
-/// terminal, which keeps this robust against capability probing.
+/// Mirrors the terminal features `ProgramConfig` enables — bracketed paste,
+/// SGR mouse, alternate screen (fullscreen only), and Kitty keyboard protocol
+/// (`CSI > 15 u` / `CSI < u`) on terminals that support it. Disabling a feature
+/// that was never enabled is ignored by the terminal, which keeps this robust
+/// against capability probing.
 ///
 /// The stop itself is `raise(SIGTSTP)` with the signal at its default
 /// disposition: the whole process freezes inside this call and execution
@@ -636,15 +636,27 @@ fn suspend_terminal_with(
     }
 }
 
+fn kitty_keyboard_supported_in_env() -> bool {
+    let caps = ftui::core::terminal_capabilities::TerminalCapabilities::detect();
+    caps.kitty_keyboard && !caps.in_any_mux()
+}
+
 /// Hand the terminal back in shell-safe cooked state (suspend, external
 /// editor). Undone by [`reacquire_terminal`].
 fn release_terminal(alt_screen: bool) -> std::io::Result<()> {
+    let mut out = std::io::stdout();
     release_terminal_with(
-        &mut std::io::stdout(),
+        &mut out,
         alt_screen,
         crossterm::terminal::disable_raw_mode,
         console_input::suspend,
-    )
+    )?;
+    if kitty_keyboard_supported_in_env() {
+        use std::io::Write;
+        out.write_all(b"\x1b[<u")?;
+        out.flush()?;
+    }
+    Ok(())
 }
 
 fn release_terminal_with(
@@ -671,14 +683,21 @@ fn release_terminal_with(
 /// Take the terminal back after [`release_terminal`]; returns its size so the
 /// caller can feed a full repaint.
 fn reacquire_terminal(alt_screen: bool, mouse: bool) -> std::io::Result<(u16, u16)> {
-    reacquire_terminal_with(
-        &mut std::io::stdout(),
+    let mut out = std::io::stdout();
+    let size = reacquire_terminal_with(
+        &mut out,
         alt_screen,
         mouse,
         crossterm::terminal::enable_raw_mode,
         console_input::resume,
         crossterm::terminal::size,
-    )
+    )?;
+    if kitty_keyboard_supported_in_env() {
+        use std::io::Write;
+        out.write_all(b"\x1b[>15u")?;
+        out.flush()?;
+    }
+    Ok(size)
 }
 
 fn reacquire_terminal_with(
@@ -858,6 +877,7 @@ impl Subscription<PiFtuiMsg> for AgentEventSubscription {
 #[derive(Debug, Clone, Copy)]
 pub struct FtuiPalette {
     accent: ftui::PackedRgba,
+    ok: ftui::PackedRgba,
     muted: ftui::PackedRgba,
     error: ftui::PackedRgba,
     warning: ftui::PackedRgba,
@@ -867,6 +887,7 @@ impl Default for FtuiPalette {
     fn default() -> Self {
         Self {
             accent: ftui::PackedRgba::rgb(97, 175, 239),
+            ok: ftui::PackedRgba::rgb(152, 195, 121),
             muted: ftui::PackedRgba::rgb(130, 137, 151),
             error: ftui::PackedRgba::rgb(220, 80, 80),
             warning: ftui::PackedRgba::rgb(229, 192, 123),
@@ -884,6 +905,7 @@ impl FtuiPalette {
         };
         Self {
             accent: parse(&theme.colors.accent, fallback.accent),
+            ok: parse(&theme.colors.success, fallback.ok),
             muted: parse(&theme.colors.muted, fallback.muted),
             error: parse(&theme.colors.error, fallback.error),
             warning: parse(&theme.colors.warning, fallback.warning),
@@ -3050,7 +3072,7 @@ impl PiFtuiModel {
 
     fn new_input_editor() -> TextArea {
         TextArea::new()
-            .with_placeholder("Type a message (Enter to send, Alt+Enter for newline)")
+            .with_placeholder("Type a message (Enter to send, Shift+Enter for newline)")
             .with_focus(true)
             .with_soft_wrap(true)
     }
@@ -5699,6 +5721,28 @@ impl PiFtuiModel {
 
     /// Submit the editor content: echo into the transcript, hand it to the
     /// agent loop (when wired), clear the editor, resume tail follow.
+    /// Claude Code-style backslash continuation: a literal `\` immediately
+    /// before the cursor turns Enter into a newline instead of submitting.
+    fn editor_has_trailing_backslash(&self) -> bool {
+        use unicode_segmentation::UnicodeSegmentation;
+        if self
+            .input
+            .selection()
+            .is_some_and(|selection| !selection.is_empty())
+        {
+            return false;
+        }
+        let cursor = self.input.cursor();
+        let Some(prev) = cursor.grapheme.checked_sub(1) else {
+            return false;
+        };
+        let text = self.input.text();
+        let Some(line) = text.split('\n').nth(cursor.line) else {
+            return false;
+        };
+        line.graphemes(true).nth(prev) == Some("\\")
+    }
+
     fn submit_input(&mut self) {
         let was_login = self.login_pending.is_some();
         self.submit_owned_input();
@@ -8109,6 +8153,11 @@ impl PiFtuiModel {
                             self.submit_ask_answer();
                         } else if self.active_ext.is_some() {
                             self.submit_ext_answer();
+                        } else if self.editor_has_trailing_backslash() {
+                            self.input.delete_backward();
+                            self.input.insert_newline();
+                            self.maybe_trigger_autocomplete();
+                            return Cmd::none();
                         } else {
                             self.submit_input();
                             if self.pending_quit {
@@ -10015,21 +10064,41 @@ impl PiFtuiModel {
                 .as_ref()
                 .map_or_else(String::new, |todo| format!("todo {todo}"))
         };
-        // The powerline (OMP-ADOPT bd-cv653.9.4) fills the rest of the row:
-        // model, thinking, mode, path, VCS, context, cost.
+        // The powerline (OMP-ADOPT bd-cv653.9.4) fills the left side of the
+        // row (model, thinking, mode, path, VCS, cost) and a color-coded
+        // visual context gauge anchors on the right so context pressure stays
+        // visible even on narrow panes.
+        let row_width = usize::from(regions.status.width);
+        let status_used = if status_line.is_empty() {
+            0
+        } else {
+            display_width(&status_line) + 2
+        };
+        let remaining_width = row_width.saturating_sub(status_used);
+        let context_meter = self
+            .status_snapshot
+            .as_ref()
+            .and_then(|snapshot| {
+                let meter_budget = if remaining_width <= 32 {
+                    remaining_width
+                } else {
+                    (remaining_width / 2).max(32).min(remaining_width)
+                };
+                render_context_meter(snapshot, meter_budget)
+            });
+        let meter_reserved = context_meter
+            .as_ref()
+            .map_or(0, |meter| display_width(meter) + 2);
         let powerline = self
             .status_snapshot
             .as_ref()
             .map_or_else(String::new, |snapshot| {
-                let used = if status_line.is_empty() {
-                    0
+                let powerline_width = remaining_width.saturating_sub(meter_reserved);
+                if powerline_width == 0 {
+                    String::new()
                 } else {
-                    display_width(&status_line) + 2
-                };
-                render_powerline(
-                    snapshot,
-                    usize::from(regions.status.width).saturating_sub(used),
-                )
+                    render_powerline(snapshot, powerline_width)
+                }
             });
         if scope.is_some_and(|scope| {
             scope.is_sensitive(&status_line)
@@ -10048,23 +10117,44 @@ impl PiFtuiModel {
         }) {
             self.hide_web_region(regions.status);
         }
-        if !status_line.is_empty() || !powerline.is_empty() {
+        if !status_line.is_empty() || !powerline.is_empty() || context_meter.is_some() {
             let status_style = if self.state == AgentUiState::Working || self.busy.is_some() {
                 ftui::Style::new().fg(self.palette.warning)
             } else {
                 ftui::Style::new().dim().fg(self.palette.muted)
             };
             let mut spans = Vec::new();
+            let mut left_width = 0usize;
             if !status_line.is_empty() {
+                left_width = left_width.saturating_add(display_width(&status_line));
                 spans.push(ftui::text::Span::styled(status_line, status_style));
             }
             if !powerline.is_empty() {
                 if !spans.is_empty() {
+                    left_width = left_width.saturating_add(2);
                     spans.push(ftui::text::Span::raw(String::from("  ")));
                 }
+                left_width = left_width.saturating_add(display_width(&powerline));
                 spans.push(ftui::text::Span::styled(
                     powerline,
                     ftui::Style::new().fg(self.palette.accent),
+                ));
+            }
+            if let Some(meter) = context_meter {
+                let meter_width = display_width(&meter);
+                if !spans.is_empty() {
+                    let gap = row_width
+                        .saturating_sub(left_width.saturating_add(meter_width))
+                        .max(2);
+                    spans.push(ftui::text::Span::raw(" ".repeat(gap)));
+                }
+                let pct = self
+                    .status_snapshot
+                    .as_ref()
+                    .map_or(0, |snapshot| snapshot.context_pct);
+                spans.push(ftui::text::Span::styled(
+                    meter,
+                    context_meter_style(pct, self.palette),
                 ));
             }
             Paragraph::new(Text::from_lines([ftui::text::Line::from_spans(spans)]))
@@ -11511,6 +11601,108 @@ async fn run_controlled_turn_with_admission(
         initial_restore,
         stopped,
     }
+}
+
+/// Run an already-staged background-job completion notice as one controlled
+/// interactive turn, then drain any mid-turn user follow-ups accepted while
+/// that wake turn was running.
+async fn run_pending_job_follow_up_turn(
+    handle: &mut crate::sdk::AgentSessionHandle,
+    agent_tx: &Sender<PiMsg>,
+    turn_control: &TurnControlSlot,
+) {
+    let origin = match handle
+        .with_session(|session| {
+            (
+                session.header.id.clone(),
+                session.leaf_id().map(str::to_string),
+            )
+        })
+        .await
+    {
+        Ok(origin) => Some(origin),
+        Err(error) => {
+            report_turn_result(Err(error), agent_tx);
+            return;
+        }
+    };
+    // ubs:ignore Sender clone per turn — the event callback must own its sender
+    let tx = agent_tx.clone();
+    let progress =
+        tool_progress::Bridge::new(origin.as_ref().map(|(id, _)| id.clone()), move |msg| {
+            let _ = tx.send(msg);
+        });
+    let turn = handle.prompt_controlled_job_follow_up(progress.callback());
+    let control = turn.control();
+    {
+        let mut slot = turn_control
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.publish(control.clone());
+        if slot.current.is_some() {
+            slot.current_origin = origin.clone();
+        }
+    }
+    let result = turn.await;
+    drop(progress);
+    turn_control
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retire();
+    let pending = if control.has_yield_barrier() {
+        let same_branch = handle
+            .with_session(|session| {
+                origin.as_ref().is_some_and(|(id, leaf)| {
+                    session.header.id == *id
+                        && leaf.as_deref().is_none_or(|leaf| {
+                            session
+                                .entries_for_current_path()
+                                .iter()
+                                .any(|entry| entry.base().id.as_deref() == Some(leaf))
+                        })
+                })
+            })
+            .await
+            .unwrap_or(false);
+        if !same_branch {
+            control.invalidate_yield_barrier();
+        }
+        Vec::new()
+    } else {
+        control.take_pending()
+    };
+    let stopped = match &result {
+        Err(_) => true,
+        Ok(message) => {
+            matches!(
+                message.stop_reason,
+                crate::model::StopReason::Aborted | crate::model::StopReason::Error
+            ) || crate::agent::time_cap_marker(message).is_some()
+        }
+    };
+    report_turn_result(result, agent_tx);
+    let controlled = ControlledTurnResult {
+        origin,
+        pending,
+        initial_restore: None,
+        stopped,
+    };
+    finish_prompt_sequence(handle, controlled, agent_tx, turn_control, None).await;
+}
+
+/// Poll the current session's background-job completion queue while idle and
+/// wake the interactive agent when an owned notice is ready.
+async fn maybe_run_pending_job_follow_up(
+    handle: &mut crate::sdk::AgentSessionHandle,
+    login_active: bool,
+    agent_tx: &Sender<PiMsg>,
+    turn_control: &TurnControlSlot,
+) -> bool {
+    if login_active || !handle.session_mut().stage_pending_job_follow_up().await {
+        return false;
+    }
+    run_pending_job_follow_up_turn(handle, agent_tx, turn_control).await;
+    true
 }
 
 fn report_turn_result(
@@ -13569,6 +13761,8 @@ async fn send_status_snapshot(
             cwd: home_relative(cwd),
             vcs: crate::interactive::read_vcs_info(cwd),
             context_pct: context_percent(last_prompt, context_window),
+            context_used: last_prompt,
+            context_window,
             cost_usd: usage.cost.total,
             tokens: usage.input + usage.output,
             session_name,
@@ -13588,7 +13782,8 @@ async fn send_status_snapshot(
 }
 
 /// The powerline for the FTUI status row, fitted to `width` cells; segments
-/// drop by priority as the row narrows.
+/// drop by priority as the row narrows. `ContextPct` is omitted here because
+/// the FTUI status row renders a dedicated color-coded context bar instead.
 fn render_powerline(snapshot: &crate::interactive::FtuiStatusSnapshot, width: usize) -> String {
     let ctx = crate::status_line::StatusContext {
         model: &snapshot.model,
@@ -13604,10 +13799,100 @@ fn render_powerline(snapshot: &crate::interactive::FtuiStatusSnapshot, width: us
         session_name: &snapshot.session_name,
         timestamp_str: "",
     };
-    crate::status_line::PowerlineStatusLine::with_preset(
+    let mut line = crate::status_line::PowerlineStatusLine::with_preset(
         crate::status_line::StatusLinePreset::Default,
-    )
-    .render(&ctx, width)
+    );
+    line.segments
+        .retain(|segment| segment.id != crate::status_line::SegmentId::ContextPct);
+    line.render(&ctx, width)
+}
+
+/// Format a token count compactly for the context meter (`512`, `1.5k`, `84k`, `1.2M`).
+fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        let tenths = tokens.saturating_add(50_000) / 100_000;
+        if tenths.is_multiple_of(10) {
+            format!("{}M", tenths / 10)
+        } else {
+            format!("{}.{}M", tenths / 10, tenths % 10)
+        }
+    } else if tokens >= 10_000 {
+        format!("{}k", tokens.saturating_add(500) / 1_000)
+    } else if tokens >= 1_000 {
+        let tenths = tokens.saturating_add(50) / 100;
+        if tenths.is_multiple_of(10) {
+            format!("{}k", tenths / 10)
+        } else {
+            format!("{}.{}k", tenths / 10, tenths % 10)
+        }
+    } else {
+        tokens.to_string()
+    }
+}
+
+/// Render a Unicode block progress bar of `cells` display columns for `pct` (0..=100).
+fn render_context_bar(pct: u8, cells: usize) -> String {
+    let clamped = usize::from(pct.min(100));
+    let mut filled = (clamped.saturating_mul(cells).saturating_add(50)) / 100;
+    if pct > 0 && filled == 0 && cells > 0 {
+        filled = 1;
+    }
+    let filled = filled.min(cells);
+    format!("{}{}", "█".repeat(filled), "░".repeat(cells - filled))
+}
+
+/// Build the visual context gauge fitted to `max_width` display columns.
+/// Steps down smoothly from `ctx: 42% ████░░░░░░ 84k/200k` to `ctx: 42% ████░░░░░░`
+/// to `ctx: 42% ███░░░` to `ctx: 42%`.
+fn render_context_meter(
+    snapshot: &crate::interactive::FtuiStatusSnapshot,
+    max_width: usize,
+) -> Option<String> {
+    let pct = snapshot.context_pct.min(100);
+    let ratio = snapshot
+        .context_window
+        .filter(|window| *window > 0)
+        .map(|window| {
+            format!(
+                "{}/{}",
+                format_compact_tokens(snapshot.context_used),
+                format_compact_tokens(u64::from(window))
+            )
+        });
+    if let Some(ratio) = ratio {
+        let full = format!("ctx: {pct}% {} {ratio}", render_context_bar(pct, 10));
+        if display_width(&full) <= max_width {
+            return Some(full);
+        }
+        let compact_ratio = format!("ctx: {pct}% {} {ratio}", render_context_bar(pct, 6));
+        if display_width(&compact_ratio) <= max_width {
+            return Some(compact_ratio);
+        }
+    }
+    let wide = format!("ctx: {pct}% {}", render_context_bar(pct, 10));
+    if display_width(&wide) <= max_width {
+        return Some(wide);
+    }
+    let compact = format!("ctx: {pct}% {}", render_context_bar(pct, 6));
+    if display_width(&compact) <= max_width {
+        return Some(compact);
+    }
+    let minimal = format!("ctx: {pct}%");
+    (display_width(&minimal) <= max_width).then_some(minimal)
+}
+
+/// Color-code the context meter by pressure: green (<60%), amber (60–79%),
+/// red (80–84%), bold red (>=85%, autocompaction threshold).
+fn context_meter_style(pct: u8, palette: FtuiPalette) -> ftui::Style {
+    if pct >= 85 {
+        ftui::Style::new().bold().fg(palette.error)
+    } else if pct >= 80 {
+        ftui::Style::new().fg(palette.error)
+    } else if pct >= 60 {
+        ftui::Style::new().fg(palette.warning)
+    } else {
+        ftui::Style::new().fg(palette.ok)
+    }
 }
 
 /// `cwd` with the home directory shown as `~`.
@@ -16102,8 +16387,27 @@ pub fn run(
                                 }
                                 continue;
                             }
-                            asupersync::time::sleep(asupersync::time::wall_now(), SUBMIT_POLL)
+                            if login.is_none()
+                                && handle.session_mut().stage_pending_job_follow_up().await
+                            {
+                                if let Some(browser) = &driver_browser {
+                                    browser.set_busy(true);
+                                    browser_was_active = true;
+                                }
+                                if let Some(bridge) = &driver_web_bridge {
+                                    update_web_privacy(bridge, &handle);
+                                }
+                                Box::pin(run_pending_job_follow_up_turn(
+                                    &mut handle,
+                                    &agent_tx,
+                                    &driver_turn_control,
+                                ))
                                 .await;
+                                refresh_status = true;
+                            } else {
+                                asupersync::time::sleep(asupersync::time::wall_now(), SUBMIT_POLL)
+                                    .await;
+                            }
                         }
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
                     }
@@ -16267,14 +16571,19 @@ pub fn run(
         .start(false, inline, disable_mouse_capture);
     // Inline mode preserves shell scrollback (bead acceptance #2): the UI
     // anchors at the bottom, auto-sized to content within bounds; alt-screen
-    // remains the default.
-    let app = if inline {
-        ftui::App::inline_auto(model, INLINE_MIN_HEIGHT, INLINE_MAX_HEIGHT)
+    // remains the default. Request Kitty keyboard protocol so Shift+Enter and
+    // Ctrl+Enter arrive as distinct key events on supporting terminals
+    // (Ghostty, Kitty, WezTerm, Alacritty, iTerm2); ftui automatically keeps
+    // it off in unsupported or muxed terminals.
+    let mut program_config = if inline {
+        ftui::ProgramConfig::inline_auto(INLINE_MIN_HEIGHT, INLINE_MAX_HEIGHT)
     } else {
-        ftui::App::fullscreen(model)
+        ftui::ProgramConfig::fullscreen()
     }
     // Present every frame, however late (see `FRAME_BUDGET`).
-    .with_budget(frame_budget());
+    .with_budget(frame_budget())
+    .with_mouse_enabled(!disable_mouse_capture);
+    program_config.kitty_keyboard = true;
     // Divert tracing output away from the terminal while the TUI owns it
     // (bd-trkef); restored on drop.
     let log_guard = crate::tui::TuiLogRedirectGuard::begin();
@@ -16285,17 +16594,14 @@ pub fn run(
     // unrun app too. Retained cancellation authority stops admitted work and
     // seals late startup turns before the driver join on every exit path.
     let result = run_ftui_app(
-        app,
+        (model, program_config),
         !disable_mouse_capture,
         &terminal_failure,
         &turn_abort,
         &turn_control,
-        |app| {
-            if disable_mouse_capture {
-                app.run()
-            } else {
-                app.with_mouse().run()
-            }
+        |(model, config)| {
+            let mut program = ftui::Program::with_config(model, config)?;
+            program.run()
         },
     );
     drop(log_guard);
@@ -19540,6 +19846,41 @@ mod tests {
             assert_eq!(sim.model().transcript[0].text, "Hello world\n\nasd");
             assert!(sim.model().input.is_empty());
         }
+    }
+
+    #[test]
+    fn backslash_enter_inserts_newline_and_claude_shortcuts_route() {
+        let (_agent_tx, rx) = mpsc::channel();
+        let (submit_tx, submit_rx) = mpsc::channel();
+        let model = PiFtuiModel::new(rx).with_submit_channel(submit_tx);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        let _ = frame_with_cursor(sim.model(), 40, 12);
+
+        type_str(&mut sim, "line one\\");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert_eq!(sim.model().input.text(), "line one\n");
+        assert!(submit_rx.try_recv().is_err());
+
+        type_str(&mut sim, "line two");
+        sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+        assert_eq!(
+            submit_rx.try_recv().expect("multiline prompt submitted"),
+            UiCommand::Prompt(String::from("line one\nline two"))
+        );
+
+        let before_thinking = sim.model().show_thinking;
+        sim.inject_event(key(KeyCode::Char('t'), Modifiers::ALT));
+        assert_eq!(sim.model().show_thinking, !before_thinking);
+
+        sim.inject_event(key(KeyCode::Char('p'), Modifiers::ALT));
+        assert!(
+            sim.model()
+                .picker
+                .as_ref()
+                .is_some_and(|picker| picker.kind == PickerKind::Model)
+                || submit_rx.try_recv().is_ok()
+        );
     }
 
     #[test]
@@ -35021,6 +35362,95 @@ mod tests {
                 event,
                 PiMsg::AgentError(_) | PiMsg::RestorePendingInput { .. }
             )));
+        });
+    }
+
+    #[test]
+    fn idle_background_job_completion_wakes_interactive_session() {
+        use crate::model::{Message, UserContent};
+
+        let _jobs = crate::jobs::process_test_guard();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let provider = Arc::new(NativePromptProbe::default());
+            let mut handle = native_prompt_handle(Arc::clone(&provider));
+            let controls: TurnControlSlot = Arc::default();
+            let (tx, rx) = mpsc::channel();
+
+            // Idle poll with no queued job completion does nothing.
+            assert!(
+                !maybe_run_pending_job_follow_up(&mut handle, false, &tx, &controls).await
+            );
+            assert!(provider.calls.lock().unwrap().is_empty());
+            assert!(rx.try_recv().is_err());
+
+            // Enqueue an owned background completion notice for this session.
+            let owner_id = handle
+                .with_session(|session| session.header.id.clone())
+                .await
+                .unwrap();
+            let hub = handle
+                .session()
+                .agent
+                .shared_tools()
+                .snapshot()
+                .job_session_scope()
+                .agent_hub_for_session(&owner_id)
+                .unwrap();
+            let notice = "[background job job-test-wake settled: exited (exit 0)]";
+            crate::jobs::push_completion_notice_in_hub(&owner_id, notice, &hub).unwrap();
+
+            // Active /login defers the wake without consuming the notice.
+            assert!(
+                !maybe_run_pending_job_follow_up(&mut handle, true, &tx, &controls).await
+            );
+            assert!(provider.calls.lock().unwrap().is_empty());
+
+            // Idle poll wakes the interactive agent, runs one controlled turn,
+            // emits AgentStart and AgentDone, and persists the notice.
+            assert!(
+                maybe_run_pending_job_follow_up(&mut handle, false, &tx, &controls).await
+            );
+            let calls = provider.calls.lock().unwrap().clone();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                serde_json::to_value(&calls[0].content).unwrap(),
+                serde_json::to_value(UserContent::Text(notice.to_string())).unwrap()
+            );
+            assert!(controls.lock().unwrap().current.is_none());
+
+            let events: Vec<_> = rx.try_iter().collect();
+            assert!(events.iter().any(|event| matches!(event, PiMsg::AgentStart)));
+            assert!(events
+                .iter()
+                .any(|event| matches!(event, PiMsg::AgentDone { .. })));
+            assert!(!events.iter().any(|event| matches!(event, PiMsg::AgentError(_))));
+
+            let recorded = handle
+                .with_session(|session| {
+                    session
+                        .to_messages_for_current_path()
+                        .into_iter()
+                        .filter_map(|message| match message {
+                            Message::User(user) => Some(user.content),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(recorded).unwrap(),
+                serde_json::to_value(vec![UserContent::Text(notice.to_string())]).unwrap()
+            );
+
+            // A subsequent idle poll does not double-fire.
+            assert!(
+                !maybe_run_pending_job_follow_up(&mut handle, false, &tx, &controls).await
+            );
+            assert_eq!(provider.calls.lock().unwrap().len(), 1);
         });
     }
 

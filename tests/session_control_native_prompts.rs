@@ -440,3 +440,171 @@ fn controlled_content_does_not_bypass_text_only_model_filtering() {
     assert!(!wire.contains("image_url") && !wire.contains("YQ=="));
     assert!(wire.contains("text-only model") && wire.contains("trailing context"));
 }
+
+#[test]
+fn claude_keybindings_and_ftui_backslash_newline_work() {
+    use ftui::runtime::ProgramSimulator;
+    use ftui::{Event, KeyCode, KeyEvent, KeyEventKind, Modifiers};
+    use pi::interactive_ftui::{PiFtuiModel, UiCommand};
+    use pi::keybindings::{AppAction, KeyBinding, KeyBindings};
+    use std::sync::mpsc;
+
+    let bindings = KeyBindings::default();
+    assert_eq!(
+        bindings.lookup(&KeyBinding::shift("enter")),
+        Some(AppAction::NewLine)
+    );
+    assert_eq!(
+        bindings.lookup(&KeyBinding::ctrl("enter")),
+        Some(AppAction::NewLine)
+    );
+    assert_eq!(
+        bindings.lookup(&KeyBinding::alt("p")),
+        Some(AppAction::SelectModel)
+    );
+    assert_eq!(
+        bindings.lookup(&KeyBinding::alt("t")),
+        Some(AppAction::ToggleThinking)
+    );
+
+    let key = |code: KeyCode, modifiers: Modifiers| {
+        Event::Key(KeyEvent {
+            code,
+            modifiers,
+            kind: KeyEventKind::Press,
+        })
+    };
+    let (_agent_tx, rx) = mpsc::channel();
+    let (submit_tx, submit_rx) = mpsc::channel();
+    let model = PiFtuiModel::new(rx).with_submit_channel(submit_tx);
+    let mut sim = ProgramSimulator::new(model);
+    sim.init();
+    for ch in "first\\".chars() {
+        sim.inject_event(key(KeyCode::Char(ch), Modifiers::empty()));
+    }
+    sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+    assert!(submit_rx.try_recv().is_err());
+    for ch in "second".chars() {
+        sim.inject_event(key(KeyCode::Char(ch), Modifiers::empty()));
+    }
+    sim.inject_event(key(KeyCode::Enter, Modifiers::SHIFT));
+    assert!(submit_rx.try_recv().is_err());
+    for ch in "third".chars() {
+        sim.inject_event(key(KeyCode::Char(ch), Modifiers::empty()));
+    }
+    sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
+    assert_eq!(
+        submit_rx.try_recv().expect("multiline prompt submitted"),
+        UiCommand::Prompt(String::from("first\nsecond\nthird"))
+    );
+}
+
+#[test]
+fn idle_background_job_follow_up_runs_and_persists_without_user_prompt() {
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let peer = Peer::new(false);
+    let mut handle = peer.handle(temp.path(), false);
+    let notice = "[background job job-idle-wake settled: exited (exit 0)]";
+
+    runtime.block_on(async {
+        assert!(!handle.session_mut().stage_pending_job_follow_up().await);
+        let owner_id = handle
+            .with_session(|session| session.header.id.clone())
+            .await
+            .unwrap();
+        let hub = handle
+            .session()
+            .agent
+            .shared_tools()
+            .snapshot()
+            .job_session_scope()
+            .agent_hub_for_session(&owner_id)
+            .unwrap();
+        pi::jobs::push_completion_notice_in_hub(&owner_id, notice, &hub).unwrap();
+        assert!(handle.session_mut().stage_pending_job_follow_up().await);
+
+        let saw_start = Arc::new(AtomicBool::new(false));
+        let saw_end = Arc::new(AtomicBool::new(false));
+        let start_flag = Arc::clone(&saw_start);
+        let end_flag = Arc::clone(&saw_end);
+        let message = handle
+            .session_mut()
+            .run_pending_job_follow_up_with_abort(None, None, move |ev| match ev {
+                AgentEvent::AgentStart { .. } => start_flag.store(true, Ordering::SeqCst),
+                AgentEvent::AgentEnd { .. } => end_flag.store(true, Ordering::SeqCst),
+                _ => {}
+            })
+            .await
+            .unwrap();
+        assert_eq!(message.stop_reason, StopReason::Stop);
+        assert!(saw_start.load(Ordering::SeqCst));
+        assert!(saw_end.load(Ordering::SeqCst));
+        assert!(!handle.session_mut().stage_pending_job_follow_up().await);
+    });
+
+    let requests = peer.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].to_string().contains(notice));
+}
+
+#[test]
+fn ftui_status_bar_renders_visual_context_meter_with_token_ratio() {
+    use ftui::runtime::ProgramSimulator;
+    use pi::interactive::{FtuiStatusSnapshot, PiMsg};
+    use pi::interactive_ftui::{PiFtuiModel, PiFtuiMsg};
+    use std::sync::mpsc;
+
+    fn frame_text(buf: &ftui::Buffer, width: u16, height: u16) -> String {
+        let mut out = String::new();
+        for y in 0..height {
+            for x in 0..width {
+                if let Some(cell) = buf.get(x, y)
+                    && let Some(ch) = cell.content.as_char()
+                {
+                    out.push(ch);
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    let (_agent_tx, rx) = mpsc::channel();
+    let model = PiFtuiModel::new(rx);
+    let mut sim = ProgramSimulator::new(model);
+    sim.init();
+    sim.send(PiFtuiMsg::Agent(PiMsg::StatusSnapshot(
+        FtuiStatusSnapshot {
+            model: String::from("Claude Opus"),
+            mode: String::from("act"),
+            cwd: String::from("~/proj"),
+            vcs: Some(String::from("main")),
+            context_pct: 42,
+            context_used: 84_000,
+            context_window: Some(200_000),
+            ..FtuiStatusSnapshot::default()
+        },
+    )));
+    let wide = frame_text(sim.capture_frame(100, 8), 100, 8);
+    assert!(
+        wide.contains("ctx: 42% ████░░░░░░ 84k/200k"),
+        "expected full visual context bar in wide frame:\n{wide}"
+    );
+    assert_eq!(
+        wide.matches("ctx:").count(),
+        1,
+        "context meter should not duplicate powerline ctx segment:\n{wide}"
+    );
+
+    // Narrow 60-col split pane still shows the visual bar without dropping context.
+    let narrow = frame_text(sim.capture_frame(60, 8), 60, 8);
+    assert!(
+        narrow.contains("ctx: 42%"),
+        "expected context meter on narrow pane:\n{narrow}"
+    );
+    assert!(
+        narrow.contains('█') && narrow.contains('░'),
+        "expected visual bar blocks on narrow pane:\n{narrow}"
+    );
+}
