@@ -1033,6 +1033,7 @@ const OVERFLOW_PATTERNS: &[&str] = &[
     // "maximum context length is \\d+ tokens" handled by regex below
     // "exceeds the limit of \\d+" handled by regex below
     "exceeds the available context size",
+    "exceeds configured context limit",
     "greater than the context length",
     "context window exceeds limit",
     "exceeded model token limit",
