@@ -2137,6 +2137,7 @@ pub fn spawn_background(
         artifact_root,
         JobDelivery::Background,
         None,
+        &[],
     )
     .map(|(snapshot, _)| snapshot)
 }
@@ -2158,6 +2159,30 @@ pub async fn spawn_background_async(
     timeout_secs: Option<u64>,
     artifact_root: Option<&Path>,
 ) -> Result<JobSnapshot> {
+    spawn_background_async_with_env(
+        owner_session_id,
+        cwd,
+        shell_path,
+        command_prefix,
+        command,
+        timeout_secs,
+        artifact_root,
+        &[],
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn spawn_background_async_with_env(
+    owner_session_id: &str,
+    cwd: &Path,
+    shell_path: Option<&str>,
+    command_prefix: Option<&str>,
+    command: &str,
+    timeout_secs: Option<u64>,
+    artifact_root: Option<&Path>,
+    extra_env: &[(String, String)],
+) -> Result<JobSnapshot> {
     let (job, attempt) = spawn_managed_async(
         owner_session_id,
         cwd,
@@ -2167,6 +2192,7 @@ pub async fn spawn_background_async(
         timeout_secs,
         artifact_root,
         None,
+        extra_env,
     )
     .await?;
     job.publish_background(attempt.generation())
@@ -2392,6 +2418,32 @@ pub(crate) async fn spawn_foreground(
     artifact_root: Option<&Path>,
     shell_state: Option<&crate::tools::bash_session::ShellTransaction>,
 ) -> Result<ForegroundJob> {
+    spawn_foreground_with_env(
+        owner_session_id,
+        cwd,
+        shell_path,
+        command_prefix,
+        command,
+        timeout_secs,
+        artifact_root,
+        shell_state,
+        &[],
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn spawn_foreground_with_env(
+    owner_session_id: &str,
+    cwd: &Path,
+    shell_path: Option<&str>,
+    command_prefix: Option<&str>,
+    command: &str,
+    timeout_secs: Option<u64>,
+    artifact_root: Option<&Path>,
+    shell_state: Option<&crate::tools::bash_session::ShellTransaction>,
+    extra_env: &[(String, String)],
+) -> Result<ForegroundJob> {
     spawn_managed_async(
         owner_session_id,
         cwd,
@@ -2403,6 +2455,7 @@ pub(crate) async fn spawn_foreground(
         Some(timeout_secs.unwrap_or(crate::tools::DEFAULT_BASH_TIMEOUT_SECS)),
         artifact_root,
         shell_state,
+        extra_env,
     )
     .await
     .map(|(job, _)| job)
@@ -2457,6 +2510,7 @@ async fn spawn_managed_async(
     timeout_secs: Option<u64>,
     artifact_root: Option<&Path>,
     shell_state: Option<&crate::tools::bash_session::ShellTransaction>,
+    extra_env: &[(String, String)],
 ) -> Result<(ForegroundJob, Arc<SessionSpawnAttempt>)> {
     let admission = ShellJobAdmission::new(owner_session_id)?;
     let owner = admission.owner.clone();
@@ -2468,6 +2522,7 @@ async fn spawn_managed_async(
     let command = command.to_owned();
     let artifact_root = artifact_root.map(Path::to_path_buf);
     let shell_state = shell_state.cloned();
+    let extra_env = extra_env.to_vec();
     let (sender, mut receiver) = asupersync::channel::oneshot::channel();
     // spawn_blocking may execute inline in an owner without a blocking pool.
     // Admission requires a real worker: neither a filesystem lock nor the
@@ -2486,6 +2541,7 @@ async fn spawn_managed_async(
                 artifact_root.as_deref(),
                 JobDelivery::Foreground,
                 shell_state.as_ref(),
+                &extra_env,
             )
             .map(|(_, handle)| ForegroundJob {
                 handle,
@@ -2552,6 +2608,7 @@ fn spawn_managed(
     artifact_root: Option<&Path>,
     delivery: JobDelivery,
     shell_state: Option<&crate::tools::bash_session::ShellTransaction>,
+    extra_env: &[(String, String)],
 ) -> Result<(JobSnapshot, JobWaitHandle)> {
     let ShellJobAdmission {
         owner,
@@ -2635,6 +2692,9 @@ fn spawn_managed(
         cmd.env(key, value);
     }
     cmd.envs(crate::bash_mediation::NON_INTERACTIVE_ENV.iter().copied());
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
     crate::tools::isolate_command_process_group(&mut cmd);
 
     let artifact_dir = artifact_root.map_or_else(
