@@ -838,6 +838,13 @@ impl OpenAIProvider {
             if !matches!(message, Message::ToolResult(_)) {
                 append_tool_result_attachments(&mut messages, &mut tool_images);
             }
+            if matches!(
+                message,
+                Message::Assistant(assistant)
+                    if matches!(assistant.stop_reason, StopReason::Error | StopReason::Aborted)
+            ) {
+                continue;
+            }
             let mut converted =
                 convert_message_to_openai(message, &mut tool_images, self.audio_input);
             if replay_reasoning && let Message::Assistant(assistant) = message {
@@ -2854,19 +2861,23 @@ fn convert_message_to_openai<'a>(
                 .collect::<Vec<_>>()
                 .join("\n\n");
 
-            // Collect tool calls
+            // Collect valid object-argument tool calls only; errored/unfinalized
+            // calls have `Value::Null` arguments which serialize to `"null"` and
+            // are rejected by OpenAI-compatible servers.
             let tool_calls: Vec<OpenAIToolCallRef<'_>> = assistant
                 .content
                 .iter()
                 .filter_map(|b| match b {
-                    ContentBlock::ToolCall(tc) => Some(OpenAIToolCallRef {
-                        id: &tc.id,
-                        r#type: "function",
-                        function: OpenAIFunctionRef {
-                            name: &tc.name,
-                            arguments: tc.arguments.to_string(),
-                        },
-                    }),
+                    ContentBlock::ToolCall(tc) if tc.arguments.is_object() => {
+                        Some(OpenAIToolCallRef {
+                            id: &tc.id,
+                            r#type: "function",
+                            function: OpenAIFunctionRef {
+                                name: &tc.name,
+                                arguments: tc.arguments.to_string(),
+                            },
+                        })
+                    }
                     _ => None,
                 })
                 .collect();
