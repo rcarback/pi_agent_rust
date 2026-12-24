@@ -916,6 +916,15 @@ credentials when dispatching a request.
 - `bash.auto_background.threshold_ms` (integer): Foreground wait before
   promotion, in milliseconds. Default `60000`; values above `600000` are
   clamped. `0` promotes immediately. Alias: `thresholdMs`.
+- `bash.curl_cache.enabled` (bool): Cache idempotent `curl` GET responses to
+  session files on Unix under `Config::global_dir()/tool-output-artifacts/curl-cache/`.
+  Default `true` in configured Pi sessions. Alias for the object: `curlCache`.
+- `bash.curl_cache.block_repeats` (bool): Block later `bash` calls that re-curl
+  a cached URL and return the local path instead. Default `true`. Alias: `blockRepeats`.
+- `bash.curl_cache.max_file_bytes` (integer): Maximum cached response size in
+  bytes. Default `10485760` (10 MiB). Alias: `maxFileBytes`.
+- `bash.curl_cache.max_session_bytes` (integer): Maximum total cached bytes per
+  session. Default `67108864` (64 MiB). Alias: `maxSessionBytes`.
 
 ```json
 {
@@ -926,6 +935,12 @@ credentials when dispatching a request.
     "autoBackground": {
       "enabled": true,
       "thresholdMs": 60000
+    },
+    "curlCache": {
+      "enabled": true,
+      "blockRepeats": true,
+      "maxFileBytes": 10485760,
+      "maxSessionBytes": 67108864
     }
   }
 }
