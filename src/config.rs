@@ -972,6 +972,67 @@ pub struct BashSettings {
     /// Promote long-running non-PTY calls without restarting the command.
     #[serde(alias = "autoBackground")]
     pub auto_background: Option<BashAutoBackgroundSettings>,
+    /// Session-scoped download cache and repeat guard for idempotent `curl` GET calls.
+    #[serde(alias = "curlCache")]
+    pub curl_cache: Option<BashCurlCacheSettings>,
+}
+
+/// Session-scoped download cache and repeat guard policy for `bash` `curl` calls.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BashCurlCacheSettings {
+    /// Enabled by default on `ToolRegistry` sessions.
+    pub enabled: Option<bool>,
+    /// Block later `bash` calls that re-curl an already cached URL (default true).
+    #[serde(alias = "blockRepeats")]
+    pub block_repeats: Option<bool>,
+    /// Maximum cached response size in bytes (default 10 MiB).
+    #[serde(alias = "maxFileBytes")]
+    pub max_file_bytes: Option<u64>,
+    /// Maximum total cached bytes per session (default 64 MiB).
+    #[serde(alias = "maxSessionBytes")]
+    pub max_session_bytes: Option<u64>,
+}
+
+/// Effective `bash.curlCache` settings with defaults applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedBashCurlCacheSettings {
+    pub enabled: bool,
+    pub block_repeats: bool,
+    pub max_file_bytes: u64,
+    pub max_session_bytes: u64,
+}
+
+impl Default for ResolvedBashCurlCacheSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            block_repeats: true,
+            max_file_bytes: 10 * 1024 * 1024,
+            max_session_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+impl BashCurlCacheSettings {
+    /// Resolve optional settings against defaults.
+    #[must_use]
+    pub fn resolve(settings: Option<&Self>) -> ResolvedBashCurlCacheSettings {
+        let defaults = ResolvedBashCurlCacheSettings::default();
+        let Some(settings) = settings else {
+            return defaults;
+        };
+        ResolvedBashCurlCacheSettings {
+            enabled: settings.enabled.unwrap_or(defaults.enabled),
+            block_repeats: settings.block_repeats.unwrap_or(defaults.block_repeats),
+            max_file_bytes: settings
+                .max_file_bytes
+                .map_or(defaults.max_file_bytes, |value| value.max(1)),
+            max_session_bytes: settings
+                .max_session_bytes
+                .map_or(defaults.max_session_bytes, |value| value.max(1)),
+        }
+    }
 }
 
 /// Foreground waiting policy for managed bash commands.
@@ -2855,6 +2916,7 @@ fn merge_bash(base: Option<BashSettings>, other: Option<BashSettings>) -> Option
                 base.auto_background,
                 other.auto_background,
             ),
+            curl_cache: merge_bash_curl_cache(base.curl_cache, other.curl_cache),
         }),
         (None, Some(other)) => Some(other),
         (Some(base), None) => Some(base),
@@ -2870,6 +2932,23 @@ fn merge_bash_auto_background(
         (Some(base), Some(other)) => Some(BashAutoBackgroundSettings {
             enabled: other.enabled.or(base.enabled),
             threshold_ms: other.threshold_ms.or(base.threshold_ms),
+        }),
+        (None, Some(other)) => Some(other),
+        (Some(base), None) => Some(base),
+        (None, None) => None,
+    }
+}
+
+fn merge_bash_curl_cache(
+    base: Option<BashCurlCacheSettings>,
+    other: Option<BashCurlCacheSettings>,
+) -> Option<BashCurlCacheSettings> {
+    match (base, other) {
+        (Some(base), Some(other)) => Some(BashCurlCacheSettings {
+            enabled: other.enabled.or(base.enabled),
+            block_repeats: other.block_repeats.or(base.block_repeats),
+            max_file_bytes: other.max_file_bytes.or(base.max_file_bytes),
+            max_session_bytes: other.max_session_bytes.or(base.max_session_bytes),
         }),
         (None, Some(other)) => Some(other),
         (Some(base), None) => Some(base),
