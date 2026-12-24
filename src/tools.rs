@@ -37,6 +37,7 @@ use uuid::Uuid;
 pub(crate) mod bash_session;
 mod client_files;
 mod client_terminals;
+pub mod curl_cache;
 mod grep_context;
 mod interim_response;
 mod structured_json;
