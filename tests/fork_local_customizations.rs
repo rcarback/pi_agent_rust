@@ -4149,3 +4149,111 @@ fn openai_stream_surfaces_midstream_error_frame_on_eof_without_done() {
         "staged tool calls must be withheld after a mid-stream error"
     );
 }
+
+#[test]
+fn openai_build_request_skips_errored_and_aborted_assistant_messages_and_non_object_tool_calls() {
+    use pi::model::{
+        AssistantMessage, ContentBlock, Message, StopReason, TextContent, ToolCall, Usage,
+        UserContent, UserMessage,
+    };
+    use pi::provider::{Context, StreamOptions};
+    use pi::providers::openai::OpenAIProvider;
+
+    let provider = OpenAIProvider::new("qwen4-35b-a3b").with_provider_name("qwen4-local");
+    let make_assistant = |stop_reason: StopReason, content: Vec<ContentBlock>| {
+        Message::assistant(AssistantMessage {
+            content,
+            api: "openai-completions".to_string(),
+            provider: "qwen4-local".to_string(),
+            model: "qwen4-35b-a3b".to_string(),
+            usage: Usage::default(),
+            stop_reason,
+            error_message: (stop_reason == StopReason::Error)
+                .then(|| "API error: Invalid OpenAI tool call".to_string()),
+            timestamp: 2,
+            stop_details: None,
+        })
+    };
+
+    let context = Context::owned(
+        None,
+        vec![
+            Message::User(UserMessage {
+                content: UserContent::Text("first".to_string()),
+                timestamp: 1,
+            }),
+            make_assistant(
+                StopReason::Error,
+                vec![
+                    ContentBlock::Text(TextContent::new("partial before error")),
+                    ContentBlock::ToolCall(ToolCall {
+                        id: "call_err".to_string(),
+                        name: "bash".to_string(),
+                        arguments: serde_json::Value::Null,
+                        thought_signature: None,
+                    }),
+                ],
+            ),
+            make_assistant(
+                StopReason::Aborted,
+                vec![
+                    ContentBlock::Text(TextContent::new("aborted turn")),
+                    ContentBlock::ToolCall(ToolCall {
+                        id: "call_abort".to_string(),
+                        name: "bash".to_string(),
+                        arguments: serde_json::json!({"command": "ls"}),
+                        thought_signature: None,
+                    }),
+                ],
+            ),
+            make_assistant(
+                StopReason::Stop,
+                vec![
+                    ContentBlock::Text(TextContent::new("good turn")),
+                    ContentBlock::ToolCall(ToolCall {
+                        id: "call_null".to_string(),
+                        name: "bash".to_string(),
+                        arguments: serde_json::Value::Null,
+                        thought_signature: None,
+                    }),
+                    ContentBlock::ToolCall(ToolCall {
+                        id: "call_ok".to_string(),
+                        name: "bash".to_string(),
+                        arguments: serde_json::json!({"command": "pwd"}),
+                        thought_signature: None,
+                    }),
+                ],
+            ),
+            Message::User(UserMessage {
+                content: UserContent::Text("continue".to_string()),
+                timestamp: 5,
+            }),
+        ],
+        Vec::new(),
+    );
+
+    let body = serde_json::to_value(provider.build_request(&context, &StreamOptions::default()))
+        .expect("serialize openai request");
+    let messages = body["messages"].as_array().expect("messages array");
+    assert_eq!(
+        messages.len(),
+        3,
+        "Error and Aborted assistant messages must not be replayed; got {messages:?}"
+    );
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[0]["content"], "first");
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[1]["content"], "good turn");
+    let tool_calls = messages[1]["tool_calls"]
+        .as_array()
+        .expect("valid tool_calls array");
+    assert_eq!(
+        tool_calls.len(),
+        1,
+        "non-object tool call arguments must be dropped; got {tool_calls:?}"
+    );
+    assert_eq!(tool_calls[0]["id"], "call_ok");
+    assert_eq!(tool_calls[0]["function"]["arguments"], r#"{"command":"pwd"}"#);
+    assert_eq!(messages[2]["role"], "user");
+    assert_eq!(messages[2]["content"], "continue");
+}
