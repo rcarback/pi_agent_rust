@@ -66,6 +66,38 @@ discarding a global threshold. The snake-case spellings `auto_background` and
 Set `"enabled": false` to keep omitted-`background` calls in the direct
 foreground runner. An explicit `"background": true` still starts a job.
 
+## Session curl download cache
+
+On Unix, configured `bash` sessions cache idempotent `curl` GET responses to
+private files under `Config::global_dir()/tool-output-artifacts/curl-cache/`.
+The first `curl` pipeline streams stdout normally and appends a
+`[Cached download: ...]` notice with the local path, byte count, and line
+count. Later `bash` calls targeting the same URL trigger `[CURL CACHE BLOCK]`
+with that local path so callers switch to `read`, `grep`, or `bash` on the
+cached file.
+
+Non-GET requests, custom headers, auth flags, cookies, `-o`/`-O`, `-N`/`--no-buffer`,
+non-2xx responses, and remote client terminals pass through without caching.
+Prefix a command with `PI_CURL_CACHE_BYPASS=1` to bypass the guard and cache
+for one call.
+
+```json
+{
+  "bash": {
+    "curlCache": {
+      "enabled": true,
+      "blockRepeats": true,
+      "maxFileBytes": 10485760,
+      "maxSessionBytes": 67108864
+    }
+  }
+}
+```
+
+Global and project settings merge field by field. Snake-case keys
+(`curl_cache`, `block_repeats`, `max_file_bytes`, `max_session_bytes`) are
+accepted alongside the camelCase forms.
+
 ## Ownership, completion, and cancellation
 
 The managed process starts once. The foreground tool call owns it until
