@@ -7,10 +7,11 @@
 //! stream the body to stdout. Subsequent `bash` calls targeting an already
 //! cached URL are blocked before spawn with the cached local path.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+#[cfg(unix)]
 use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
@@ -29,6 +30,7 @@ pub const ENV_BYPASS: &str = "PI_CURL_CACHE_BYPASS";
 pub const ENV_MAX_FILE_BYTES: &str = "PI_CURL_CACHE_MAX_FILE_BYTES";
 pub const ENV_MAX_SESSION_BYTES: &str = "PI_CURL_CACHE_MAX_SESSION_BYTES";
 
+#[cfg(unix)]
 const STALE_SESSION_AGE: Duration = Duration::from_hours(24);
 const MAX_SLUG_LEN: usize = 48;
 const FALLBACK_SLUG: &str = "response.body";
@@ -56,8 +58,10 @@ pub struct CurlCacheSession {
 
 #[derive(Default)]
 struct CurlCacheInner {
+    #[cfg(unix)]
     initialized_dirs: HashSet<PathBuf>,
     announced_keys: HashMap<PathBuf, HashSet<String>>,
+    #[cfg(unix)]
     real_curl: Option<Option<PathBuf>>,
 }
 
@@ -197,9 +201,12 @@ impl CurlCacheSession {
             return Vec::new();
         }
         let session_dir = self.session_dir(session_id);
+        #[cfg(unix)]
         if session_dir.is_dir() {
             touch_last_used(&session_dir);
         }
+        #[cfg(not(unix))]
+        let _ = session_dir;
         let mut hits = Vec::new();
         for url in urls {
             if let Some(entry) = self.lookup_url(session_id, &url) {
@@ -571,7 +578,6 @@ fn classify_curl_args(args: &[ShellWord]) -> Option<String> {
                     | "fail-with-body"
                     | "insecure"
                     | "compressed"
-                    | "no-buffer"
                     | "ipv4"
                     | "ipv6"
                     | "http1.1"
@@ -628,7 +634,7 @@ fn classify_curl_args(args: &[ShellWord]) -> Option<String> {
             let mut i = 0;
             while i < bytes.len() {
                 match bytes[i] {
-                    b's' | b'S' | b'L' | b'f' | b'k' | b'4' | b'6' | b'N' => {
+                    b's' | b'S' | b'L' | b'f' | b'k' | b'4' | b'6' => {
                         i += 1;
                     }
                     b'g' => {
@@ -699,6 +705,7 @@ fn split_shell_segments(
     let mut in_single = false;
     let mut in_double = false;
     let mut skip_redirect_target = false;
+    let mut pending_heredocs: VecDeque<(String, bool)> = VecDeque::new();
 
     let flush_word = |current_word: &mut String,
                       word_active: &mut bool,
@@ -841,6 +848,11 @@ fn split_shell_segments(
             if ch == '\n' {
                 skip_redirect_target = false;
                 flush_segment(&mut current_segment, &mut segments);
+                i += 1;
+                while let Some((delimiter, strip_tabs)) = pending_heredocs.pop_front() {
+                    i = skip_heredoc_body(&chars, i, &delimiter, strip_tabs);
+                }
+                continue;
             }
             i += 1;
             continue;
@@ -879,6 +891,26 @@ fn split_shell_segments(
                     &mut current_segment,
                 );
             }
+            // Handle heredocs (`<<` / `<<-`), distinguishing here-strings (`<<<`).
+            if ch == '<' && i + 1 < chars.len() && chars[i + 1] == '<' {
+                if i + 2 < chars.len() && chars[i + 2] == '<' {
+                    i += 3;
+                    skip_redirect_target = true;
+                    continue;
+                }
+                i += 2;
+                let strip_tabs = if i < chars.len() && chars[i] == '-' {
+                    i += 1;
+                    true
+                } else {
+                    false
+                };
+                if let Some((delimiter, next_i)) = read_heredoc_delimiter(&chars, i) {
+                    pending_heredocs.push_back((delimiter, strip_tabs));
+                    i = next_i;
+                }
+                continue;
+            }
             // Advance past `>>`, `>&`, `<&`, `<>`, etc.
             i += 1;
             if i < chars.len() && matches!(chars[i], '>' | '<' | '&') {
@@ -913,6 +945,86 @@ fn split_shell_segments(
     );
     flush_segment(&mut current_segment, &mut segments);
     segments
+}
+
+fn read_heredoc_delimiter(chars: &[char], start: usize) -> Option<(String, usize)> {
+    let mut i = start;
+    while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+        i += 1;
+    }
+    let mut delimiter = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                delimiter.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+                i += 1;
+                continue;
+            }
+            if ch == '\\' && i + 1 < chars.len() {
+                delimiter.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            delimiter.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch.is_ascii_whitespace() || matches!(ch, '|' | '&' | ';' | '(' | ')' | '>' | '<') {
+            break;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '\\' if i + 1 < chars.len() => {
+                delimiter.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            _ => delimiter.push(ch),
+        }
+        i += 1;
+    }
+    (!delimiter.is_empty()).then_some((delimiter, i))
+}
+
+fn skip_heredoc_body(chars: &[char], start: usize, delimiter: &str, strip_tabs: bool) -> usize {
+    let mut i = start;
+    while i < chars.len() {
+        let line_start = i;
+        while i < chars.len() && chars[i] != '\n' {
+            i += 1;
+        }
+        let line_end = if i > line_start && chars[i - 1] == '\r' {
+            i - 1
+        } else {
+            i
+        };
+        if i < chars.len() && chars[i] == '\n' {
+            i += 1;
+        }
+        let line: String = chars[line_start..line_end].iter().collect();
+        let candidate = if strip_tabs {
+            line.trim_start_matches('\t')
+        } else {
+            line.as_str()
+        };
+        if candidate == delimiter {
+            return i;
+        }
+    }
+    chars.len()
 }
 
 fn extract_paren_substitution(chars: &[char], start: usize) -> Option<(String, usize)> {
@@ -1106,11 +1218,13 @@ fn init_session_dir(cache_root: &Path, session_dir: &Path) -> std::io::Result<()
     Ok(())
 }
 
+#[cfg(unix)]
 fn touch_last_used(session_dir: &Path) {
     let stamp = session_dir.join(".last_used");
     let _ = std::fs::write(stamp, b"1");
 }
 
+#[cfg(unix)]
 fn prune_stale_sessions(cache_root: &Path, keep_dir: &Path) {
     let now = SystemTime::now();
     let Ok(entries) = std::fs::read_dir(cache_root) else {
@@ -1186,7 +1300,7 @@ for arg in "$@"; do
             globoff=1
             continue
             ;;
-        --silent|--show-error|--location|--fail|--fail-with-body|--insecure|--compressed|--no-buffer|--ipv4|--ipv6|--http1.1|--http2)
+        --silent|--show-error|--location|--fail|--fail-with-body|--insecure|--compressed|--ipv4|--ipv6|--http1.1|--http2)
             continue
             ;;
         --request)
@@ -1213,7 +1327,7 @@ for arg in "$@"; do
                 ch="${rest%"${rest#?}"}"
                 rest="${rest#?}"
                 case "$ch" in
-                    s|S|L|f|k|4|6|N)
+                    s|S|L|f|k|4|6)
                         ;;
                     g)
                         globoff=1
@@ -1302,11 +1416,26 @@ if [ -f "$meta" ]; then
 fi
 
 mkdir -p "$cache_dir/files" "$cache_dir/index" 2>/dev/null || exec "$real_curl" "$@"
+max_file="${PI_CURL_CACHE_MAX_FILE_BYTES:-10485760}"
+max_session="${PI_CURL_CACHE_MAX_SESSION_BYTES:-67108864}"
 tmp="$cache_dir/files/.tmp-${key}-$$"
-status="$("$real_curl" "$@" -o "$tmp" -w '%{http_code}')"
+tmp_meta=""
+trap 'rm -f "$tmp" "$tmp_meta"' EXIT INT TERM
+
+status="$("$real_curl" --max-filesize "$max_file" -o "$tmp" -w '%{http_code}' "$@")"
 rc=$?
-if [ "$rc" -ne 0 ]; then
+if [ "$rc" -eq 63 ]; then
     rm -f "$tmp"
+    tmp=""
+    trap - EXIT INT TERM
+    exec "$real_curl" "$@"
+fi
+if [ "$rc" -ne 0 ]; then
+    if [ -s "$tmp" ]; then
+        cat "$tmp"
+    fi
+    rm -f "$tmp"
+    tmp=""
     exit "$rc"
 fi
 
@@ -1316,17 +1445,17 @@ case "$status" in
     *)
         cat "$tmp"
         rm -f "$tmp"
+        tmp=""
         exit 0
         ;;
 esac
 
 bytes="$(wc -c < "$tmp" | tr -d '[:space:]')"
-max_file="${PI_CURL_CACHE_MAX_FILE_BYTES:-10485760}"
-max_session="${PI_CURL_CACHE_MAX_SESSION_BYTES:-67108864}"
 
 if [ -z "$bytes" ] || [ "$bytes" -gt "$max_file" ]; then
     cat "$tmp"
     rm -f "$tmp"
+    tmp=""
     exit 0
 fi
 
@@ -1341,6 +1470,7 @@ done
 if [ $((session_bytes + bytes)) -gt "$max_session" ]; then
     cat "$tmp"
     rm -f "$tmp"
+    tmp=""
     exit 0
 fi
 
@@ -1372,10 +1502,12 @@ fi
 
 dest="$cache_dir/files/${key}-${slug}"
 mv -f "$tmp" "$dest"
+tmp=""
 tmp_meta="$cache_dir/index/.tmp-${key}-$$.meta"
 printf 'bytes=%s\nlines=%s\ncall_id=%s\npath=%s\nurl=%s\n' \
     "$bytes" "$lines" "${PI_CURL_CACHE_CALL_ID:-}" "$dest" "$url" > "$tmp_meta"
 mv -f "$tmp_meta" "$meta"
+tmp_meta=""
 cat "$dest"
 exit 0
 "#;

@@ -1,23 +1,33 @@
+#[cfg(unix)]
 use std::fmt::Write as _;
+#[cfg(unix)]
 use std::io::{Read as _, Write as _};
+#[cfg(unix)]
 use std::net::TcpListener;
 use std::path::Path;
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(unix)]
 use std::thread;
+#[cfg(unix)]
 use std::time::Duration;
 
-use pi::config::{
-    BashAutoBackgroundSettings, BashCurlCacheSettings, BashSettings, Config,
-    ResolvedBashCurlCacheSettings,
-};
+#[cfg(unix)]
+use pi::config::{BashAutoBackgroundSettings, BashSettings, ResolvedBashCurlCacheSettings};
+use pi::config::{BashCurlCacheSettings, Config};
+#[cfg(unix)]
 use pi::model::ContentBlock;
-use pi::tools::curl_cache::{
-    CurlCacheSession, extract_cacheable_curl_urls, prepend_path_dedup, sanitize_url_slug,
-};
+#[cfg(unix)]
+use pi::tools::curl_cache::CurlCacheSession;
+use pi::tools::curl_cache::{extract_cacheable_curl_urls, prepend_path_dedup, sanitize_url_slug};
+#[cfg(unix)]
 use pi::tools::{BashTool, ReadTool, Tool, ToolRegistry};
+#[cfg(unix)]
 use serde_json::json;
 
+#[cfg(unix)]
 struct TestHttpServer {
     port: u16,
     hits: Arc<AtomicUsize>,
@@ -25,6 +35,7 @@ struct TestHttpServer {
     handle: Option<thread::JoinHandle<()>>,
 }
 
+#[cfg(unix)]
 impl TestHttpServer {
     fn start(responder: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -90,6 +101,7 @@ impl TestHttpServer {
     }
 }
 
+#[cfg(unix)]
 impl Drop for TestHttpServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -163,10 +175,15 @@ fn command_scanner_extracts_cacheable_urls_and_skips_non_cacheable() {
         "curl -sLO https://example.com/A.sol",
         "curl -sI https://example.com/A.sol",
         "curl -si https://example.com/A.sol",
+        "curl -sN https://example.com/stream",
+        "curl --no-buffer https://example.com/stream",
         "curl -sL -w '%{http_code}' https://example.com/A.sol",
         "PI_CURL_CACHE_BYPASS=1 curl -sL https://example.com/A.sol",
         r#"curl -sL "$URL""#,
         "curl -sL 'https://example.com/[1-3].txt'",
+        "cat > fetch.sh <<'EOF'\ncurl -sL https://example.com/A.sol\nEOF\n",
+        "cat > fetch.sh <<-EOF\n\tcurl -sL https://example.com/A.sol\n\tEOF\n",
+        "git commit -m \"$(cat <<'EOF'\nsee curl -sL https://example.com/A.sol\nEOF\n)\"",
     ];
     for cmd in non_cacheable {
         assert!(
@@ -800,5 +817,114 @@ fn concurrent_and_background_downloads_isolate_notices_by_call_id() {
         );
         assert!(output_text(&fg_repeat).contains("[CURL CACHE BLOCK]"));
         assert_eq!(server.hits(), 3);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn review_fixes_double_dash_heredoc_streaming_and_fail_with_body() {
+    let server = TestHttpServer::start(|_method, target| match target {
+        "/dd.txt" => (200, "double-dash-ok\n".to_string()),
+        "/stream" => (200, "data: tick\n".to_string()),
+        "/err404" => (404, r#"{"error":"missing-body"}"#.to_string()),
+        _ => (200, "ok\n".to_string()),
+    });
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().to_path_buf();
+    let bash = BashTool::new(&workspace)
+        .with_mediation(Some(BashSettings {
+            persistent: Some(false),
+            auto_background: Some(BashAutoBackgroundSettings {
+                enabled: Some(false),
+                threshold_ms: None,
+            }),
+            ..Default::default()
+        }))
+        .with_curl_cache_root(
+            workspace.join(".cache-fixes"),
+            ResolvedBashCurlCacheSettings::default(),
+        );
+
+    let dd_url = server.url("/dd.txt");
+    let stream_url = server.url("/stream");
+    let err_url = server.url("/err404");
+
+    runtime().block_on(async {
+        // Finding 1: `curl -sL -- URL` succeeds, prints body, and caches.
+        let out_dd = bash
+            .execute(
+                "fix_dd_1",
+                json!({ "command": format!("curl -sL -- {dd_url}") }),
+                None,
+            )
+            .await
+            .expect("double dash call");
+        assert!(!out_dd.is_error, "double-dash failed: {}", output_text(&out_dd));
+        assert!(
+            output_text(&out_dd).contains("double-dash-ok"),
+            "missing body: {}",
+            output_text(&out_dd)
+        );
+        assert!(output_text(&out_dd).contains("[Cached download:"));
+        let hits_after_dd = server.hits();
+        assert_eq!(hits_after_dd, 1);
+
+        // Finding 3: heredoc containing the cached URL is NOT blocked.
+        let out_heredoc = bash
+            .execute(
+                "fix_heredoc",
+                json!({
+                    "command": format!("cat > fetch.sh <<'EOF'\ncurl -sL {dd_url}\nEOF\ncat fetch.sh")
+                }),
+                None,
+            )
+            .await
+            .expect("heredoc call");
+        assert!(
+            !out_heredoc.is_error,
+            "heredoc caused false block: {}",
+            output_text(&out_heredoc)
+        );
+        assert!(output_text(&out_heredoc).contains(&dd_url));
+        assert_eq!(server.hits(), 1);
+
+        // Finding 4: `-N` / `--no-buffer` passes through without caching or blocking.
+        let out_n1 = bash
+            .execute(
+                "fix_n1",
+                json!({ "command": format!("curl -sN {stream_url}") }),
+                None,
+            )
+            .await
+            .expect("stream 1");
+        assert!(!out_n1.is_error);
+        assert!(!output_text(&out_n1).contains("[Cached download:"));
+        let out_n2 = bash
+            .execute(
+                "fix_n2",
+                json!({ "command": format!("curl --no-buffer -s {stream_url}") }),
+                None,
+            )
+            .await
+            .expect("stream 2");
+        assert!(!out_n2.is_error);
+        assert_eq!(server.hits(), 3);
+
+        // Finding 8: `--fail-with-body` preserves error body on non-zero exit.
+        let out_fail = bash
+            .execute(
+                "fix_fail_body",
+                json!({ "command": format!("curl -sL --fail-with-body {err_url}") }),
+                None,
+            )
+            .await
+            .expect("fail-with-body call");
+        assert!(out_fail.is_error, "expected non-zero exit on 404 with --fail-with-body");
+        assert!(
+            output_text(&out_fail).contains("missing-body"),
+            "error body was discarded: {}",
+            output_text(&out_fail)
+        );
     });
 }
