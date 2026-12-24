@@ -140,10 +140,7 @@ fn command_scanner_extracts_cacheable_urls_and_skips_non_cacheable() {
         extract_cacheable_curl_urls(
             "curl -sL https://example.com/A.sol | grep x; curl -sL https://example.com/B.json | python3 -c pass"
         ),
-        vec![
-            "https://example.com/A.sol",
-            "https://example.com/B.json"
-        ]
+        vec!["https://example.com/A.sol", "https://example.com/B.json"]
     );
     assert_eq!(
         extract_cacheable_curl_urls("out=$(curl -sL -X GET https://example.com/Sub.sol)"),
@@ -181,7 +178,9 @@ fn command_scanner_extracts_cacheable_urls_and_skips_non_cacheable() {
 #[test]
 fn slug_sanitization_and_path_dedup() {
     assert_eq!(
-        sanitize_url_slug("https://raw.githubusercontent.com/org/repo/main/LockReleaseTokenPool.sol?raw=1#L10"),
+        sanitize_url_slug(
+            "https://raw.githubusercontent.com/org/repo/main/LockReleaseTokenPool.sol?raw=1#L10"
+        ),
         "LockReleaseTokenPool.sol"
     );
     assert_eq!(sanitize_url_slug("https://example.com/"), "response.body");
@@ -302,7 +301,10 @@ fn curl_wrapper_passes_through_errors_mutating_and_bypass() {
     let missing_url = server.url("/missing");
     let r404_1 = run(&format!("curl -sL {missing_url}"), "c1");
     assert!(r404_1.status.success());
-    assert_eq!(String::from_utf8_lossy(&r404_1.stdout), r#"{"status":"404"}"#);
+    assert_eq!(
+        String::from_utf8_lossy(&r404_1.stdout),
+        r#"{"status":"404"}"#
+    );
     assert!(session.lookup_url(Some("sess-2"), &missing_url).is_none());
     let hits_after_404_1 = server.hits();
     let _ = run(&format!("curl -sL {missing_url}"), "c2");
@@ -410,7 +412,10 @@ fn bash_tool_caches_first_curl_announces_path_and_blocks_repeat_with_readable_fi
             .expect("first bash call");
         assert!(!out1.is_error, "unexpected error: {}", output_text(&out1));
         let text1 = output_text(&out1);
-        assert!(text1.contains("59:  function _releaseOrMint("), "got: {text1}");
+        assert!(
+            text1.contains("59:  function _releaseOrMint("),
+            "got: {text1}"
+        );
         assert!(text1.contains("[Cached download:"), "got: {text1}");
         assert_eq!(server.hits(), 1);
 
@@ -726,7 +731,11 @@ fn concurrent_and_background_downloads_isolate_notices_by_call_id() {
             .as_ref()
             .and_then(|d| d["curlCache"]["downloaded"].as_array())
             .expect("downloaded array");
-        assert_eq!(downloaded.len(), 2, "expected both parallel downloads announced");
+        assert_eq!(
+            downloaded.len(),
+            2,
+            "expected both parallel downloads announced"
+        );
         assert_eq!(server.hits(), 2);
 
         // Explicit background job populates the cache for url3.
@@ -741,7 +750,11 @@ fn concurrent_and_background_downloads_isolate_notices_by_call_id() {
             )
             .await
             .expect("background start");
-        assert!(!bg_out.is_error, "bg start failed: {}", output_text(&bg_out));
+        assert!(
+            !bg_out.is_error,
+            "bg start failed: {}",
+            output_text(&bg_out)
+        );
 
         // Wait briefly for the background job to finish curling loopback.
         for _ in 0..100 {
@@ -775,7 +788,10 @@ fn concurrent_and_background_downloads_isolate_notices_by_call_id() {
             )
             .await
             .expect("fg repeat");
-        assert!(fg_repeat.is_error, "expected background-cached url3 to be blocked");
+        assert!(
+            fg_repeat.is_error,
+            "expected background-cached url3 to be blocked"
+        );
         assert!(output_text(&fg_repeat).contains("[CURL CACHE BLOCK]"));
         assert_eq!(server.hits(), 3);
     });

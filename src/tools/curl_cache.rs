@@ -29,7 +29,7 @@ pub const ENV_BYPASS: &str = "PI_CURL_CACHE_BYPASS";
 pub const ENV_MAX_FILE_BYTES: &str = "PI_CURL_CACHE_MAX_FILE_BYTES";
 pub const ENV_MAX_SESSION_BYTES: &str = "PI_CURL_CACHE_MAX_SESSION_BYTES";
 
-const STALE_SESSION_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const STALE_SESSION_AGE: Duration = Duration::from_hours(24);
 const MAX_SLUG_LEN: usize = 48;
 const FALLBACK_SLUG: &str = "response.body";
 
@@ -99,7 +99,11 @@ impl CurlCacheSession {
     /// Ensure the session directory and `bin/curl` wrapper exist on Unix,
     /// returning child environment overrides for a single `bash` invocation.
     #[must_use]
-    pub fn prepare_child_env(&self, session_id: Option<&str>, call_id: &str) -> Vec<(String, String)> {
+    pub fn prepare_child_env(
+        &self,
+        session_id: Option<&str>,
+        call_id: &str,
+    ) -> Vec<(String, String)> {
         if !self.settings.enabled {
             return Vec::new();
         }
@@ -118,7 +122,8 @@ impl CurlCacheSession {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if inner.real_curl.is_none() {
-                    let resolved = resolve_real_curl(&bin_dir, std::env::var("PATH").ok().as_deref());
+                    let resolved =
+                        resolve_real_curl(&bin_dir, std::env::var("PATH").ok().as_deref());
                     inner.real_curl = Some(resolved);
                 }
                 let Some(real_curl) = inner.real_curl.as_ref().and_then(Clone::clone) else {
@@ -179,7 +184,11 @@ impl CurlCacheSession {
     /// Inspect a bash command for cacheable `curl` invocations whose URLs are
     /// already cached on disk for this session.
     #[must_use]
-    pub fn find_cached_repeats(&self, session_id: Option<&str>, command: &str) -> Vec<CurlCacheEntry> {
+    pub fn find_cached_repeats(
+        &self,
+        session_id: Option<&str>,
+        command: &str,
+    ) -> Vec<CurlCacheEntry> {
         if !self.settings.enabled || !self.settings.block_repeats {
             return Vec::new();
         }
@@ -278,9 +287,7 @@ pub fn sanitize_url_slug(url: &str) -> String {
     let without_scheme = without_query
         .split_once("://")
         .map_or(without_query, |(_, rest)| rest);
-    let path_part = without_scheme
-        .split_once('/')
-        .map_or("", |(_, path)| path);
+    let path_part = without_scheme.split_once('/').map_or("", |(_, path)| path);
     let raw_segment = path_part
         .rsplit('/')
         .find(|segment| !segment.is_empty() && *segment != "." && *segment != "..")
@@ -677,7 +684,10 @@ fn classify_curl_args(args: &[ShellWord]) -> Option<String> {
     Some(raw.to_string())
 }
 
-fn split_shell_segments(input: &str, nested_substitutions: &mut Vec<String>) -> Vec<Vec<ShellWord>> {
+fn split_shell_segments(
+    input: &str,
+    nested_substitutions: &mut Vec<String>,
+) -> Vec<Vec<ShellWord>> {
     let mut segments: Vec<Vec<ShellWord>> = Vec::new();
     let mut current_segment: Vec<ShellWord> = Vec::new();
     let mut current_word = String::new();
@@ -711,7 +721,8 @@ fn split_shell_segments(input: &str, nested_substitutions: &mut Vec<String>) -> 
         }
     };
 
-    let flush_segment = |current_segment: &mut Vec<ShellWord>, segments: &mut Vec<Vec<ShellWord>>| {
+    let flush_segment = |current_segment: &mut Vec<ShellWord>,
+                         segments: &mut Vec<Vec<ShellWord>>| {
         if !current_segment.is_empty() {
             segments.push(std::mem::take(current_segment));
         }
@@ -742,13 +753,14 @@ fn split_shell_segments(input: &str, nested_substitutions: &mut Vec<String>) -> 
                 continue;
             }
             if ch == '$' {
-                if i + 1 < chars.len() && chars[i + 1] == '(' {
-                    if let Some((sub, next_i)) = extract_paren_substitution(&chars, i + 2) {
-                        nested_substitutions.push(sub);
-                        word_has_expansion = true;
-                        i = next_i;
-                        continue;
-                    }
+                if i + 1 < chars.len()
+                    && chars[i + 1] == '('
+                    && let Some((sub, next_i)) = extract_paren_substitution(&chars, i + 2)
+                {
+                    nested_substitutions.push(sub);
+                    word_has_expansion = true;
+                    i = next_i;
+                    continue;
                 }
                 word_has_expansion = true;
             } else if ch == '`' {
@@ -788,24 +800,26 @@ fn split_shell_segments(input: &str, nested_substitutions: &mut Vec<String>) -> 
             continue;
         }
 
-        if ch == '$' && i + 1 < chars.len() && chars[i + 1] == '(' {
-            if let Some((sub, next_i)) = extract_paren_substitution(&chars, i + 2) {
-                nested_substitutions.push(sub);
-                word_active = true;
-                word_has_expansion = true;
-                i = next_i;
-                continue;
-            }
+        if ch == '$'
+            && i + 1 < chars.len()
+            && chars[i + 1] == '('
+            && let Some((sub, next_i)) = extract_paren_substitution(&chars, i + 2)
+        {
+            nested_substitutions.push(sub);
+            word_active = true;
+            word_has_expansion = true;
+            i = next_i;
+            continue;
         }
 
-        if ch == '`' {
-            if let Some((sub, next_i)) = extract_backtick_substitution(&chars, i + 1) {
-                nested_substitutions.push(sub);
-                word_active = true;
-                word_has_expansion = true;
-                i = next_i;
-                continue;
-            }
+        if ch == '`'
+            && let Some((sub, next_i)) = extract_backtick_substitution(&chars, i + 1)
+        {
+            nested_substitutions.push(sub);
+            word_active = true;
+            word_has_expansion = true;
+            i = next_i;
+            continue;
         }
 
         if ch == '$' {
@@ -872,7 +886,10 @@ fn split_shell_segments(input: &str, nested_substitutions: &mut Vec<String>) -> 
                 i += 1;
                 // `>&2` or `2>&1` targets a file descriptor, not a separate word unless spaced.
                 if second == '&' {
-                    while i < chars.len() && !chars[i].is_ascii_whitespace() && !matches!(chars[i], '|' | '&' | ';' | '(' | ')') {
+                    while i < chars.len()
+                        && !chars[i].is_ascii_whitespace()
+                        && !matches!(chars[i], '|' | '&' | ';' | '(' | ')')
+                    {
                         i += 1;
                     }
                     continue;
@@ -994,14 +1011,14 @@ fn read_valid_meta_file(key: &str, meta_path: &Path) -> Option<CurlCacheEntry> {
             if !trimmed.is_empty() {
                 call_id = Some(trimmed.to_string());
             }
-        } else if let Some(value) = line.strip_prefix("path=") {
-            if !value.is_empty() {
-                path = Some(PathBuf::from(value));
-            }
-        } else if let Some(value) = line.strip_prefix("url=") {
-            if !value.is_empty() {
-                url = Some(value.to_string());
-            }
+        } else if let Some(value) = line.strip_prefix("path=")
+            && !value.is_empty()
+        {
+            path = Some(PathBuf::from(value));
+        } else if let Some(value) = line.strip_prefix("url=")
+            && !value.is_empty()
+        {
+            url = Some(value.to_string());
         }
     }
 
@@ -1033,7 +1050,8 @@ fn resolve_real_curl(skip_bin_dir: &Path, path_env: Option<&str>) -> Option<Path
         if dir_path == skip_bin_dir {
             continue;
         }
-        if let (Some(skip_canon), Ok(dir_canon)) = (&skip_canonical, std::fs::canonicalize(dir_path))
+        if let (Some(skip_canon), Ok(dir_canon)) =
+            (&skip_canonical, std::fs::canonicalize(dir_path))
             && &dir_canon == skip_canon
         {
             continue;
