@@ -6,10 +6,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use pi::config::{BashCurlCacheSettings, Config, ResolvedBashCurlCacheSettings};
+use pi::config::{
+    BashAutoBackgroundSettings, BashCurlCacheSettings, BashSettings, Config,
+    ResolvedBashCurlCacheSettings,
+};
+use pi::model::ContentBlock;
 use pi::tools::curl_cache::{
     CurlCacheSession, extract_cacheable_curl_urls, prepend_path_dedup, sanitize_url_slug,
 };
+use pi::tools::{BashTool, ReadTool, Tool, ToolRegistry};
+use serde_json::json;
 
 struct TestHttpServer {
     port: u16,
@@ -335,4 +341,442 @@ fn curl_wrapper_passes_through_errors_mutating_and_bypass() {
     assert!(rbig.status.success());
     assert_eq!(rbig.stdout.len(), 512);
     assert!(session.lookup_url(Some("sess-2"), &big_url).is_none());
+}
+
+#[cfg(unix)]
+fn output_text(output: &pi::tools::ToolOutput) -> String {
+    output
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(unix)]
+fn runtime() -> asupersync::runtime::Runtime {
+    asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .expect("build runtime")
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_tool_caches_first_curl_announces_path_and_blocks_repeat_with_readable_file() {
+    let mut contract = String::new();
+    for i in 1..=58 {
+        contract.push_str(&format!("// line {i}\n"));
+    }
+    contract.push_str("  function _releaseOrMint(\n");
+    contract.push_str("  function _lockOrBurn(\n");
+    let contract_body = contract.clone();
+
+    let server = TestHttpServer::start(move |_method, target| match target {
+        "/LockReleaseTokenPool.sol" => (200, contract_body.clone()),
+        "/other.json" => (200, r#"{"ok":true}"#.to_string()),
+        _ => (404, "not found".to_string()),
+    });
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().to_path_buf();
+    let cache_root = workspace.join(".cache");
+    let bash = BashTool::new(&workspace)
+        .with_mediation(Some(BashSettings {
+            persistent: Some(false),
+            auto_background: Some(BashAutoBackgroundSettings {
+                enabled: Some(false),
+                threshold_ms: None,
+            }),
+            ..Default::default()
+        }))
+        .with_curl_cache_root(cache_root, ResolvedBashCurlCacheSettings::default());
+    let read = ReadTool::new(&workspace);
+
+    let pool_url = server.url("/LockReleaseTokenPool.sol");
+    let other_url = server.url("/other.json");
+
+    let rt = runtime();
+    rt.block_on(async {
+        let out1 = bash
+            .execute(
+                "call_1",
+                json!({ "command": format!(r#"curl -sL {pool_url} | grep -n "_releaseOrMint""#) }),
+                None,
+            )
+            .await
+            .expect("first bash call");
+        assert!(!out1.is_error, "unexpected error: {}", output_text(&out1));
+        let text1 = output_text(&out1);
+        assert!(text1.contains("59:  function _releaseOrMint("), "got: {text1}");
+        assert!(text1.contains("[Cached download:"), "got: {text1}");
+        assert_eq!(server.hits(), 1);
+
+        let cached_path = out1
+            .details
+            .as_ref()
+            .and_then(|d| d["curlCache"]["downloaded"][0]["path"].as_str())
+            .expect("cached path in details")
+            .to_string();
+
+        // ReadTool reads the exact cached path without scope errors.
+        let read_out = read
+            .execute("call_read", json!({ "path": cached_path }), None)
+            .await
+            .expect("read cached path");
+        assert!(
+            !read_out.is_error,
+            "ReadTool rejected cached path: {}",
+            output_text(&read_out)
+        );
+        assert!(output_text(&read_out).contains("function _releaseOrMint("));
+
+        // Compound CCIP-style repeat is blocked before spawn; server hits stay 1.
+        let out2 = bash
+            .execute(
+                "call_2",
+                json!({
+                    "command": format!(
+                        r#"curl -sL {pool_url} | grep -n "_lockOrBurn"; curl -sL {other_url}"#
+                    )
+                }),
+                None,
+            )
+            .await
+            .expect("second bash call");
+        assert!(out2.is_error, "expected repeat curl to be blocked");
+        let text2 = output_text(&out2);
+        assert!(text2.contains("[CURL CACHE BLOCK]"), "got: {text2}");
+        assert!(text2.contains(&cached_path), "got: {text2}");
+        assert_eq!(
+            out2.details
+                .as_ref()
+                .and_then(|d| d["curlCache"]["blocked"].as_bool()),
+            Some(true)
+        );
+        assert_eq!(server.hits(), 1);
+
+        // Explicit bypass refetches cleanly.
+        let out3 = bash
+            .execute(
+                "call_3",
+                json!({
+                    "command": format!(
+                        r#"PI_CURL_CACHE_BYPASS=1 curl -sL {pool_url} | grep -n "_releaseOrMint""#
+                    )
+                }),
+                None,
+            )
+            .await
+            .expect("bypass bash call");
+        assert!(!out3.is_error, "bypass failed: {}", output_text(&out3));
+        assert_eq!(server.hits(), 2);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_tool_single_command_loop_hits_server_once_and_missing_file_redownloads() {
+    let server = TestHttpServer::start(|_, _| (200, "alpha\nbeta\n".to_string()));
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().to_path_buf();
+    let bash = BashTool::new(&workspace)
+        .with_mediation(Some(BashSettings {
+            persistent: Some(false),
+            auto_background: Some(BashAutoBackgroundSettings {
+                enabled: Some(false),
+                threshold_ms: None,
+            }),
+            ..Default::default()
+        }))
+        .with_curl_cache_root(
+            workspace.join(".cache"),
+            ResolvedBashCurlCacheSettings::default(),
+        );
+    let url = server.url("/data.txt");
+
+    runtime().block_on(async {
+        let out1 = bash
+            .execute(
+                "loop_1",
+                json!({ "command": format!("for i in 1 2; do curl -sL {url} | wc -l; done") }),
+                None,
+            )
+            .await
+            .expect("loop call");
+        assert!(!out1.is_error, "got: {}", output_text(&out1));
+        assert_eq!(server.hits(), 1);
+
+        let cached_path = out1
+            .details
+            .as_ref()
+            .and_then(|d| d["curlCache"]["downloaded"][0]["path"].as_str())
+            .expect("cached path")
+            .to_string();
+        std::fs::remove_file(&cached_path).expect("delete cached file");
+
+        // Missing file on disk does not block and redownloads cleanly.
+        let out2 = bash
+            .execute(
+                "loop_2",
+                json!({ "command": format!("curl -sL {url}") }),
+                None,
+            )
+            .await
+            .expect("redownload call");
+        assert!(!out2.is_error, "got: {}", output_text(&out2));
+        assert_eq!(server.hits(), 2);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_tool_config_toggles_and_bare_default() {
+    let server = TestHttpServer::start(|_, _| (200, "payload\n".to_string()));
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().to_path_buf();
+    let url = server.url("/toggle.txt");
+
+    runtime().block_on(async {
+        // Bare BashTool::new does not cache or block.
+        let bare = BashTool::new(&workspace).with_mediation(Some(BashSettings {
+            persistent: Some(false),
+            auto_background: Some(BashAutoBackgroundSettings {
+                enabled: Some(false),
+                threshold_ms: None,
+            }),
+            ..Default::default()
+        }));
+        let _ = bare
+            .execute("b1", json!({ "command": format!("curl -sL {url}") }), None)
+            .await
+            .expect("b1");
+        let _ = bare
+            .execute("b2", json!({ "command": format!("curl -sL {url}") }), None)
+            .await
+            .expect("b2");
+        assert_eq!(server.hits(), 2);
+
+        // ToolRegistry with bash.curlCache.enabled = false does not cache or block.
+        let disabled_cfg: Config = serde_json::from_str(
+            r#"{"bash": {"persistent": false, "autoBackground": {"enabled": false}, "curlCache": {"enabled": false}}}"#,
+        )
+        .expect("parse disabled config");
+        let registry = ToolRegistry::new(&["bash"], &workspace, Some(&disabled_cfg));
+        let reg_bash = registry.get("bash").expect("bash tool");
+        let _ = reg_bash
+            .execute("d1", json!({ "command": format!("curl -sL {url}") }), None)
+            .await
+            .expect("d1");
+        let _ = reg_bash
+            .execute("d2", json!({ "command": format!("curl -sL {url}") }), None)
+            .await
+            .expect("d2");
+        assert_eq!(server.hits(), 4);
+
+        // block_repeats = false serves repeat curls from cache without blocking.
+        let non_blocking = BashTool::new(&workspace)
+            .with_mediation(Some(BashSettings {
+                persistent: Some(false),
+                auto_background: Some(BashAutoBackgroundSettings {
+                    enabled: Some(false),
+                    threshold_ms: None,
+                }),
+                ..Default::default()
+            }))
+            .with_curl_cache_root(
+                workspace.join(".cache-nb"),
+                ResolvedBashCurlCacheSettings {
+                    enabled: true,
+                    block_repeats: false,
+                    ..ResolvedBashCurlCacheSettings::default()
+                },
+            );
+        let r1 = non_blocking
+            .execute("nb1", json!({ "command": format!("curl -sL {url}") }), None)
+            .await
+            .expect("nb1");
+        let r2 = non_blocking
+            .execute("nb2", json!({ "command": format!("curl -sL {url}") }), None)
+            .await
+            .expect("nb2");
+        assert!(!r1.is_error);
+        assert!(!r2.is_error);
+        assert_eq!(server.hits(), 5);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_tool_persistent_session_and_auto_background_preserve_cache_and_path() {
+    let server = TestHttpServer::start(|_, _| (200, "persistent-body\n".to_string()));
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().to_path_buf();
+    let bash = BashTool::new(&workspace)
+        .with_mediation(Some(BashSettings {
+            persistent: Some(true),
+            auto_background: Some(BashAutoBackgroundSettings {
+                enabled: Some(true),
+                threshold_ms: Some(5_000),
+            }),
+            ..Default::default()
+        }))
+        .with_curl_cache_root(
+            workspace.join(".cache-persist"),
+            ResolvedBashCurlCacheSettings::default(),
+        );
+    let url = server.url("/persist.txt");
+
+    runtime().block_on(async {
+        let out1 = bash
+            .execute(
+                "persist_1",
+                json!({ "command": format!("curl -sL {url}") }),
+                None,
+            )
+            .await
+            .expect("turn 1");
+        assert!(!out1.is_error, "turn 1 failed: {}", output_text(&out1));
+        assert!(
+            output_text(&out1).contains("[Cached download:"),
+            "expected notice on auto-background settled foreground call: {}",
+            output_text(&out1)
+        );
+        assert_eq!(server.hits(), 1);
+
+        let out2 = bash
+            .execute(
+                "persist_2",
+                json!({ "command": r#"printf 'PATH=%s\nCALL=%s\n' "$PATH" "$PI_CURL_CACHE_CALL_ID""# }),
+                None,
+            )
+            .await
+            .expect("turn 2");
+        assert!(!out2.is_error, "turn 2 failed: {}", output_text(&out2));
+        let text2 = output_text(&out2);
+        let path_line = text2
+            .lines()
+            .find_map(|l| l.strip_prefix("PATH="))
+            .expect("PATH line");
+        let cache_bins = path_line
+            .split(':')
+            .filter(|entry| entry.contains("curl-cache") && entry.ends_with("/bin"))
+            .count();
+        assert_eq!(cache_bins, 1, "expected deduplicated cache bin in PATH: {path_line}");
+        assert!(
+            text2.contains("CALL=persist_2"),
+            "expected fresh call id on turn 2, got: {text2}"
+        );
+
+        let out3 = bash
+            .execute(
+                "persist_3",
+                json!({ "command": format!("curl -sL {url}") }),
+                None,
+            )
+            .await
+            .expect("turn 3");
+        assert!(out3.is_error);
+        assert!(output_text(&out3).contains("[CURL CACHE BLOCK]"));
+        assert_eq!(server.hits(), 1);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_and_background_downloads_isolate_notices_by_call_id() {
+    let server = TestHttpServer::start(|_, target| (200, format!("body:{target}\n")));
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().to_path_buf();
+    let bash = BashTool::new(&workspace)
+        .with_mediation(Some(BashSettings {
+            persistent: Some(false),
+            auto_background: Some(BashAutoBackgroundSettings {
+                enabled: Some(false),
+                threshold_ms: None,
+            }),
+            ..Default::default()
+        }))
+        .with_curl_cache_root(
+            workspace.join(".cache-conc"),
+            ResolvedBashCurlCacheSettings::default(),
+        );
+    let url1 = server.url("/one.txt");
+    let url2 = server.url("/two.txt");
+    let url3 = server.url("/bg.txt");
+
+    runtime().block_on(async {
+        let out_conc = bash
+            .execute(
+                "conc_1",
+                json!({
+                    "command": format!(
+                        "curl -sL {url1} >/dev/null & curl -sL {url2} >/dev/null & wait"
+                    )
+                }),
+                None,
+            )
+            .await
+            .expect("concurrent call");
+        assert!(!out_conc.is_error, "got: {}", output_text(&out_conc));
+        let downloaded = out_conc
+            .details
+            .as_ref()
+            .and_then(|d| d["curlCache"]["downloaded"].as_array())
+            .expect("downloaded array");
+        assert_eq!(downloaded.len(), 2, "expected both parallel downloads announced");
+        assert_eq!(server.hits(), 2);
+
+        // Explicit background job populates the cache for url3.
+        let bg_out = bash
+            .execute(
+                "bg_1",
+                json!({
+                    "command": format!("curl -sL {url3} >/dev/null"),
+                    "background": true
+                }),
+                None,
+            )
+            .await
+            .expect("background start");
+        assert!(!bg_out.is_error, "bg start failed: {}", output_text(&bg_out));
+
+        // Wait briefly for the background job to finish curling loopback.
+        for _ in 0..100 {
+            if server.hits() >= 3 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(server.hits(), 3, "background job did not download url3");
+        // Wait briefly for atomic .meta rename after HTTP response.
+        thread::sleep(Duration::from_millis(100));
+
+        // Unrelated foreground call does NOT get a notice for the background download.
+        let fg_ok = bash
+            .execute("fg_ok", json!({ "command": "echo ok" }), None)
+            .await
+            .expect("fg ok");
+        assert!(!fg_ok.is_error);
+        assert!(
+            !output_text(&fg_ok).contains("[Cached download:"),
+            "unrelated foreground call should not announce background download: {}",
+            output_text(&fg_ok)
+        );
+
+        // Later foreground curl of url3 is blocked by the repeat guard.
+        let fg_repeat = bash
+            .execute(
+                "fg_repeat",
+                json!({ "command": format!("curl -sL {url3}") }),
+                None,
+            )
+            .await
+            .expect("fg repeat");
+        assert!(fg_repeat.is_error, "expected background-cached url3 to be blocked");
+        assert!(output_text(&fg_repeat).contains("[CURL CACHE BLOCK]"));
+        assert_eq!(server.hits(), 3);
+    });
 }
