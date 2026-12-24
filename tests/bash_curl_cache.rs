@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::path::Path;
@@ -191,7 +192,12 @@ fn slug_sanitization_and_path_dedup() {
     let long = format!("https://example.com/{}.sol", "a".repeat(80));
     let slug = sanitize_url_slug(&long);
     assert!(slug.len() <= 48, "slug too long: {slug}");
-    assert!(slug.ends_with(".sol"), "extension dropped: {slug}");
+    assert!(
+        Path::new(&slug)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("sol")),
+        "extension dropped: {slug}"
+    );
 
     let bin = Path::new("/tmp/pi-cache/bin");
     assert_eq!(
@@ -370,7 +376,7 @@ fn runtime() -> asupersync::runtime::Runtime {
 fn bash_tool_caches_first_curl_announces_path_and_blocks_repeat_with_readable_file() {
     let mut contract = String::new();
     for i in 1..=58 {
-        contract.push_str(&format!("// line {i}\n"));
+        let _ = writeln!(contract, "// line {i}");
     }
     contract.push_str("  function _releaseOrMint(\n");
     contract.push_str("  function _lockOrBurn(\n");
