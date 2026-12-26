@@ -1406,6 +1406,7 @@ impl PiApp {
             | PiMsg::ResourcesReloadedWithCatalog { .. }
             | PiMsg::LoginPending { .. }
             | PiMsg::StatusSnapshot(_)
+            | PiMsg::ContextUsageUpdated(_)
             | PiMsg::UserInputSubmitted { .. }
             | PiMsg::MessagePicker { .. } => {}
             #[cfg(feature = "ftui")]

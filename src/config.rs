@@ -512,8 +512,13 @@ pub struct CompactionSettings {
         skip_serializing_if = "Option::is_none"
     )]
     pub shake_target_headroom_percent: Option<f64>,
-    /// Opportunistic end-of-turn idle shake thresholds.
-    #[serde(alias = "idleShake", skip_serializing_if = "Option::is_none")]
+    /// End-of-turn idle compaction thresholds (and shake-vs-summary reclaim floors).
+    #[serde(
+        alias = "idleShake",
+        alias = "idleCompaction",
+        alias = "idle_compaction",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub idle_shake: Option<IdleShakeSettings>,
     /// Optional ordered automatic methods; absent keeps the legacy mode policy.
     #[serde(
