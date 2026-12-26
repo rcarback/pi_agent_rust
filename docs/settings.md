@@ -723,11 +723,11 @@ cut or rendering outside the configured method policy. Extension replacements
 remain supported for ordinary manual compaction and the legacy automatic
 policy without a method list.
 
-#### Smart shake, mid-loop checks, and idle shake
+#### Smart shake, mid-loop checks, and idle compaction
 
 When `compaction.method_order` is unset, automatic compaction defaults to
-`shake_first`, running a local shake without a model call and falling back to
-a model-written summary when the shake leaves context above the target budget.
+`shake_first`. It runs a local shake without a model call and falls back to a
+model-written summary when the shake leaves context above the target budget.
 
 Automatic compaction also runs at completed tool-round boundaries inside the
 agent loop so multi-step tool runs compact before reaching a provider context
@@ -736,16 +736,21 @@ limit.
 - `compaction.shake_target_headroom_percent` (alias
   `shakeTargetHeadroomPercent`): extra headroom percentage below the automatic
   trigger that a local shake must reach to count as enough. Default: `15.0`.
-- `compaction.idle_shake` (alias `idleShake`): settings for an opportunistic
-  local shake at the end of a completed turn when the agent waits for user
-  input.
+- `compaction.idle_shake` (aliases `idleShake`, `idleCompaction`,
+  `idle_compaction`): settings for idle-boundary compaction after a completed
+  turn when the agent waits for user input. Once context passes
+  `min_context_percent`, idle compaction runs a local shake if dropping bulky
+  tool outputs clears both local reclaim floors. Otherwise it runs normal
+  model-written compaction.
   - `enabled` (bool): default `true`.
   - `min_context_percent` (alias `minContextPercent`): lowest context fill
-    percentage required before an idle shake runs. Default: `45.0`.
-  - `min_reclaim_tokens` (alias `minReclaimTokens`): smallest estimated token
-    reduction required to install an idle shake. Default: `25000`.
+    percentage required before idle compaction runs. Default: `15.0`.
+  - `min_reclaim_tokens` (alias `minReclaimTokens`): smallest local token
+    reduction required to pick local shake instead of normal compaction.
+    Default: `25000`.
   - `min_reclaim_percent` (alias `minReclaimPercent`): smallest percentage of
-    current context that an idle shake must reclaim. Default: `20.0`.
+    local context that a shake must reclaim to beat normal compaction.
+    Default: `20.0`.
 
 ```json
 {
@@ -753,9 +758,9 @@ limit.
     "enabled": true,
     "thresholdPercent": 85,
     "shakeTargetHeadroomPercent": 15,
-    "idleShake": {
+    "idleCompaction": {
       "enabled": true,
-      "minContextPercent": 45,
+      "minContextPercent": 15,
       "minReclaimTokens": 25000,
       "minReclaimPercent": 20
     }

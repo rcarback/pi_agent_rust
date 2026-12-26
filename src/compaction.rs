@@ -213,12 +213,35 @@ impl Default for ResolvedIdleShakeSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            min_context_percent: 45.0,
+            min_context_percent: 15.0,
             min_reclaim_tokens: 25_000,
             min_reclaim_percent: 20.0,
         }
     }
 }
+
+/// Strategy selected by idle-boundary compaction once context exceeds
+/// `min_context_percent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleCompactionStrategy {
+    /// Significant droppable tool output: run deterministic zero-LLM shake.
+    Shake,
+    /// Context over threshold without significant tool bloat: run normal LLM compaction.
+    Summary,
+}
+
+/// Prepared idle-boundary compaction plan and selected strategy.
+#[derive(Debug, Clone)]
+pub struct IdleCompactionPlan {
+    pub preparation: CompactionPreparation,
+    pub strategy: IdleCompactionStrategy,
+}
+
+/// Minimum newly accumulated local tokens before idle-boundary compaction runs
+/// a normal LLM summary when there is no prior verbatim shake summary to
+/// compress. Prevents thrashing LLM summaries on 1-line turns when system
+/// prompt + `keep_recent_tokens` alone exceed `min_context_percent`.
+const MIN_IDLE_SUMMARY_SPAN_TOKENS: u64 = 4_000;
 
 #[derive(Debug, Clone)]
 pub struct ResolvedCompactionSettings {
@@ -2025,6 +2048,20 @@ pub(crate) const fn calculate_context_tokens(usage: &Usage) -> u64 {
     }
 }
 
+/// Measured context usage for UI display: `total_tokens` when present,
+/// otherwise `input + output + cache_read + cache_write`.
+pub(crate) const fn calculate_display_context_tokens(usage: &Usage) -> u64 {
+    if usage.total_tokens > 0 {
+        usage.total_tokens
+    } else {
+        usage
+            .input
+            .saturating_add(usage.output)
+            .saturating_add(usage.cache_read)
+            .saturating_add(usage.cache_write)
+    }
+}
+
 const fn get_assistant_usage(message: &SessionMessage) -> Option<&Usage> {
     let SessionMessage::Assistant { message } = message else {
         return None;
@@ -2051,6 +2088,14 @@ fn estimate_context_tokens(messages: &[SessionMessage]) -> ContextUsageEstimate 
 fn estimate_context_tokens_for_model(
     messages: &[SessionMessage],
     model: Option<(&str, &str)>,
+) -> ContextUsageEstimate {
+    estimate_context_tokens_for_model_with_usage(messages, model, calculate_context_tokens)
+}
+
+fn estimate_context_tokens_for_model_with_usage(
+    messages: &[SessionMessage],
+    model: Option<(&str, &str)>,
+    usage_counter: fn(&Usage) -> u64,
 ) -> ContextUsageEstimate {
     let table =
         model.map(|(provider, model_id)| crate::token_count::table_for_model(provider, model_id));
@@ -2095,7 +2140,7 @@ fn estimate_context_tokens_for_model(
         };
     };
 
-    let usage_tokens = calculate_context_tokens(usage);
+    let usage_tokens = usage_counter(usage);
 
     // Fall back to heuristic estimation if the provider didn't return usage metrics
     if usage_tokens == 0 {
@@ -3333,6 +3378,115 @@ fn counted_segment_tokens(
     estimate_context_tokens_for_model(&usage_messages, model).tokens
 }
 
+/// Authoritative live context token count for the active model over a durable
+/// session path. Respects the latest compaction boundary (ignoring stale
+/// pre-compaction assistant usage), skips errored/aborted/foreign-model turns,
+/// and adds local estimates for trailing messages.
+#[must_use]
+pub fn current_context_tokens_for_model<E: Borrow<SessionEntry>>(
+    path_entries: &[E],
+    provider_id: &str,
+    model_id: &str,
+) -> u64 {
+    if path_entries.is_empty() {
+        return 0;
+    }
+    let (prev_compaction_index, boundary_start) = compaction_boundary(path_entries);
+    let boundary_end = path_entries.len();
+    let usage_start = prev_compaction_index.map_or(0, |prev| prev.min(boundary_start));
+    let mut usage_messages = Vec::new();
+    for (idx, entry) in path_entries
+        .iter()
+        .enumerate()
+        .take(boundary_end)
+        .skip(usage_start)
+    {
+        let entry = entry.borrow();
+        if entry_is_compaction_boundary(entry) && Some(idx) != prev_compaction_index {
+            continue;
+        }
+        if let Some(msg) = message_from_entry(entry) {
+            usage_messages.push(msg);
+        }
+    }
+    estimate_context_tokens_for_model_with_usage(
+        &usage_messages,
+        Some((provider_id, model_id)),
+        calculate_display_context_tokens,
+    )
+    .tokens
+}
+
+fn message_is_compaction_summary(message: &Message) -> bool {
+    match message {
+        Message::User(user) => match &user.content {
+            UserContent::Text(text) => {
+                text.starts_with(crate::compaction_snap::COMPACTION_SUMMARY_PREFIX)
+            }
+            UserContent::Blocks(blocks) => blocks.iter().any(|block| match block {
+                ContentBlock::Text(text) => text
+                    .text
+                    .starts_with(crate::compaction_snap::COMPACTION_SUMMARY_PREFIX),
+                _ => false,
+            }),
+        },
+        _ => false,
+    }
+}
+
+/// Fallback live context token count for in-memory sessions with no durable
+/// `SessionEntry` path yet.
+#[must_use]
+pub fn current_context_tokens_for_messages(
+    messages: &[Message],
+    provider_id: &str,
+    model_id: &str,
+) -> u64 {
+    if messages.is_empty() {
+        return 0;
+    }
+    let table = crate::token_count::table_for_model(provider_id, model_id);
+    if messages.first().is_some_and(message_is_compaction_summary) {
+        return messages
+            .iter()
+            .map(|message| estimate_model_message_with_table(message, table))
+            .fold(0u64, u64::saturating_add);
+    }
+    let session_messages = messages
+        .iter()
+        .cloned()
+        .map(SessionMessage::from)
+        .collect::<Vec<_>>();
+    estimate_context_tokens_for_model_with_usage(
+        &session_messages,
+        Some((provider_id, model_id)),
+        calculate_display_context_tokens,
+    )
+    .tokens
+}
+
+fn local_segment_tokens(
+    path_entries: &[SessionEntry],
+    prev_compaction_index: Option<usize>,
+    boundary_start: usize,
+    boundary_end: usize,
+    table: crate::token_count::TokenTable,
+) -> u64 {
+    let usage_start = prev_compaction_index.map_or(0, |prev| prev.min(boundary_start));
+    path_entries
+        .iter()
+        .enumerate()
+        .take(boundary_end)
+        .skip(usage_start)
+        .filter(|(idx, entry)| {
+            !entry_is_compaction_boundary(entry) || Some(*idx) == prev_compaction_index
+        })
+        .filter_map(|(_, entry)| message_from_entry(entry))
+        .filter_map(|message| session_message_to_model(&message))
+        .map(|message| estimate_model_message_with_table(&message, table))
+        .fold(0u64, u64::saturating_add)
+}
+
 struct PreparationAssembly {
     boundary_start: usize,
     boundary_end: usize,
@@ -3510,19 +3664,22 @@ fn entry_has_image_or_media(entry: &SessionEntry) -> bool {
         .any(|block| matches!(block, ContentBlock::Image(_) | ContentBlock::Media(_)))
 }
 
-/// Prepare an opportunistic idle shake below the automatic trigger.
+/// Prepare an idle-boundary compaction plan once context exceeds
+/// `min_context_percent` (default 15%).
 ///
-/// The live segment must clear the idle context floor. A text user turn may
-/// split on a tool boundary. A user turn that carries an image or other media
-/// is kept whole. The shake must also reclaim both the token floor and the
-/// percentage floor, using the exact retained tail.
+/// Chooses [`IdleCompactionStrategy::Shake`] when dropping bulky tool outputs
+/// reclaims significant real local tokens (`>= min_reclaim_tokens` and
+/// `>= min_reclaim_percent` of the local segment), and chooses normal LLM
+/// [`IdleCompactionStrategy::Summary`] compaction otherwise (with a small
+/// uncompacted-span floor when no verbatim shake summary is present, so 1-line
+/// turns do not thrash LLM summaries).
 #[must_use]
-pub fn prepare_idle_shake_for_model(
+pub fn prepare_idle_compaction_for_model(
     path_entries: &[SessionEntry],
     settings: ResolvedCompactionSettings,
     provider_id: &str,
     model_id: &str,
-) -> Option<CompactionPreparation> {
+) -> Option<IdleCompactionPlan> {
     if !settings.enabled || !settings.idle_shake.enabled {
         return None;
     }
@@ -3586,19 +3743,56 @@ pub fn prepare_idle_shake_for_model(
             table: Some(table),
         },
     )?;
+    let before_local = local_segment_tokens(
+        path_entries,
+        prev_compaction_index,
+        boundary_start,
+        boundary_end,
+        table,
+    );
     let retained = preparation.retained_tokens?;
-    let summary_tokens =
-        crate::token_count::active_counter().count(&build_shake_summary(&preparation), table);
-    let projected = summary_tokens.saturating_add(retained);
-    let reclaimed = preparation.tokens_before.saturating_sub(projected);
+    let summary_message = SessionMessage::CompactionSummary {
+        summary: build_shake_summary(&preparation),
+        tokens_before: preparation.tokens_before,
+    };
+    let summary_tokens = session_message_to_model(&summary_message).map_or(0, |message| {
+        estimate_model_message_with_table(&message, table)
+    });
+    let projected_local = summary_tokens.saturating_add(retained);
+    let reclaimed = before_local.saturating_sub(projected_local);
     let percent_floor = percent_floor_tokens(
-        preparation.tokens_before,
+        before_local,
         preparation.settings.idle_shake.min_reclaim_percent,
     );
-    if reclaimed < preparation.settings.idle_shake.min_reclaim_tokens || reclaimed < percent_floor {
+    if reclaimed > 0
+        && reclaimed >= preparation.settings.idle_shake.min_reclaim_tokens
+        && reclaimed >= percent_floor
+    {
+        return Some(IdleCompactionPlan {
+            preparation,
+            strategy: IdleCompactionStrategy::Shake,
+        });
+    }
+
+    let new_span_local = preparation
+        .messages_to_summarize
+        .iter()
+        .chain(preparation.turn_prefix_messages.iter())
+        .filter_map(session_message_to_model)
+        .map(|message| estimate_model_message_with_table(&message, table))
+        .fold(0u64, u64::saturating_add);
+    let prev_is_shake = preparation
+        .previous_summary
+        .as_deref()
+        .is_some_and(starts_with_shake_checkpoint_header);
+    if !prev_is_shake && new_span_local < MIN_IDLE_SUMMARY_SPAN_TOKENS {
         return None;
     }
-    Some(preparation)
+
+    Some(IdleCompactionPlan {
+        preparation,
+        strategy: IdleCompactionStrategy::Summary,
+    })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -4402,26 +4596,37 @@ fn render_shake_tool_result(
     out.push_str(" dropped; re-run if needed]");
 }
 
+const SHAKE_CHECKPOINT_HEADING: &str = "## Context Checkpoint (shake)";
+const SHAKE_CHECKPOINT_HEADER: &str = "## Context Checkpoint (shake)\n\n\
+     Bulky tool results were dropped from this span; the conversation \
+     text below is retained with private values redacted. Re-run a tool if its full output is needed \
+     again.";
+
+fn starts_with_shake_checkpoint_header(summary: &str) -> bool {
+    summary
+        .strip_prefix(SHAKE_CHECKPOINT_HEADING)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('\n') || rest.starts_with("\r\n"))
+}
+
 /// Deterministic no-LLM "shake" summary: screened conversation text preserved,
 /// bulky tool-result payloads dropped to one-line stubs. Cheap and
 /// instant — the reclaim comes entirely from tool output bulk.
 #[must_use]
 pub fn build_shake_summary(preparation: &CompactionPreparation) -> String {
-    let mut out = String::from(
-        "## Context Checkpoint (shake)\n\n\
-         Bulky tool results were dropped from this span; the conversation \
-         text below is retained with private values redacted. Re-run a tool if its full output is needed \
-         again.",
-    );
-
-    if let Some(previous) = preparation
+    let mut out = match preparation
         .previous_summary
         .as_deref()
         .filter(|summary| !summary.trim().is_empty())
     {
-        out.push_str("\n\n## Previous Summary\n\n");
-        out.push_str(previous);
-    }
+        Some(previous) if starts_with_shake_checkpoint_header(previous) => String::from(previous),
+        Some(previous) => {
+            let mut out = String::from(SHAKE_CHECKPOINT_HEADER);
+            out.push_str("\n\n## Previous Summary\n\n");
+            out.push_str(previous);
+            out
+        }
+        None => String::from(SHAKE_CHECKPOINT_HEADER),
+    };
 
     let messages = preparation
         .messages_to_summarize

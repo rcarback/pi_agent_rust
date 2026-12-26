@@ -19,10 +19,11 @@ use pi::autocomplete::{
 };
 use pi::compaction::{
     AutoCompactionMethod, AutoCompactionMode, CompactionPreparation, CompactionPrivacy,
-    CompactionReader, CompactionRenderMode, FileOperations, ResolvedCompactionSettings,
-    ResolvedIdleShakeSettings, ShakeProjection, build_shake_summary, compact_auto,
-    compaction_preparation_from_value, compaction_preparation_to_value,
-    prepare_idle_shake_for_model, shake_first_needs_summary,
+    CompactionReader, CompactionRenderMode, FileOperations, IdleCompactionStrategy,
+    ResolvedCompactionSettings, ResolvedIdleShakeSettings, ShakeProjection, build_shake_summary,
+    compact_auto, compaction_preparation_from_value, compaction_preparation_to_value,
+    current_context_tokens_for_messages, current_context_tokens_for_model,
+    prepare_idle_compaction_for_model, shake_first_needs_summary,
 };
 use pi::config::{
     CompactionSettings, Config, IdleShakeSettings, ResolvedToolOutputClipSettings,
@@ -1468,7 +1469,7 @@ fn smart_autocompaction_config_defaults_and_camel_case_parsing() {
         default_resolved.idle_shake,
         ResolvedIdleShakeSettings {
             enabled: true,
-            min_context_percent: 45.0,
+            min_context_percent: 15.0,
             min_reclaim_tokens: 25_000,
             min_reclaim_percent: 20.0,
         }
@@ -2736,7 +2737,7 @@ fn prepare_idle_shake_splits_long_single_prompt_run_and_gates_on_floors() {
     let provider = "openai";
     let model = "gpt-4o";
     let idle = ResolvedIdleShakeSettings::default();
-    assert!((idle.min_context_percent - 45.0).abs() < f64::EPSILON);
+    assert!((idle.min_context_percent - 15.0).abs() < f64::EPSILON);
     assert_eq!(idle.min_reclaim_tokens, 25_000);
     assert!((idle.min_reclaim_percent - 20.0).abs() < f64::EPSILON);
 
@@ -2748,8 +2749,10 @@ fn prepare_idle_shake_splits_long_single_prompt_run_and_gates_on_floors() {
         + count_model_tokens(&kept, provider, model);
     let entries = single_prompt_tool_run(user, &bulk, &kept);
     let settings = idle_shake_settings(window_for_percent(counted, 55.0));
-    let prep = prepare_idle_shake_for_model(&entries, settings.clone(), provider, model)
-        .expect("idle shake splits a long text prompt");
+    let plan = prepare_idle_compaction_for_model(&entries, settings.clone(), provider, model)
+        .expect("idle compaction splits a long text prompt");
+    assert_eq!(plan.strategy, IdleCompactionStrategy::Shake);
+    let prep = plan.preparation;
     assert!(prep.is_split_turn);
     assert_eq!(prep.first_kept_entry_id, "call-kept");
     assert_eq!(
@@ -2776,50 +2779,56 @@ fn prepare_idle_shake_splits_long_single_prompt_run_and_gates_on_floors() {
 
     let mut disabled = settings.clone();
     disabled.enabled = false;
-    assert!(prepare_idle_shake_for_model(&entries, disabled, provider, model).is_none());
+    assert!(prepare_idle_compaction_for_model(&entries, disabled, provider, model).is_none());
     let mut idle_off = settings;
     idle_off.idle_shake.enabled = false;
-    assert!(prepare_idle_shake_for_model(&entries, idle_off, provider, model).is_none());
+    assert!(prepare_idle_compaction_for_model(&entries, idle_off, provider, model).is_none());
 
-    // About 60_000 reclaimable tokens in a 200_000 window is near 30% of the
-    // window and still above both reclaim floors (25_000 tokens and 20%).
+    // About 60_000 reclaimable tokens in a 600_000 window is ~10% of the
+    // window (below the 15% default floor) and above a 5% floor.
     let floor_bulk = prose_between_tokens("FLOOR-BULK ", 60_000, 68_000, provider, model);
     let floor_counted = count_model_tokens(user, provider, model)
         + count_model_tokens(&floor_bulk, provider, model)
         + count_model_tokens(&kept, provider, model);
     let floor_entries = single_prompt_tool_run(user, &floor_bulk, &kept);
-    let below_floor = idle_shake_settings(200_000);
+    let below_floor = idle_shake_settings(600_000);
     assert!(
-        floor_counted * 100 < u64::from(below_floor.context_window_tokens) * 45,
-        "session text stays under the 45% floor: {floor_counted}"
+        floor_counted * 100 < u64::from(below_floor.context_window_tokens) * 15,
+        "session text stays under the 15% floor: {floor_counted}"
     );
     assert!(
-        floor_counted * 100 > u64::from(below_floor.context_window_tokens) * 25,
-        "session text stays above a 25% floor: {floor_counted}"
+        floor_counted * 100 > u64::from(below_floor.context_window_tokens) * 5,
+        "session text stays above a 5% floor: {floor_counted}"
     );
     assert!(
         count_model_tokens(&floor_bulk, provider, model) > idle.min_reclaim_tokens,
         "bulky output clears the absolute reclaim floor"
     );
     assert!(
-        prepare_idle_shake_for_model(&floor_entries, below_floor.clone(), provider, model)
+        prepare_idle_compaction_for_model(&floor_entries, below_floor.clone(), provider, model)
             .is_none(),
-        "30% context is below the 45% floor"
+        "~10% context is below the 15% floor"
     );
 
     let mut lowered = below_floor;
-    lowered.idle_shake.min_context_percent = 25.0;
-    assert!(
-        prepare_idle_shake_for_model(&floor_entries, lowered, provider, model).is_some(),
-        "the same session shakes once the context floor drops to 25%"
+    lowered.idle_shake.min_context_percent = 5.0;
+    assert_eq!(
+        prepare_idle_compaction_for_model(&floor_entries, lowered, provider, model)
+            .map(|plan| plan.strategy),
+        Some(IdleCompactionStrategy::Shake),
+        "the same session shakes once the context floor drops to 5%"
     );
 
-    let above_floor = idle_shake_settings(window_for_percent(floor_counted, 50.0));
-    assert!(
-        prepare_idle_shake_for_model(&floor_entries, above_floor, provider, model).is_some(),
-        "the same session shakes once context rises above 45%"
+    let above_floor = idle_shake_settings(window_for_percent(floor_counted, 20.0));
+    assert_eq!(
+        prepare_idle_compaction_for_model(&floor_entries, above_floor, provider, model)
+            .map(|plan| plan.strategy),
+        Some(IdleCompactionStrategy::Shake),
+        "the same session shakes once context rises above 15%"
     );
 
+    // Modest tool bulk (< 25,000 tokens) with lots of prose: selects normal
+    // LLM summary compaction instead of shake.
     let prose = prose_between_tokens("PROSE-KEEP ", 40_000, 43_000, provider, model);
     let modest_bulk = prose_between_tokens("MODEST-BULK ", 16_000, 19_000, provider, model);
     let modest_entries = vec![
@@ -2853,11 +2862,14 @@ fn prepare_idle_shake_splits_long_single_prompt_run_and_gates_on_floors() {
         + count_model_tokens(&modest_bulk, provider, model)
         + count_model_tokens(&kept, provider, model);
     let modest_settings = idle_shake_settings(window_for_percent(modest_counted, 50.0));
-    assert!(
-        prepare_idle_shake_for_model(&modest_entries, modest_settings, provider, model).is_none(),
-        "reclaim under 25,000 tokens stays idle"
+    assert_eq!(
+        prepare_idle_compaction_for_model(&modest_entries, modest_settings, provider, model)
+            .map(|plan| plan.strategy),
+        Some(IdleCompactionStrategy::Summary),
+        "reclaim under 25,000 tokens selects normal LLM compaction instead of shake"
     );
 
+    // Tool bulk under 20% of local segment: also selects normal LLM summary.
     let wide_prose = prose_between_tokens("WIDE-PROSE ", 140_000, 145_000, provider, model);
     let wide_bulk = prose_between_tokens("WIDE-BULK ", 28_000, 31_000, provider, model);
     let wide_entries = vec![
@@ -2891,9 +2903,11 @@ fn prepare_idle_shake_splits_long_single_prompt_run_and_gates_on_floors() {
         + count_model_tokens(&wide_bulk, provider, model)
         + count_model_tokens(&kept, provider, model);
     let wide_settings = idle_shake_settings(window_for_percent(wide_counted, 50.0));
-    assert!(
-        prepare_idle_shake_for_model(&wide_entries, wide_settings, provider, model).is_none(),
-        "reclaim under 20% of the live segment stays idle"
+    assert_eq!(
+        prepare_idle_compaction_for_model(&wide_entries, wide_settings, provider, model)
+            .map(|plan| plan.strategy),
+        Some(IdleCompactionStrategy::Summary),
+        "reclaim under 20% of the live segment selects normal LLM compaction instead of shake"
     );
 }
 
@@ -2919,8 +2933,9 @@ fn prepare_idle_shake_protects_latest_user_turn_with_image_or_media() {
         + count_model_tokens(&kept, provider, model)
         + 1_200;
     let settings = idle_shake_settings(window_for_percent(counted, 55.0));
-    let prep = prepare_idle_shake_for_model(&with_older, settings.clone(), provider, model)
-        .expect("older turns can shake without folding the image");
+    let prep = prepare_idle_compaction_for_model(&with_older, settings.clone(), provider, model)
+        .expect("older turns can compact without folding the image")
+        .preparation;
     assert_eq!(prep.first_kept_entry_id, "protected-user");
     assert!(!prep.is_split_turn);
     let summary = build_shake_summary(&prep);
@@ -2974,8 +2989,9 @@ fn prepare_idle_shake_protects_latest_user_turn_with_image_or_media() {
         55.0,
     ));
     assert!(
-        prepare_idle_shake_for_model(&image_only, image_only_settings, provider, model).is_none(),
-        "an image-bearing turn with no older history is not shaken"
+        prepare_idle_compaction_for_model(&image_only, image_only_settings, provider, model)
+            .is_none(),
+        "an image-bearing turn with no older history is not compacted"
     );
 
     let media_user = user_blocks_message(vec![
@@ -3014,15 +3030,416 @@ fn prepare_idle_shake_protects_latest_user_turn_with_image_or_media() {
         ),
     ];
     assert!(
-        prepare_idle_shake_for_model(&media_only, settings.clone(), provider, model).is_none(),
-        "a media-bearing turn with no older history is not shaken"
+        prepare_idle_compaction_for_model(&media_only, settings.clone(), provider, model).is_none(),
+        "a media-bearing turn with no older history is not compacted"
     );
 
     let media_with_older = protected_user_after_older_bulk(media_user, &bulk, &kept);
-    let media_prep = prepare_idle_shake_for_model(&media_with_older, settings, provider, model)
-        .expect("older turns can shake without folding media");
+    let media_prep =
+        prepare_idle_compaction_for_model(&media_with_older, settings, provider, model)
+            .expect("older turns can compact without folding media")
+            .preparation;
     assert_eq!(media_prep.first_kept_entry_id, "protected-user");
     assert!(!build_shake_summary(&media_prep).contains("MEDIA-USER-PROMPT"));
+}
+
+#[test]
+fn prepare_idle_shake_compares_local_tokens_and_ignores_provider_usage_drift() {
+    use pi::model::{AssistantMessage, ContentBlock, StopReason, TextContent, Usage};
+    use pi::session::{CompactionEntry, EntryBase, SessionEntry, SessionMessage};
+
+    let provider = "qwen4-local";
+    let model = "qwen4-35b-a3b";
+
+    let prior_prose = prose_between_tokens("PRIOR-SUMMARY-TEXT ", 30_000, 32_000, provider, model);
+    let prior_summary = format!(
+        "## Context Checkpoint (shake)\n\n\
+         Bulky tool results were dropped from this span; the conversation \
+         text below is retained with private values redacted. Re-run a tool if its full output is needed \
+         again.\n\n[user]\n{prior_prose}"
+    );
+    let small_tool_output = "small-tool-line\n".repeat(70); // ~1.1 KB
+    let kept = prose_with_at_least_tokens("KEPT-TAIL-MARKER ", 800, provider, model);
+
+    let assistant_with_inflated_usage = |text: &str, total_tokens: u64| SessionMessage::Assistant {
+        message: AssistantMessage {
+            content: vec![ContentBlock::Text(TextContent::new(text))],
+            api: "openai-completions".to_string(),
+            provider: provider.to_string(),
+            model: model.to_string(),
+            usage: Usage {
+                input: total_tokens.saturating_sub(200),
+                output: 200,
+                total_tokens,
+                ..Usage::default()
+            },
+            stop_reason: StopReason::Stop,
+            stop_details: None,
+            error_message: None,
+            timestamp: 0,
+        },
+    };
+
+    let mut settings = idle_shake_settings(256_000);
+    settings.keep_recent_tokens = 500;
+    settings.idle_shake = ResolvedIdleShakeSettings {
+        enabled: true,
+        min_context_percent: 45.0,
+        min_reclaim_tokens: 8_000,
+        min_reclaim_percent: 0.0,
+    };
+
+    // Provider reports 127,559 tokens (including system prompt + tool schemas +
+    // tokenizer drift), while the local counter sees ~31k tokens and only ~1.1 KB
+    // of tool output is droppable. Must NOT choose Shake on phantom drift;
+    // because `prior_summary` is a verbatim shake summary, it selects normal
+    // LLM Summary compaction to compress the verbatim shake blob.
+    let small_entries = vec![
+        SessionEntry::Compaction(CompactionEntry {
+            base: EntryBase {
+                id: Some("comp-1".to_string()),
+                parent_id: None,
+                timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+            },
+            summary: prior_summary.clone(),
+            first_kept_entry_id: "call-small".to_string(),
+            tokens_before: 120_000,
+            details: None,
+            from_hook: None,
+        }),
+        session_message_entry(
+            "call-small",
+            assistant_tool_call(
+                "call-small",
+                "bash",
+                serde_json::json!({"command": "git status"}),
+            ),
+        ),
+        session_message_entry(
+            "result-small",
+            tool_result_message("call-small", "bash", &small_tool_output, None, false),
+        ),
+        session_message_entry(
+            "call-kept",
+            assistant_tool_call(
+                "call-kept",
+                "read",
+                serde_json::json!({"path": "src/kept.rs"}),
+            ),
+        ),
+        session_message_entry(
+            "result-kept",
+            tool_result_message("call-kept", "read", &kept, None, false),
+        ),
+        session_message_entry(
+            "final-reply",
+            assistant_with_inflated_usage("All checked.", 127_559),
+        ),
+    ];
+
+    assert_eq!(
+        prepare_idle_compaction_for_model(&small_entries, settings.clone(), provider, model)
+            .map(|plan| plan.strategy),
+        Some(IdleCompactionStrategy::Summary),
+        "provider-vs-local drift must not trigger shake; prior shake blob escalates to Summary"
+    );
+
+    // After a normal (non-shake) LLM summary, a tiny new turn (< 4,000 local
+    // tokens) must not thrash either Shake or another LLM Summary even when
+    // inflated provider usage still sits over 15%.
+    let mut after_llm_entries = small_entries;
+    if let SessionEntry::Compaction(entry) = &mut after_llm_entries[0] {
+        entry.summary = "## Goal\nInvestigate parser\n\n## Progress\nDone".to_string();
+    }
+    assert!(
+        prepare_idle_compaction_for_model(&after_llm_entries, settings.clone(), provider, model)
+            .is_none(),
+        "tiny new span after an LLM summary must not thrash idle compaction"
+    );
+
+    // When a genuinely bulky tool result (>= 8,000 real local tokens) IS present
+    // in the same inflated-usage setup, idle compaction picks Shake.
+    let bulky_output = prose_with_at_least_tokens("REAL-BULK-LINE ", 15_000, provider, model);
+    let bulky_entries = vec![
+        SessionEntry::Compaction(CompactionEntry {
+            base: EntryBase {
+                id: Some("comp-1".to_string()),
+                parent_id: None,
+                timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+            },
+            summary: prior_summary,
+            first_kept_entry_id: "call-bulk".to_string(),
+            tokens_before: 120_000,
+            details: None,
+            from_hook: None,
+        }),
+        session_message_entry(
+            "call-bulk",
+            assistant_tool_call(
+                "call-bulk",
+                "bash",
+                serde_json::json!({"command": "cargo test --locked"}),
+            ),
+        ),
+        session_message_entry(
+            "result-bulk",
+            tool_result_message("call-bulk", "bash", &bulky_output, None, false),
+        ),
+        session_message_entry(
+            "call-kept",
+            assistant_tool_call(
+                "call-kept",
+                "read",
+                serde_json::json!({"path": "src/kept.rs"}),
+            ),
+        ),
+        session_message_entry(
+            "result-kept",
+            tool_result_message("call-kept", "read", &kept, None, false),
+        ),
+        session_message_entry(
+            "final-reply",
+            assistant_with_inflated_usage("All checked.", 142_000),
+        ),
+    ];
+
+    assert_eq!(
+        prepare_idle_compaction_for_model(&bulky_entries, settings, provider, model)
+            .map(|plan| plan.strategy),
+        Some(IdleCompactionStrategy::Shake),
+        "real local token reclaim above min_reclaim_tokens should select Shake"
+    );
+}
+
+#[test]
+fn current_context_tokens_respects_compaction_boundary_errors_and_model_switches() {
+    use pi::model::{AssistantMessage, ContentBlock, Message, StopReason, TextContent, Usage};
+    use pi::session::{CompactionEntry, EntryBase, SessionEntry, SessionMessage};
+
+    let provider = "qwen4-local";
+    let model = "qwen4-35b-a3b";
+
+    let assistant_entry = |id: &str, p: &str, m: &str, usage: Usage, stop_reason: StopReason| {
+        session_message_entry(
+            id,
+            SessionMessage::Assistant {
+                message: AssistantMessage {
+                    content: vec![ContentBlock::Text(TextContent::new("ok"))],
+                    api: "openai-completions".to_string(),
+                    provider: p.to_string(),
+                    model: m.to_string(),
+                    usage,
+                    stop_reason,
+                    stop_details: None,
+                    error_message: None,
+                    timestamp: 0,
+                },
+            },
+        )
+    };
+
+    // Before compaction, measured total_tokens is used.
+    let pre_compact = vec![
+        session_message_entry("u1", user_text_message("hello")),
+        assistant_entry(
+            "a1",
+            provider,
+            model,
+            Usage {
+                input: 199_000,
+                output: 1_000,
+                total_tokens: 200_000,
+                ..Usage::default()
+            },
+            StopReason::Stop,
+        ),
+    ];
+    assert_eq!(
+        current_context_tokens_for_model(&pre_compact, provider, model),
+        200_000
+    );
+
+    // Immediately after compaction (retaining a1 in kept tail), stale 200k
+    // pre-compaction usage MUST NOT leak into the live context reading!
+    let mut post_compact = pre_compact;
+    post_compact.push(SessionEntry::Compaction(CompactionEntry {
+        base: EntryBase {
+            id: Some("c1".to_string()),
+            parent_id: Some("a1".to_string()),
+            timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+        },
+        summary: "Compact summary of prior work.".to_string(),
+        first_kept_entry_id: "u1".to_string(),
+        tokens_before: 200_000,
+        details: None,
+        from_hook: None,
+    }));
+    let after_compact_tokens = current_context_tokens_for_model(&post_compact, provider, model);
+    assert!(
+        after_compact_tokens > 0 && after_compact_tokens < 1_000,
+        "post-compaction context must ignore stale 200k usage, got {after_compact_tokens}"
+    );
+
+    // Once a new assistant reply lands after compaction, its fresh usage wins.
+    let mut after_next_turn = post_compact;
+    after_next_turn.push(session_message_entry("u2", user_text_message("next")));
+    after_next_turn.push(assistant_entry(
+        "a2",
+        provider,
+        model,
+        Usage {
+            input: 18_000,
+            cache_read: 9_500,
+            output: 500,
+            total_tokens: 28_000,
+            ..Usage::default()
+        },
+        StopReason::Stop,
+    ));
+    assert_eq!(
+        current_context_tokens_for_model(&after_next_turn, provider, model),
+        28_000
+    );
+
+    // When total_tokens is 0 (e.g. cache-only fields), sum input+output+cache_read+cache_write.
+    let cache_only = vec![assistant_entry(
+        "a1",
+        provider,
+        model,
+        Usage {
+            input: 10_000,
+            cache_read: 20_000,
+            cache_write: 2_000,
+            output: 500,
+            total_tokens: 0,
+            ..Usage::default()
+        },
+        StopReason::Stop,
+    )];
+    assert_eq!(
+        current_context_tokens_for_model(&cache_only, provider, model),
+        32_500
+    );
+
+    // Errored assistant turn with zero usage falls back to local estimate instead of 0.
+    let errored = vec![
+        session_message_entry(
+            "u1",
+            user_text_message("investigate parser failure in detail"),
+        ),
+        assistant_entry("a1", provider, model, Usage::default(), StopReason::Error),
+    ];
+    assert!(
+        current_context_tokens_for_model(&errored, provider, model) > 0,
+        "errored turn must not display 0 context"
+    );
+
+    // In-memory compacted message list ignores stale pre-compaction usage on kept assistant turn.
+    let in_memory_compacted = vec![
+        Message::User(pi::model::UserMessage {
+            content: pi::model::UserContent::Text(format!(
+                "{}Short summary\n</summary>",
+                pi::compaction_snap::COMPACTION_SUMMARY_PREFIX
+            )),
+            timestamp: 0,
+        }),
+        Message::assistant(AssistantMessage {
+            content: vec![ContentBlock::Text(TextContent::new("kept reply"))],
+            api: "openai-completions".to_string(),
+            provider: provider.to_string(),
+            model: model.to_string(),
+            usage: Usage {
+                input: 199_000,
+                output: 1_000,
+                total_tokens: 200_000,
+                ..Usage::default()
+            },
+            stop_reason: StopReason::Stop,
+            stop_details: None,
+            error_message: None,
+            timestamp: 0,
+        }),
+    ];
+    let in_memory_tokens =
+        current_context_tokens_for_messages(&in_memory_compacted, provider, model);
+    assert!(
+        in_memory_tokens > 0 && in_memory_tokens < 1_000,
+        "in-memory post-compaction messages must ignore stale 200k usage, got {in_memory_tokens}"
+    );
+}
+
+#[test]
+fn build_shake_summary_preserves_existing_shake_prefix_without_restacking_header() {
+    let make_prep = |previous_summary: Option<String>, user_marker: &str, tool_id: &str| {
+        CompactionPreparation {
+            first_kept_entry_id: "kept".to_string(),
+            messages_to_summarize: vec![
+                user_text_message(user_marker),
+                assistant_tool_call(tool_id, "bash", serde_json::json!({"command": "echo hi"})),
+                tool_result_message(tool_id, "bash", "short ok", None, false),
+            ],
+            turn_prefix_messages: Vec::new(),
+            is_split_turn: false,
+            tokens_before: 0,
+            retained_tokens: Some(0),
+            previous_summary,
+            file_ops: FileOperations::default(),
+            settings: ResolvedCompactionSettings::default(),
+        }
+    };
+
+    let s1 = build_shake_summary(&make_prep(None, "TURN-1-USER", "call-1"));
+    assert_eq!(s1.matches("## Context Checkpoint (shake)").count(), 1);
+    assert!(s1.contains("TURN-1-USER"));
+
+    let s2 = build_shake_summary(&make_prep(Some(s1.clone()), "TURN-2-USER", "call-2"));
+    assert!(
+        s2.starts_with(&s1),
+        "second shake must keep prior shake summary byte-identical as prefix"
+    );
+    assert_eq!(
+        s2.matches("## Context Checkpoint (shake)").count(),
+        1,
+        "shake header must not be stacked on subsequent shakes: {s2}"
+    );
+    assert!(
+        !s2.contains("## Previous Summary"),
+        "subsequent shake must append rather than wrap in Previous Summary: {s2}"
+    );
+    assert!(s2.contains("TURN-1-USER") && s2.contains("TURN-2-USER"));
+
+    let s3 = build_shake_summary(&make_prep(Some(s2.clone()), "TURN-3-USER", "call-3"));
+    assert!(
+        s3.starts_with(&s2),
+        "third shake must keep prior shake summary byte-identical as prefix"
+    );
+    assert_eq!(s3.matches("## Context Checkpoint (shake)").count(), 1);
+    assert!(s3.contains("TURN-3-USER"));
+
+    // A non-shake prior summary (e.g. from LLM compaction) still gets wrapped
+    // once under the shake header, and a later shake appends without re-wrapping.
+    let llm_summary = "## Goal\nFix parser\n\n## Progress\nInvestigating".to_string();
+    let s_after_llm = build_shake_summary(&make_prep(Some(llm_summary), "TURN-4-USER", "call-4"));
+    assert!(s_after_llm.starts_with("## Context Checkpoint (shake)\n"));
+    assert!(s_after_llm.contains("## Previous Summary\n\n## Goal\nFix parser"));
+    assert!(s_after_llm.contains("TURN-4-USER"));
+
+    let s_after_llm_2 = build_shake_summary(&make_prep(
+        Some(s_after_llm.clone()),
+        "TURN-5-USER",
+        "call-5",
+    ));
+    assert!(
+        s_after_llm_2.starts_with(&s_after_llm),
+        "shake after wrapped LLM summary must preserve prefix byte-identically"
+    );
+    assert_eq!(
+        s_after_llm_2
+            .matches("## Context Checkpoint (shake)")
+            .count(),
+        1
+    );
+    assert!(s_after_llm_2.contains("TURN-5-USER"));
 }
 
 mod mid_loop_and_idle_shake {
@@ -3968,8 +4385,11 @@ mod mid_loop_and_idle_shake {
         });
         assert_eq!(committed.assistant.stop_reason, StopReason::Stop);
         assert_eq!(committed.observations.len(), 3);
-        assert_eq!(committed.summary_calls, 0, "idle shake makes no LLM call");
-        assert_eq!(auto_starts(&committed.events), ["idle_adaptive_shake"]);
+        assert_eq!(
+            committed.summary_calls, 0,
+            "bulky idle turn uses zero-LLM shake"
+        );
+        assert_eq!(auto_starts(&committed.events), ["idle_compaction"]);
         assert_eq!(auto_ends(&committed.events), [(false, false, None)]);
         let committed_entries = session_entries(&committed.session);
         let compactions = compaction_entries(&committed_entries);
@@ -4042,6 +4462,174 @@ mod mid_loop_and_idle_shake {
         });
         assert_eq!(small.assistant.stop_reason, StopReason::Stop);
         assert_idle_skipped(&small);
+
+        let mut inflated_settings = idle_shake_settings(256_000);
+        inflated_settings.keep_recent_tokens = 500;
+        inflated_settings.idle_shake = ResolvedIdleShakeSettings {
+            enabled: true,
+            min_context_percent: 45.0,
+            min_reclaim_tokens: 8_000,
+            min_reclaim_percent: 0.0,
+        };
+        let inflated_small = run_scripted(ScriptedCase {
+            save_enabled: true,
+            settings: inflated_settings,
+            files: vec![
+                ("idle-bulk.txt", "small-line\n".repeat(70)),
+                ("idle-kept.txt", "tiny kept".to_string()),
+            ],
+            turns: idle_turns_with_usage(StopReason::Stop, 200, 127_559),
+            summary: SummaryMode::Serve,
+            follow_up: FollowUpMode::None,
+            seed_messages: 0,
+        });
+        assert_eq!(inflated_small.assistant.stop_reason, StopReason::Stop);
+        assert_idle_skipped(&inflated_small);
+    }
+
+    #[test]
+    fn idle_boundary_compaction_runs_normal_summary_when_over_15_percent_without_bulky_tools() {
+        // Prose-heavy session over 15% of the window with only tiny tool results:
+        // must trigger normal LLM compaction (not shake, and not skip).
+        let long_prose =
+            prose_with_at_least_tokens("PROSE-DISCUSSION ", 12_000, PROVIDER_ID, MODEL_ID);
+        let kept = prose_with_at_least_tokens(KEPT_MARKER, 800, PROVIDER_ID, MODEL_ID);
+        let counted = count_model_tokens(&long_prose, PROVIDER_ID, MODEL_ID)
+            + count_model_tokens(&kept, PROVIDER_ID, MODEL_ID)
+            + 500;
+        // Place context around 20% of the window (well above 15%, below 85%).
+        let mut settings = idle_shake_settings(window_for_percent(counted, 20.0));
+        settings.idle_shake = ResolvedIdleShakeSettings::default();
+        assert!(
+            (settings.idle_shake.min_context_percent - 15.0).abs() < f64::EPSILON,
+            "default idle compaction threshold must be 15%"
+        );
+
+        let run = run_scripted(ScriptedCase {
+            save_enabled: true,
+            settings,
+            files: vec![
+                ("idle-bulk.txt", "short ok".to_string()),
+                ("idle-kept.txt", kept),
+            ],
+            turns: vec![
+                ScriptedTurn::TextTool {
+                    text: long_prose,
+                    id: "call-1",
+                    path: "idle-bulk.txt",
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    total_tokens: 0,
+                },
+                ScriptedTurn::Read {
+                    id: "call-2",
+                    path: "idle-kept.txt",
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    total_tokens: 0,
+                },
+                ScriptedTurn::Stop {
+                    text: FINAL_MARKER,
+                    input_tokens: counted.saturating_sub(200),
+                    output_tokens: 200,
+                    cache_read_tokens: 0,
+                    total_tokens: counted,
+                    reason: StopReason::Stop,
+                },
+            ],
+            summary: SummaryMode::Serve,
+            follow_up: FollowUpMode::None,
+            seed_messages: 0,
+        });
+        assert_eq!(run.assistant.stop_reason, StopReason::Stop);
+        assert_eq!(
+            run.summary_calls, 1,
+            "prose-heavy idle turn must use normal LLM compaction"
+        );
+        assert_eq!(auto_starts(&run.events), ["idle_compaction"]);
+        assert_eq!(auto_ends(&run.events), [(false, false, None)]);
+        let run_entries = session_entries(&run.session);
+        let compactions = compaction_entries(&run_entries);
+        assert_eq!(compactions.len(), 1);
+        assert_ne!(
+            compactions[0]
+                .details
+                .as_ref()
+                .and_then(|details| details.get("mode"))
+                .and_then(serde_json::Value::as_str),
+            Some("shake"),
+            "normal compaction must not be tagged as shake"
+        );
+    }
+
+    #[test]
+    fn ui_events_emit_live_context_usage_updates_on_message_and_compaction_end() {
+        let assistant = AssistantMessage {
+            content: vec![ContentBlock::Text(TextContent::new("done"))],
+            api: "openai-completions".to_string(),
+            provider: "qwen4-local".to_string(),
+            model: "qwen4-35b-a3b".to_string(),
+            usage: Usage {
+                input: 30_000,
+                cache_read: 11_000,
+                output: 1_000,
+                total_tokens: 42_000,
+                ..Usage::default()
+            },
+            stop_reason: StopReason::Stop,
+            stop_details: None,
+            error_message: None,
+            timestamp: 0,
+        };
+        let msg_end = pi::interactive_ftui::agent_event_to_pi_msgs(&AgentEvent::MessageEnd {
+            message: Message::assistant(assistant),
+        });
+        assert!(
+            msg_end
+                .iter()
+                .any(|msg| matches!(msg, pi::interactive::PiMsg::ContextUsageUpdated(42_000))),
+            "MessageEnd with non-zero usage must emit ContextUsageUpdated(42_000), got {msg_end:?}"
+        );
+
+        let compact_end =
+            pi::interactive_ftui::agent_event_to_pi_msgs(&AgentEvent::AutoCompactionEnd {
+                result: Some(serde_json::json!({
+                    "summary": "short",
+                    "firstKeptEntryId": "e1",
+                    "tokensBefore": 120_000,
+                    "tokensAfter": 14_500
+                })),
+                aborted: false,
+                will_retry: false,
+                error_message: None,
+            });
+        assert!(
+            compact_end
+                .iter()
+                .any(|msg| matches!(msg, pi::interactive::PiMsg::ContextUsageUpdated(14_500))),
+            "AutoCompactionEnd with tokensAfter must emit ContextUsageUpdated(14_500), got {compact_end:?}"
+        );
+
+        let manual_end =
+            pi::interactive_ftui::agent_event_to_pi_msgs(&AgentEvent::ManualCompactionEnd {
+                result: Some(serde_json::json!({
+                    "summary": "short",
+                    "firstKeptEntryId": "e1",
+                    "tokensBefore": 120_000,
+                    "tokensAfter": 9_200
+                })),
+                aborted: false,
+                skipped: Some(false),
+                error_message: None,
+            });
+        assert!(
+            manual_end
+                .iter()
+                .any(|msg| matches!(msg, pi::interactive::PiMsg::ContextUsageUpdated(9_200))),
+            "ManualCompactionEnd with tokensAfter must emit ContextUsageUpdated(9_200), got {manual_end:?}"
+        );
     }
 
     fn assert_idle_skipped(run: &ScriptedRun) {
@@ -4253,7 +4841,10 @@ fn openai_build_request_skips_errored_and_aborted_assistant_messages_and_non_obj
         "non-object tool call arguments must be dropped; got {tool_calls:?}"
     );
     assert_eq!(tool_calls[0]["id"], "call_ok");
-    assert_eq!(tool_calls[0]["function"]["arguments"], r#"{"command":"pwd"}"#);
+    assert_eq!(
+        tool_calls[0]["function"]["arguments"],
+        r#"{"command":"pwd"}"#
+    );
     assert_eq!(messages[2]["role"], "user");
     assert_eq!(messages[2]["content"], "continue");
 }
