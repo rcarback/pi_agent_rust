@@ -392,7 +392,7 @@ __PI_SHELL_OPTIONS=$SHELLOPTS
         \builtin printf '\0'
         while IFS= \builtin read -r __PI_SHELL_NAME; do
             case "$__PI_SHELL_NAME" in
-                __PI_SHELL_*|BASH*|SHELLOPTS|EUID|UID|PPID|PWD|OLDPWD|SHLVL|_|RANDOM|SRANDOM|SECONDS|EPOCHREALTIME|EPOCHSECONDS|LINENO|FUNCNAME|GROUPS|DIRSTACK|PIPESTATUS|HISTCMD) continue ;;
+                __PI_SHELL_*|PI_CURL_CACHE_*|PI_REAL_CURL|BASH*|SHELLOPTS|EUID|UID|PPID|PWD|OLDPWD|SHLVL|_|RANDOM|SRANDOM|SECONDS|EPOCHREALTIME|EPOCHSECONDS|LINENO|FUNCNAME|GROUPS|DIRSTACK|PIPESTATUS|HISTCMD) continue ;;
             esac
             \builtin printf '%s\0' "$__PI_SHELL_NAME"
             \builtin declare -p "$__PI_SHELL_NAME"
@@ -418,6 +418,8 @@ fn ordinary_variable(name: &str) -> bool {
         .is_some_and(|first| first == b'_' || first.is_ascii_alphabetic())
         && chars.all(|ch| ch == b'_' || ch.is_ascii_alphanumeric())
         && !name.starts_with("__PI_SHELL_")
+        && !name.starts_with("PI_CURL_CACHE_")
+        && name != "PI_REAL_CURL"
         && !name.starts_with("BASH")
         && !matches!(
             name,

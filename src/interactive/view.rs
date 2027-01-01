@@ -923,14 +923,26 @@ impl PiApp {
         if footer.chars().count() > max_width {
             footer = truncate(&footer, max_width);
         }
-        let (thinking_level, session_name) = self.session.try_lock().ok().map_or_else(
-            || (None, String::new()),
+        let (thinking_level, session_name, context_pct) = self.session.try_lock().ok().map_or_else(
+            || (None, String::new(), 0),
             |session| {
+                let entries = session.entries_for_current_path();
+                let used = crate::compaction::current_context_tokens_for_model(
+                    &entries,
+                    &self.model_entry.model.provider,
+                    &self.model_entry.model.id,
+                );
+                let window = u64::from(self.model_entry.model.context_window);
+                let pct = used
+                    .saturating_mul(100)
+                    .checked_div(window)
+                    .map_or(0, |pct| u8::try_from(pct.min(100)).unwrap_or(100));
                 (
                     session.header.thinking_level.clone(),
                     session
                         .get_name()
                         .unwrap_or_else(|| session.header.id.clone()),
+                    pct,
                 )
             },
         );
@@ -956,7 +968,7 @@ impl PiApp {
             cwd: cwd.as_ref(),
             git_branch: self.vcs_info.as_deref(),
             git_dirty: false,
-            context_pct: 0,
+            context_pct,
             cost_usd: total_cost,
             tokens_used: input.saturating_add(output_tokens),
             subagent_count: 0,

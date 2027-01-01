@@ -2396,6 +2396,10 @@ pub enum PiMsg {
     /// state the line shows. The charmed stack renders its own and ignores
     /// this.
     StatusSnapshot(FtuiStatusSnapshot),
+    /// Live context-usage update emitted mid-turn when an assistant response
+    /// or compaction finishes, so the context meter stays current before the
+    /// turn ends.
+    ContextUsageUpdated(u64),
     /// Saved/effective preferences for the default stack's settings editor.
     /// `changed` names the only live display preference to update.
     #[cfg(feature = "ftui")]

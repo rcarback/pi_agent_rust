@@ -974,6 +974,120 @@ export default function activate(pi) {{
     }
 }
 
+/// A reload retires the realm while its KDF requests are outstanding (#302).
+/// The new realm numbers its requests from 1 again, so its first request has
+/// the same identifier as the retired realm's first. It must get exactly its
+/// own result, without waiting on the retired work, and no callback of the
+/// retired realm may ever run.
+#[test]
+fn reload_with_outstanding_kdf_requests_delivers_only_to_the_new_realm() {
+    let errors = crypto_callback_errors();
+    let sentinel = format!("pi-crypto-callback-retired-{}", uuid::Uuid::new_v4());
+    let sentinel_json = serde_json::to_string(&sentinel).expect("callback sentinel JSON");
+    let harness = common::TestHarness::new("crypto_reload_outstanding");
+    let retired = format!(
+        r#"
+import {{ pbkdf2 }} from "node:crypto";
+export default function activate(pi) {{
+    pi.registerCommand("crypto-start-outstanding", {{
+        handler: async () => {{
+            let submitted = 0;
+            for (let i = 0; i < 8; i++) {{
+                pbkdf2("password", "salt-" + i, 200000, 32, "sha256", () => {{
+                    throw new Error({sentinel_json});
+                }});
+                submitted++;
+            }}
+            return {{ submitted }};
+        }},
+    }});
+}}
+"#
+    );
+    let manager = load_ext(&harness, &retired);
+    let submitted = common::run_async({
+        let manager = manager.clone();
+        async move {
+            manager
+                .execute_command("crypto-start-outstanding", "", 10_000)
+                .await
+                .expect("submit outstanding requests")
+        }
+    });
+    // Two workers per realm: most of the eight are still queued here.
+    assert_eq!(submitted["submitted"], 8, "{submitted}");
+
+    let replacement = harness.create_file(
+        "extensions/crypto_replacement.mjs",
+        br#"
+import { pbkdf2 } from "node:crypto";
+export default function activate(pi) {
+    let calls = 0;
+    pi.registerCommand("crypto-after-reload", {
+        handler: async () => {
+            const key = await new Promise((resolve, reject) => {
+                pbkdf2("password", "salt", 1, 16, "sha256", (error, value) => {
+                    calls++;
+                    if (error) reject(error);
+                    else resolve(value.toString("hex"));
+                });
+            });
+            return { key, calls };
+        },
+    });
+}
+"#,
+    );
+    let spec = JsExtensionLoadSpec::from_entry_path(&replacement).expect("replacement spec");
+    common::run_async({
+        let manager = manager.clone();
+        async move {
+            manager
+                .load_js_extensions(vec![spec])
+                .await
+                .expect("reload with requests outstanding");
+        }
+    });
+
+    let after_reload = |label: &str| {
+        let manager = manager.clone();
+        let result = common::run_async(async move {
+            manager
+                .execute_command("crypto-after-reload", "", 10_000)
+                .await
+        })
+        .unwrap_or_else(|error| panic!("{label}: the new realm's request failed: {error}"));
+        assert_eq!(
+            result["key"], "120fb6cffcf8b32c43e7225256c4f837",
+            "{label}: the new realm must receive its own result: {result}"
+        );
+        result
+    };
+    let first = after_reload("immediately after reload");
+    assert_eq!(first["calls"], 1, "{first}");
+
+    // Long enough for the retired realm's running derivations to finish, then
+    // pump the runtime again so any stray completion would be delivered now.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let second = after_reload("after the retired work finished");
+    assert_eq!(second["calls"], 2, "{second}");
+
+    let observed: Vec<String> = errors
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|message| message.contains(&sentinel))
+        .cloned()
+        .collect();
+    assert!(
+        observed.is_empty(),
+        "a callback of the retired realm ran: {observed:?}"
+    );
+    common::run_async(async move {
+        assert!(manager.shutdown(std::time::Duration::from_secs(2)).await);
+    });
+}
+
 #[test]
 fn async_kdf_validation_errors_throw_without_callback_delivery() {
     let result = eval_crypto(
@@ -1408,6 +1522,91 @@ fn crypto_capabilities_describe_actual_provider_and_are_deeply_immutable() {
             },
         })
     );
+}
+
+/// Claimed support is checked against behavior, not against a snapshot (#303).
+/// Every operation `getCryptoCapabilities()` declares needs a probe here. One
+/// declared supported must work; one declared unsupported must throw the code
+/// it declares. A callable stub that claims support fails this, even though it
+/// imports and has the right type. `NodeBuffer`, `sign` and `verify` are
+/// reached only after key generation succeeds, so the same probe also runs in
+/// the bare context that has no native provider.
+const CAPABILITY_BEHAVIOR_PROBE: &str = r#"(() => {
+    const probes = {
+        generateKeyPairSync: () => {
+            const pair = crypto.generateKeyPairSync("ed25519", {
+                publicKeyEncoding: { type: "spki", format: "pem" },
+                privateKeyEncoding: { type: "pkcs8", format: "pem" },
+            });
+            const data = NodeBuffer.from("pi-capability-probe");
+            const signature = crypto.sign(null, data, pair.privateKey);
+            return crypto.verify(null, data, pair.publicKey, signature)
+                && !crypto.verify(null, NodeBuffer.from("other"), pair.publicKey, signature);
+        },
+        publicEncrypt: () => crypto.publicEncrypt("unused", "probe") !== undefined,
+        privateDecrypt: () => crypto.privateDecrypt("unused", "probe") !== undefined,
+    };
+    const operations = crypto.getCryptoCapabilities().operations;
+    return JSON.stringify(Object.keys(operations).map(name => {
+        const declared = operations[name];
+        const row = {
+            name, supported: declared.supported, declaredCode: declared.code,
+            probed: typeof probes[name] === "function",
+        };
+        if (!row.probed) return row;
+        try {
+            row.works = probes[name]() === true;
+        } catch (error) {
+            row.works = false;
+            row.code = error.code ?? null;
+        }
+        return row;
+    }));
+})()"#;
+
+/// Check the probe's rows; returns whether key generation was declared supported.
+fn assert_declared_capabilities_match_behavior(label: &str, result: &str) -> bool {
+    let rows: serde_json::Value = serde_json::from_str(result)
+        .unwrap_or_else(|error| panic!("{label}: invalid probe result {result:?}: {error}"));
+    let rows = rows.as_array().expect("capability rows");
+    assert!(!rows.is_empty(), "{label}: {result}");
+    for row in rows {
+        assert_eq!(
+            row["probed"], true,
+            "{label}: every declared operation needs a behavior probe: {row}"
+        );
+        if row["supported"] == true {
+            assert_eq!(
+                row["works"], true,
+                "{label}: declared supported, does not work: {row}"
+            );
+        } else {
+            assert_eq!(row["works"], false, "{label}: {row}");
+            assert!(row["code"].is_string(), "{label}: {row}");
+            assert_eq!(
+                row["code"], row["declaredCode"],
+                "{label}: an unsupported operation must throw its declared code: {row}"
+            );
+        }
+    }
+    rows.iter()
+        .find(|row| row["name"] == "generateKeyPairSync")
+        .is_some_and(|row| row["supported"] == true)
+}
+
+#[test]
+fn every_declared_crypto_capability_matches_behavior() {
+    let with_provider = eval_crypto(CAPABILITY_BEHAVIOR_PROBE);
+    let without_provider = eval_crypto_without_hostcalls(CAPABILITY_BEHAVIOR_PROBE);
+    // The two runs must differ on key generation, or the second proves nothing.
+    assert!(assert_declared_capabilities_match_behavior(
+        "with the native provider",
+        &with_provider
+    ));
+    assert!(!assert_declared_capabilities_match_behavior(
+        "without native hostcalls",
+        &without_provider
+    ));
 }
 
 #[test]

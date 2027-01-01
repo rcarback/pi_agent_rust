@@ -37,6 +37,7 @@ use uuid::Uuid;
 pub(crate) mod bash_session;
 mod client_files;
 mod client_terminals;
+pub mod curl_cache;
 mod grep_context;
 mod interim_response;
 mod structured_json;
@@ -6669,10 +6670,20 @@ impl ToolRegistry {
                         )
                         .with_workspace(workspace.clone()),
                 )),
-                "bash" => tools.push(Box::new(
-                    BashTool::with_shell(cwd, shell_path.clone(), shell_command_prefix.clone())
-                        .with_mediation(config.and_then(|c| c.bash.clone())),
-                )),
+                "bash" => {
+                    let mut tool =
+                        BashTool::with_shell(cwd, shell_path.clone(), shell_command_prefix.clone())
+                            .with_mediation(config.and_then(|c| c.bash.clone()));
+                    if let Some(cfg) = config {
+                        let curl_cache = crate::config::BashCurlCacheSettings::resolve(
+                            cfg.bash.as_ref().and_then(|b| b.curl_cache.as_ref()),
+                        );
+                        if curl_cache.enabled {
+                            tool = tool.with_curl_cache(curl_cache);
+                        }
+                    }
+                    tools.push(Box::new(tool));
+                }
                 "edit" => tools.push(Box::new(
                     EditTool::new(cwd)
                         .with_mutation_recorder(mutation_recorder.clone())
@@ -9431,6 +9442,8 @@ pub struct BashTool {
     terminal_client: TerminalClientScope,
     /// Mediation settings (`bash.mediation*`, bd-cv653.1.7).
     mediation: Option<crate::config::BashSettings>,
+    /// Session-scoped download cache and repeat guard for idempotent `curl` GETs.
+    curl_cache: Option<Arc<curl_cache::CurlCacheSession>>,
 }
 
 #[derive(Debug, Clone)]
@@ -9658,6 +9671,7 @@ async fn execute_bash_spawn(
     shell_state: Option<&bash_session::ShellTransaction>,
     cancellation: Option<&std::sync::atomic::AtomicBool>,
     cleanup: Option<&crate::jobs::JobScopeInvocation>,
+    extra_env: &[(String, String)],
 ) -> Result<BashRunResult> {
     if use_pty {
         run_bash_command_pty(
@@ -9670,6 +9684,7 @@ async fn execute_bash_spawn(
             shell_state,
             cancellation,
             cleanup,
+            extra_env,
         )
         .await
     } else {
@@ -9684,6 +9699,7 @@ async fn execute_bash_spawn(
             cancellation,
             cleanup,
             None,
+            extra_env,
         )
         .await
     }
@@ -9963,6 +9979,7 @@ pub(crate) async fn run_bash_command(
         None,
         None,
         None,
+        &[],
     )
     .await
 }
@@ -10057,6 +10074,7 @@ pub(crate) async fn run_bash_command_with_control_timeout(
         None,
         None,
         Some(control),
+        &[],
     )
     .await
 }
@@ -10073,6 +10091,7 @@ async fn run_bash_command_with_state(
     cancellation: Option<&std::sync::atomic::AtomicBool>,
     cleanup: Option<&crate::jobs::JobScopeInvocation>,
     mut control: Option<BashRunControl<'_>>,
+    extra_env: &[(String, String)],
 ) -> Result<BashRunResult> {
     let timeout_secs = match timeout_secs {
         None => Some(DEFAULT_BASH_TIMEOUT_SECS),
@@ -10149,6 +10168,9 @@ async fn run_bash_command_with_state(
         cmd.env(key, value);
     }
     cmd.envs(crate::bash_mediation::NON_INTERACTIVE_ENV.iter().copied());
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
 
     // Place the shell in its own process group so background children
     // can be killed reliably even if the shell exits first.
@@ -10541,6 +10563,7 @@ pub(crate) async fn run_bash_command_pty(
     shell_state: Option<&bash_session::ShellTransaction>,
     cancellation: Option<&std::sync::atomic::AtomicBool>,
     cleanup: Option<&crate::jobs::JobScopeInvocation>,
+    extra_env: &[(String, String)],
 ) -> Result<BashRunResult> {
     use portable_pty::{CommandBuilder, PtySize};
 
@@ -10593,6 +10616,9 @@ pub(crate) async fn run_bash_command_pty(
         pty_cmd.env(key, value);
     }
     for (key, value) in crate::bash_mediation::NON_INTERACTIVE_ENV {
+        pty_cmd.env(key, value);
+    }
+    for (key, value) in extra_env {
         pty_cmd.env(key, value);
     }
 
@@ -10810,6 +10836,7 @@ impl BashTool {
             hub_session_bound: false,
             terminal_client: TerminalClientScope::default(),
             mediation: None,
+            curl_cache: None,
         }
     }
 
@@ -10827,6 +10854,7 @@ impl BashTool {
             hub_session_bound: false,
             terminal_client: TerminalClientScope::default(),
             mediation: None,
+            curl_cache: None,
         }
     }
 
@@ -10834,6 +10862,43 @@ impl BashTool {
     #[must_use]
     pub fn with_mediation(mut self, mediation: Option<crate::config::BashSettings>) -> Self {
         self.mediation = mediation;
+        self
+    }
+
+    /// Enable the session-scoped `curl` download cache and repeat guard using
+    /// the default artifact root.
+    #[must_use]
+    pub fn with_curl_cache(
+        mut self,
+        settings: crate::config::ResolvedBashCurlCacheSettings,
+    ) -> Self {
+        self.curl_cache = if settings.enabled {
+            Some(Arc::new(curl_cache::CurlCacheSession::new(
+                self.artifact_root.clone(),
+                settings,
+            )))
+        } else {
+            None
+        };
+        self
+    }
+
+    /// Enable the session-scoped `curl` download cache and repeat guard under
+    /// an explicit root directory (for example inside a test workspace).
+    #[must_use]
+    pub fn with_curl_cache_root(
+        mut self,
+        root: PathBuf,
+        settings: crate::config::ResolvedBashCurlCacheSettings,
+    ) -> Self {
+        self.curl_cache = if settings.enabled {
+            Some(Arc::new(curl_cache::CurlCacheSession::new(
+                Some(root),
+                settings,
+            )))
+        } else {
+            None
+        };
         self
     }
 
@@ -10858,13 +10923,14 @@ impl BashTool {
         threshold_ms: u64,
         on_update: Option<&(dyn Fn(ToolUpdate) + Send + Sync)>,
         shell_state: Option<&bash_session::ShellTransaction>,
+        extra_env: &[(String, String)],
     ) -> Result<Option<ToolOutput>> {
         let owner = AgentCx::for_current_or_request();
         check_bash_wait_authority(&owner)?;
         owner
             .checkpoint()
             .map_err(|_| Error::tool("bash", "Command cancelled before spawn"))?;
-        let job = match crate::jobs::spawn_foreground(
+        let job = match crate::jobs::spawn_foreground_with_env(
             session_id,
             shell_state.map_or(self.cwd.as_path(), bash_session::ShellTransaction::cwd),
             self.shell_path.as_deref(),
@@ -10873,6 +10939,7 @@ impl BashTool {
             input.timeout,
             self.artifact_root.as_deref(),
             shell_state,
+            extra_env,
         )
         .await
         {
@@ -11143,6 +11210,42 @@ impl BashTool {
         output
     }
 
+    fn annotate_curl_cache(
+        mut output: ToolOutput,
+        curl_cache: Option<&curl_cache::CurlCacheSession>,
+        session_id: Option<&str>,
+        tool_call_id: &str,
+    ) -> ToolOutput {
+        let Some(cache) = curl_cache else {
+            return output;
+        };
+        if output
+            .details
+            .as_ref()
+            .and_then(|d| d.get("schema"))
+            .and_then(serde_json::Value::as_str)
+            == Some(crate::jobs::JOB_SCHEMA)
+        {
+            return output;
+        }
+        let downloaded = cache.take_new_downloads_for_call(session_id, tool_call_id);
+        if downloaded.is_empty() {
+            return output;
+        }
+        let notice = curl_cache::format_download_notice(&downloaded);
+        if let Some(ContentBlock::Text(text)) = output.content.first_mut() {
+            if !text.text.is_empty() {
+                text.text.push_str("\n\n");
+            }
+            text.text.push_str(&notice);
+        }
+        let details = output.details.get_or_insert_with(|| serde_json::json!({}));
+        details["curlCache"] = serde_json::json!({
+            "downloaded": downloaded,
+        });
+        output
+    }
+
     #[cfg(test)]
     pub(crate) fn with_artifact_root(cwd: &Path, artifact_root: &Path) -> Self {
         Self {
@@ -11154,6 +11257,7 @@ impl BashTool {
             hub_session_bound: false,
             terminal_client: TerminalClientScope::default(),
             mediation: None,
+            curl_cache: None,
         }
     }
 }
@@ -11573,8 +11677,36 @@ impl BashTool {
                 .await
                 .map(|output| Self::annotate_bash_mediation(output, mediation_warning.as_ref()));
         }
+
+        let cache_session_id = if self.curl_cache.is_some() && self.hub_session_bound {
+            if let Some(id) = background_session_id.as_deref() {
+                Some(id.to_string())
+            } else {
+                self.job_session_scope.invocation_session_id().await.ok()
+            }
+        } else {
+            None
+        };
+
+        if let Some(cache) = self.curl_cache.as_deref() {
+            let repeats = cache.find_cached_repeats(cache_session_id.as_deref(), &input.command);
+            if !repeats.is_empty() {
+                if let Some(shell_state) = &shell_state {
+                    shell_state.finish(false);
+                }
+                return Ok(Self::annotate_bash_mediation(
+                    curl_cache::format_block_output(&repeats),
+                    mediation_warning.as_ref(),
+                ));
+            }
+        }
+
+        let curl_cache_env = self.curl_cache.as_deref().map_or_else(Vec::new, |cache| {
+            cache.prepare_child_env(cache_session_id.as_deref(), tool_call_id)
+        });
+
         if input.background == Some(true) {
-            let job = match crate::jobs::spawn_background_async(
+            let job = match crate::jobs::spawn_background_async_with_env(
                 background_session_id.as_deref().ok_or_else(|| {
                     Error::tool("bash", "background job session scope was not resolved")
                 })?,
@@ -11584,6 +11716,7 @@ impl BashTool {
                 &input.command,
                 input.timeout,
                 self.artifact_root.as_deref(),
+                &curl_cache_env,
             )
             .await
             {
@@ -11630,11 +11763,17 @@ impl BashTool {
                     threshold_ms,
                     on_update.as_deref(),
                     shell_state.as_ref(),
+                    &curl_cache_env,
                 )
                 .await?
         {
             return Ok(Self::annotate_bash_mediation(
-                Self::annotate_shell_state(output, shell_notice),
+                Self::annotate_curl_cache(
+                    Self::annotate_shell_state(output, shell_notice),
+                    self.curl_cache.as_deref(),
+                    cache_session_id.as_deref(),
+                    tool_call_id,
+                ),
                 mediation_warning.as_ref(),
             ));
         }
@@ -11657,6 +11796,7 @@ impl BashTool {
             shell_state.as_ref(),
             cancellation.map(Arc::as_ref),
             cleanup,
+            &curl_cache_env,
         )
         .await?;
 
@@ -11673,7 +11813,12 @@ impl BashTool {
 
         self.bash_result_output(tool_call_id, result).map(|output| {
             Self::annotate_bash_mediation(
-                Self::annotate_shell_state(output, shell_notice),
+                Self::annotate_curl_cache(
+                    Self::annotate_shell_state(output, shell_notice),
+                    self.curl_cache.as_deref(),
+                    cache_session_id.as_deref(),
+                    tool_call_id,
+                ),
                 mediation_warning.as_ref(),
             )
         })
@@ -26387,6 +26532,7 @@ mod tests {
                         None,
                         None,
                         None,
+                        &[],
                     )
                     .await
                 } else {
@@ -26431,6 +26577,7 @@ mod tests {
                         None,
                         None,
                         None,
+                        &[],
                     )
                     .await
                 } else {

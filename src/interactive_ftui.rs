@@ -4822,6 +4822,12 @@ impl PiFtuiModel {
             PiMsg::StatusSnapshot(snapshot) => {
                 self.status_snapshot = Some(snapshot);
             }
+            PiMsg::ContextUsageUpdated(used) => {
+                if let Some(snapshot) = self.status_snapshot.as_mut() {
+                    snapshot.context_used = used;
+                    snapshot.context_pct = context_percent(used, snapshot.context_window);
+                }
+            }
             PiMsg::Settings { snapshot, changed } => {
                 self.settings_pending = false;
                 match changed {
@@ -10075,17 +10081,14 @@ impl PiFtuiModel {
             display_width(&status_line) + 2
         };
         let remaining_width = row_width.saturating_sub(status_used);
-        let context_meter = self
-            .status_snapshot
-            .as_ref()
-            .and_then(|snapshot| {
-                let meter_budget = if remaining_width <= 32 {
-                    remaining_width
-                } else {
-                    (remaining_width / 2).max(32).min(remaining_width)
-                };
-                render_context_meter(snapshot, meter_budget)
-            });
+        let context_meter = self.status_snapshot.as_ref().and_then(|snapshot| {
+            let meter_budget = if remaining_width <= 32 {
+                remaining_width
+            } else {
+                (remaining_width / 2).max(32).min(remaining_width)
+            };
+            render_context_meter(snapshot, meter_budget)
+        });
         let meter_reserved = context_meter
             .as_ref()
             .map_or(0, |meter| display_width(meter) + 2);
@@ -10349,7 +10352,12 @@ pub fn agent_event_to_pi_msgs(event: &crate::agent::AgentEvent) -> Vec<PiMsg> {
             crate::model::StopReason::Error | crate::model::StopReason::Aborted
         ) =>
         {
-            vec![PiMsg::AssistantMessageStart]
+            let mut msgs = vec![PiMsg::AssistantMessageStart];
+            let used = crate::compaction::calculate_display_context_tokens(&message.usage);
+            if used > 0 {
+                msgs.push(PiMsg::ContextUsageUpdated(used));
+            }
+            msgs
         }
         E::AgentEnd {
             messages, error, ..
@@ -10481,6 +10489,7 @@ pub fn agent_event_to_pi_msgs(event: &crate::agent::AgentEvent) -> Vec<PiMsg> {
             vec![PiMsg::SystemNote(format!("compacting context: {mode}"))]
         }
         E::ManualCompactionEnd {
+            result,
             aborted,
             skipped,
             error_message,
@@ -10495,7 +10504,18 @@ pub fn agent_event_to_pi_msgs(event: &crate::agent::AgentEvent) -> Vec<PiMsg> {
             } else {
                 String::from("compaction complete")
             };
-            vec![PiMsg::SystemNote(note)]
+            let mut msgs = vec![PiMsg::SystemNote(note)];
+            if !*aborted
+                && !skipped.unwrap_or(false)
+                && error_message.is_none()
+                && let Some(tokens_after) = result
+                    .as_ref()
+                    .and_then(|value| value.get("tokensAfter"))
+                    .and_then(serde_json::Value::as_u64)
+            {
+                msgs.push(PiMsg::ContextUsageUpdated(tokens_after));
+            }
+            msgs
         }
         E::AdvisorNote { level, rationale } => {
             vec![PiMsg::SystemNote(format!("[ADVISOR:{level}] {rationale}"))]
@@ -10513,6 +10533,7 @@ pub fn agent_event_to_pi_msgs(event: &crate::agent::AgentEvent) -> Vec<PiMsg> {
             }]
         }
         E::AutoCompactionEnd {
+            result,
             aborted,
             error_message,
             ..
@@ -10524,7 +10545,17 @@ pub fn agent_event_to_pi_msgs(event: &crate::agent::AgentEvent) -> Vec<PiMsg> {
             } else {
                 String::from("compaction complete")
             };
-            vec![PiMsg::SystemNote(note)]
+            let mut msgs = vec![PiMsg::SystemNote(note)];
+            if !*aborted
+                && error_message.is_none()
+                && let Some(tokens_after) = result
+                    .as_ref()
+                    .and_then(|value| value.get("tokensAfter"))
+                    .and_then(serde_json::Value::as_u64)
+            {
+                msgs.push(PiMsg::ContextUsageUpdated(tokens_after));
+            }
+            msgs
         }
         E::ExtensionError { event, error, .. } => {
             vec![PiMsg::System(format!("extension error ({event}): {error}"))]
@@ -13702,32 +13733,41 @@ async fn send_status_snapshot(
     agent_tx: &Sender<PiMsg>,
 ) {
     let entry = handle.session().current_model_entry();
-    let (_, model_id) = handle.model();
+    let (provider_id, model_id) = handle.model();
     let model = entry
         .as_ref()
-        .map_or(model_id, |entry| entry.model.status_label());
-    let context_window = entry.as_ref().map(|entry| entry.model.context_window);
+        .map_or_else(|| model_id.clone(), |entry| entry.model.status_label());
+    let context_window = entry
+        .as_ref()
+        .map(|entry| entry.model.context_window)
+        .filter(|window| *window > 0)
+        .or_else(|| {
+            let configured = handle.compaction_settings().context_window_tokens;
+            (configured > 0).then_some(configured)
+        });
     let mode = match handle.session().agent.plan_state().mode() {
         crate::plan::PlanMode::Off => String::from("act"),
         other => other.as_str().to_string(),
     };
     let save_enabled = handle.session().save_enabled();
+    let live_messages_tokens = crate::compaction::current_context_tokens_for_messages(
+        handle.session().agent.messages(),
+        &provider_id,
+        &model_id,
+    );
     let totals = handle
         .with_session(|session| {
             let (_, usage) = crate::interactive::conversation_from_session(session);
-            let last_prompt = session
-                .to_messages_for_current_path()
-                .iter()
-                .rev()
-                .find_map(|message| match message {
-                    crate::model::Message::Assistant(assistant) => Some(
-                        assistant.usage.input
-                            + assistant.usage.cache_read
-                            + assistant.usage.cache_write,
-                    ),
-                    _ => None,
-                })
-                .unwrap_or(0);
+            let entries = session.entries_for_current_path();
+            let last_prompt = if entries.is_empty() {
+                live_messages_tokens
+            } else {
+                crate::compaction::current_context_tokens_for_model(
+                    &entries,
+                    &provider_id,
+                    &model_id,
+                )
+            };
             (
                 usage,
                 last_prompt,
@@ -20430,8 +20470,8 @@ mod tests {
             .expect("runtime");
         let directory = tempfile::tempdir().expect("tempdir");
         runtime.block_on(async {
-            let mut entry = crate::models::ad_hoc_model_entry("morse", "amazon/ergo-1.0")
-                .expect("Morse entry");
+            let mut entry =
+                crate::models::ad_hoc_model_entry("morse", "amazon/ergo-1.0").expect("Morse entry");
             entry.model.reasoning = true;
             entry.compat = Some(
                 serde_json::from_value(serde_json::json!({
@@ -20469,9 +20509,9 @@ mod tests {
                 false,
                 crate::compaction::ResolvedCompactionSettings::default(),
             );
-            session.set_model_registry(
-                crate::models::ModelRegistry::from_entries_for_tests(vec![entry]),
-            );
+            session.set_model_registry(crate::models::ModelRegistry::from_entries_for_tests(vec![
+                entry,
+            ]));
             let mut handle = crate::sdk::AgentSessionHandle::from_session_with_listeners(
                 session,
                 crate::sdk::EventListeners::default(),
@@ -20482,12 +20522,14 @@ mod tests {
                 receiver.try_recv().unwrap(),
                 PiMsg::System(text) if text == "Thinking level: fixed (always on)"
             ));
-            assert!(!run_set_thinking_command(
-                &mut handle,
-                Some(crate::model::ThinkingLevel::High),
-                &sender,
-            )
-            .await);
+            assert!(
+                !run_set_thinking_command(
+                    &mut handle,
+                    Some(crate::model::ThinkingLevel::High),
+                    &sender,
+                )
+                .await
+            );
             assert!(matches!(
                 receiver.try_recv().unwrap(),
                 PiMsg::AgentError(text) if text.contains("fixed reasoning")
@@ -20497,7 +20539,10 @@ mod tests {
                 receiver.try_recv().unwrap(),
                 PiMsg::System(text) if text.contains("fixed (always on)")
             ));
-            assert_eq!(handle.thinking_level(), Some(crate::model::ThinkingLevel::Off));
+            assert_eq!(
+                handle.thinking_level(),
+                Some(crate::model::ThinkingLevel::Off)
+            );
             assert_eq!(
                 handle
                     .with_session(|session| serde_json::to_value(&session.entries).unwrap())
@@ -35380,9 +35425,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
 
             // Idle poll with no queued job completion does nothing.
-            assert!(
-                !maybe_run_pending_job_follow_up(&mut handle, false, &tx, &controls).await
-            );
+            assert!(!maybe_run_pending_job_follow_up(&mut handle, false, &tx, &controls).await);
             assert!(provider.calls.lock().unwrap().is_empty());
             assert!(rx.try_recv().is_err());
 
@@ -35403,16 +35446,12 @@ mod tests {
             crate::jobs::push_completion_notice_in_hub(&owner_id, notice, &hub).unwrap();
 
             // Active /login defers the wake without consuming the notice.
-            assert!(
-                !maybe_run_pending_job_follow_up(&mut handle, true, &tx, &controls).await
-            );
+            assert!(!maybe_run_pending_job_follow_up(&mut handle, true, &tx, &controls).await);
             assert!(provider.calls.lock().unwrap().is_empty());
 
             // Idle poll wakes the interactive agent, runs one controlled turn,
             // emits AgentStart and AgentDone, and persists the notice.
-            assert!(
-                maybe_run_pending_job_follow_up(&mut handle, false, &tx, &controls).await
-            );
+            assert!(maybe_run_pending_job_follow_up(&mut handle, false, &tx, &controls).await);
             let calls = provider.calls.lock().unwrap().clone();
             assert_eq!(calls.len(), 1);
             assert_eq!(
@@ -35422,11 +35461,21 @@ mod tests {
             assert!(controls.lock().unwrap().current.is_none());
 
             let events: Vec<_> = rx.try_iter().collect();
-            assert!(events.iter().any(|event| matches!(event, PiMsg::AgentStart)));
-            assert!(events
-                .iter()
-                .any(|event| matches!(event, PiMsg::AgentDone { .. })));
-            assert!(!events.iter().any(|event| matches!(event, PiMsg::AgentError(_))));
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, PiMsg::AgentStart))
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, PiMsg::AgentDone { .. }))
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, PiMsg::AgentError(_)))
+            );
 
             let recorded = handle
                 .with_session(|session| {
@@ -35447,9 +35496,7 @@ mod tests {
             );
 
             // A subsequent idle poll does not double-fire.
-            assert!(
-                !maybe_run_pending_job_follow_up(&mut handle, false, &tx, &controls).await
-            );
+            assert!(!maybe_run_pending_job_follow_up(&mut handle, false, &tx, &controls).await);
             assert_eq!(provider.calls.lock().unwrap().len(), 1);
         });
     }
