@@ -62,12 +62,19 @@ fn brave_results_body() -> String {
     .to_string()
 }
 
-fn ddg_html_page() -> String {
-    r#"<html><body>
-    <div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fdoc">Example Doc</a></div>
-    <div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fother.io%2Fguide">Other Guide</a></div>
-    </body></html>"#
+fn bing_html_page() -> String {
+    r#"<html><body><ol id="b_results">
+    <li class="b_algo"><h2><a href="https://www.bing.com/ck/a?!&&u=a1aHR0cHM6Ly9leGFtcGxlLmNvbS9kb2M&ntb=1">Example Doc</a></h2><div class="b_caption"><p>Doc summary</p></div></li>
+    <li class="b_algo"><h2><a href="https://other.io/guide">Other Guide</a></h2></li>
+    </ol></body></html>"#
         .to_string()
+}
+
+fn serper_results_body() -> String {
+    r#"{"organic":[
+        {"title":"Serper Async Guide","url":"ignored","link":"https://serper.example/async","snippet":"Google organic hit via Serper","position":1}
+    ]}"#
+    .to_string()
 }
 
 struct PiEnv {
@@ -301,13 +308,13 @@ fn e2e_keyless_path_with_no_keys() {
     let harness = TestHarness::new("e2e_keyless_path_with_no_keys");
     harness
         .log()
-        .info("setup", "no keys anywhere; duckduckgo answers");
+        .info("setup", "no keys anywhere; bing answers first");
     let server = harness.start_mock_http_server();
-    server.add_route("GET", "/html/", {
+    server.add_route("GET", "/search", {
         MockHttpResponse {
             status: 200,
             headers: vec![("Content-Type".to_string(), "text/html".to_string())],
-            body: ddg_html_page().into_bytes(),
+            body: bing_html_page().into_bytes(),
         }
     });
     let env = PiEnv::new(&harness, "keyless");
@@ -322,10 +329,7 @@ fn e2e_keyless_path_with_no_keys() {
     );
 
     let binary = std::path::PathBuf::from(env!("CARGO_BIN_EXE_pi"));
-    let child = env.spawn(
-        &binary,
-        &[("PI_WEBSEARCH_BASE_DUCKDUCKGO", server.base_url())],
-    );
+    let child = env.spawn(&binary, &[("PI_WEBSEARCH_BASE_BING", server.base_url())]);
     let (stdout, stderr) = run_to_finish(child, 90);
     harness.log().info_ctx("verify", "process finished", |ctx| {
         ctx.push(("stdout".to_string(), stdout.clone()));
@@ -347,11 +351,154 @@ fn e2e_keyless_path_with_no_keys() {
     let body = String::from_utf8_lossy(&model_bound.body);
     assert!(
         body.contains("example.com/doc"),
-        "decoded duckduckgo redirect URL reaches the model: {}",
+        "decoded bing redirect URL reaches the model: {}",
         body.chars().take(400).collect::<String>()
     );
-    assert!(body.contains("duckduckgo"), "source attribution present");
+    assert!(body.contains("bing"), "source attribution present");
     finish_case(&harness, "e2e_keyless_path");
+}
+
+#[test]
+fn e2e_sequential_searches_round_robin_brave_then_serper() {
+    let harness = TestHarness::new("e2e_sequential_searches_round_robin_brave_then_serper");
+    harness
+        .log()
+        .info("setup", "two back-to-back searches rotate brave -> serper");
+    let server = harness.start_mock_http_server();
+    server.add_route(
+        "GET",
+        "/res/v1/web/search",
+        json_response(200, &brave_results_body()),
+    );
+    server.add_route(
+        "POST",
+        "/search",
+        json_response(200, &serper_results_body()),
+    );
+
+    let env = PiEnv::new(&harness, "round-robin");
+    env.write_models(&server.base_url());
+    server.add_route_queue(
+        "POST",
+        "/v1/chat/completions",
+        vec![
+            sse_response(web_search_call_sse_body("first rust query")),
+            sse_response(web_search_call_sse_body("second rust query")),
+            sse_response(text_sse_body("round-robin complete")),
+        ],
+    );
+
+    let binary = std::path::PathBuf::from(env!("CARGO_BIN_EXE_pi"));
+    let child = env.spawn(
+        &binary,
+        &[
+            ("BRAVE_API_KEY", "brave-test".to_string()),
+            ("SERPER_API_KEY", "serper-test".to_string()),
+            ("PI_WEBSEARCH_BASE_BRAVE", server.base_url()),
+            ("PI_WEBSEARCH_BASE_SERPER", server.base_url()),
+        ],
+    );
+    let (stdout, stderr) = run_to_finish(child, 90);
+    assert!(
+        stdout.contains("round-robin complete"),
+        "turn completes: {stdout}\n{stderr}"
+    );
+    let search_hits: Vec<String> = server
+        .requests()
+        .into_iter()
+        .filter(|r| r.path != "/v1/chat/completions")
+        .map(|r| format!("{} {}", r.method, r.path))
+        .collect();
+    assert_eq!(search_hits.len(), 2, "two search hits: {search_hits:?}");
+    assert!(
+        search_hits[0].starts_with("GET /res/v1/web/search"),
+        "first search hits brave: {search_hits:?}"
+    );
+    assert_eq!(
+        search_hits[1], "POST /search",
+        "second sequential search rotates to serper: {search_hits:?}"
+    );
+    finish_case(&harness, "e2e_round_robin");
+}
+
+#[test]
+fn e2e_quota_402_sidelines_brave_and_falls_back_to_serper() {
+    let harness = TestHarness::new("e2e_quota_402_sidelines_brave_and_falls_back_to_serper");
+    harness.log().info(
+        "setup",
+        "brave returns 402; falls back to serper and sidelines brave",
+    );
+    let server = harness.start_mock_http_server();
+    server.add_route(
+        "GET",
+        "/res/v1/web/search",
+        json_response(402, r#"{"error":"quota exhausted"}"#),
+    );
+    server.add_route(
+        "POST",
+        "/search",
+        json_response(200, &serper_results_body()),
+    );
+    server.add_route(
+        "GET",
+        "/search",
+        MockHttpResponse {
+            status: 200,
+            headers: vec![("Content-Type".to_string(), "text/html".to_string())],
+            body: bing_html_page().into_bytes(),
+        },
+    );
+
+    let env = PiEnv::new(&harness, "quota-402");
+    env.write_models(&server.base_url());
+    server.add_route_queue(
+        "POST",
+        "/v1/chat/completions",
+        vec![
+            sse_response(web_search_call_sse_body("first quota query")),
+            sse_response(web_search_call_sse_body("second quota query")),
+            sse_response(text_sse_body("quota fallback complete")),
+        ],
+    );
+
+    let binary = std::path::PathBuf::from(env!("CARGO_BIN_EXE_pi"));
+    let child = env.spawn(
+        &binary,
+        &[
+            ("BRAVE_API_KEY", "brave-test".to_string()),
+            ("SERPER_API_KEY", "serper-test".to_string()),
+            ("PI_WEBSEARCH_BASE_BRAVE", server.base_url()),
+            ("PI_WEBSEARCH_BASE_SERPER", server.base_url()),
+            ("PI_WEBSEARCH_BASE_BING", server.base_url()),
+        ],
+    );
+    let (stdout, stderr) = run_to_finish(child, 90);
+    assert!(
+        stdout.contains("quota fallback complete"),
+        "turn completes: {stdout}\n{stderr}"
+    );
+    let search_hits: Vec<String> = server
+        .requests()
+        .into_iter()
+        .filter(|r| r.path != "/v1/chat/completions")
+        .map(|r| format!("{} {}", r.method, r.path))
+        .collect();
+    // Call 1: brave (402 -> sidelined) -> serper (200).
+    // Call 2 (sequential): rotates past serper to bing (200), never retrying brave.
+    assert_eq!(search_hits.len(), 3, "search hits: {search_hits:?}");
+    assert!(
+        search_hits[0].starts_with("GET /res/v1/web/search"),
+        "first attempt hits brave: {search_hits:?}"
+    );
+    assert_eq!(
+        search_hits[1], "POST /search",
+        "402 falls through to serper: {search_hits:?}"
+    );
+    assert!(
+        search_hits[2].starts_with("GET /search"),
+        "next sequential search rotates to bing without retrying sidelined brave: {search_hits:?}"
+    );
+    finish_case(&harness, "e2e_quota_402");
 }
 
 #[test]
