@@ -1,13 +1,20 @@
 //! Built-in web search (bd-cv653.2.1): a multi-provider chain with automatic
-//! fallback, keyless public rungs, and site-aware filtering.
+//! fallback, keyless public rungs, sequential burst round-robin, and site-aware
+//! filtering.
 //!
-//! `auto` walks the configured chain in order — paid providers with keys
-//! first, keyless public endpoints (duckduckgo/startpage/mojeek) last — with
-//! per-provider circuit breaking (2 consecutive failures sideline a rung for
-//! 5 minutes). Results are deduped by canonical URL and capped per domain.
-//! Every result carries the provider that answered (`source`).
+//! `auto` walks the configured hierarchy in order — paid/keyed providers first
+//! (`perplexity`, `brave`, `serper`, `tavily`, `exa`, `jina`, `kagi`, `youcom`),
+//! keyless public endpoints (`bing`, `mojeek`, `yahoo`, `duckduckgo`,
+//! `startpage`) last. Isolated requests stick to the top healthy provider and
+//! move down when credits or rate limits fail; rapid sequential requests within
+//! the burst window round-robin across eligible healthy providers in hierarchy
+//! order. Per-provider circuit breaking sidelines failing rungs for 5 minutes
+//! (immediately on HTTP 402 quota exhaustion, after 2 consecutive failures on
+//! 429 or HTTP errors). Results are deduped by canonical URL and capped per
+//! domain. Every result carries the provider that answered (`source`).
 
 use crate::error::Error;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -46,6 +53,9 @@ pub enum RungError {
     Parse(String),
     /// Rate limited; the circuit breaker will cool this rung down.
     RateLimited,
+    /// Quota/credits exhausted (HTTP 402); sideline immediately so traffic moves
+    /// down the hierarchy without another round-trip.
+    QuotaExhausted,
 }
 
 impl std::fmt::Display for RungError {
@@ -55,6 +65,7 @@ impl std::fmt::Display for RungError {
             Self::Http(msg) => write!(f, "http: {msg}"),
             Self::Parse(msg) => write!(f, "parse: {msg}"),
             Self::RateLimited => write!(f, "rate limited"),
+            Self::QuotaExhausted => write!(f, "quota exhausted"),
         }
     }
 }
@@ -79,18 +90,21 @@ pub type RungFuture<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<Vec<SearchResult>, RungError>> + Send + 'a>,
 >;
 
-/// The default chain order: keyed providers first, keyless publics last.
+/// The default hierarchy order: keyed providers first, keyless publics last.
 pub const DEFAULT_CHAIN: &[&str] = &[
     "perplexity",
     "brave",
+    "serper",
     "tavily",
     "exa",
     "jina",
     "kagi",
     "youcom",
+    "bing",
+    "mojeek",
+    "yahoo",
     "duckduckgo",
     "startpage",
-    "mojeek",
 ];
 
 fn env_key(keys: &[&str]) -> Option<String> {
@@ -168,6 +182,9 @@ fn perplexity_run<'a>(
             .send()
             .await
             .map_err(|e| rung_http_error(&e))?;
+        if response.status() == 402 {
+            return Err(RungError::QuotaExhausted);
+        }
         if response.status() == 429 {
             return Err(RungError::RateLimited);
         }
@@ -240,6 +257,9 @@ fn brave_run<'a>(
             .send()
             .await
             .map_err(|e| rung_http_error(&e))?;
+        if response.status() == 402 {
+            return Err(RungError::QuotaExhausted);
+        }
         if response.status() == 429 {
             return Err(RungError::RateLimited);
         }
@@ -311,6 +331,9 @@ fn tavily_run<'a>(
             .send()
             .await
             .map_err(|e| rung_http_error(&e))?;
+        if response.status() == 402 {
+            return Err(RungError::QuotaExhausted);
+        }
         if response.status() == 429 {
             return Err(RungError::RateLimited);
         }
@@ -380,6 +403,9 @@ fn exa_run<'a>(
             .send()
             .await
             .map_err(|e| rung_http_error(&e))?;
+        if response.status() == 402 {
+            return Err(RungError::QuotaExhausted);
+        }
         if response.status() == 429 {
             return Err(RungError::RateLimited);
         }
@@ -447,6 +473,9 @@ fn jina_run<'a>(
             .send()
             .await
             .map_err(|e| rung_http_error(&e))?;
+        if response.status() == 402 {
+            return Err(RungError::QuotaExhausted);
+        }
         if response.status() == 429 {
             return Err(RungError::RateLimited);
         }
@@ -512,6 +541,9 @@ fn kagi_run<'a>(
             .send()
             .await
             .map_err(|e| rung_http_error(&e))?;
+        if response.status() == 402 {
+            return Err(RungError::QuotaExhausted);
+        }
         if response.status() == 429 {
             return Err(RungError::RateLimited);
         }
@@ -587,6 +619,9 @@ fn youcom_run<'a>(
             .send()
             .await
             .map_err(|e| rung_http_error(&e))?;
+        if response.status() == 402 {
+            return Err(RungError::QuotaExhausted);
+        }
         if response.status() == 429 {
             return Err(RungError::RateLimited);
         }
@@ -637,7 +672,236 @@ fn youcom_run<'a>(
     })
 }
 
+/// Serper.dev Google Search (`POST {base}/search`, `X-API-KEY`). Organic hits
+/// live under `organic[]` with `title`, `link`, and `snippet`.
+fn serper_run<'a>(
+    client: &'a crate::http::client::Client,
+    query: &'a str,
+    filters: &'a SearchFilters,
+    key: Option<&'a str>,
+) -> RungFuture<'a> {
+    let key = key.map(str::to_string);
+    let body = json!({
+        "q": with_site(query, filters),
+        "num": filters.limit.min(20),
+    });
+    Box::pin(async move {
+        let Some(key) = key else {
+            return Err(RungError::NoKey);
+        };
+        let url = format!(
+            "{}/search",
+            base_url_for("serper", "https://google.serper.dev")
+        );
+        let response = client
+            .post(&url)
+            .header("X-API-KEY", key)
+            .json(&body)
+            .map_err(|e| RungError::Http(e.to_string()))?
+            .send()
+            .await
+            .map_err(|e| rung_http_error(&e))?;
+        if response.status() == 402 {
+            return Err(RungError::QuotaExhausted);
+        }
+        if response.status() == 429 {
+            return Err(RungError::RateLimited);
+        }
+        if response.status() != 200 {
+            return Err(RungError::Http(format!("status {}", response.status())));
+        }
+        let text = response
+            .text_limited(1024 * 1024)
+            .await
+            .map_err(|e| RungError::Http(e.to_string()))?;
+        let value: Value =
+            serde_json::from_str(&text).map_err(|e| RungError::Parse(e.to_string()))?;
+        let mut results = Vec::new();
+        if let Some(items) = value.get("organic").and_then(Value::as_array) {
+            for item in items {
+                let link = item.get("link").and_then(Value::as_str).unwrap_or_default();
+                if link.is_empty() {
+                    continue;
+                }
+                let title = item
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let snippet: String = item
+                    .get("snippet")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(500)
+                    .collect();
+                results.push(SearchResult {
+                    title: title.to_string(),
+                    url: link.to_string(),
+                    snippet,
+                    source: "serper".to_string(),
+                });
+            }
+        }
+        if results.is_empty() {
+            return Err(RungError::Parse("no organic results".to_string()));
+        }
+        Ok(results)
+    })
+}
+
 // === Keyless public rungs (HTML scrapers; defensive, parse-what-you-can) ===
+
+fn bing_run<'a>(
+    client: &'a crate::http::client::Client,
+    query: &'a str,
+    filters: &'a SearchFilters,
+    _key: Option<&'a str>,
+) -> RungFuture<'a> {
+    let url = format!(
+        "{}/search?q={}",
+        base_url_for("bing", "https://www.bing.com"),
+        urlencoded(&with_site(query, filters))
+    );
+    Box::pin(async move {
+        let response = client
+            .get(&url)
+            .header("User-Agent", "Mozilla/5.0 (compatible; pi-agent)")
+            .send()
+            .await
+            .map_err(|e| rung_http_error(&e))?;
+        if response.status() == 429 {
+            return Err(RungError::RateLimited);
+        }
+        if response.status() != 200 {
+            return Err(RungError::Http(format!("status {}", response.status())));
+        }
+        let html = response
+            .text_limited(2 * 1024 * 1024)
+            .await
+            .map_err(|e| RungError::Http(e.to_string()))?;
+        let mut results = Vec::new();
+        let mut rest = html.as_str();
+        while let Some(pos) = rest.find("b_algo") {
+            let after_marker = &rest[pos + 6..];
+            let block_end = after_marker.find("</li>").unwrap_or(after_marker.len());
+            let block = &after_marker[..block_end];
+            rest = &after_marker[block_end..];
+            let Some(href_pos) = block.find("href=\"") else {
+                continue;
+            };
+            let after_href = &block[href_pos + 6..];
+            let Some(href_end) = after_href.find('"') else {
+                continue;
+            };
+            let href = &after_href[..href_end];
+            let Some(tag_close) = after_href[href_end..].find('>') else {
+                continue;
+            };
+            let title_start = href_end + tag_close + 1;
+            let Some(title_end_rel) = after_href[title_start..].find("</a>") else {
+                continue;
+            };
+            let title = strip_tags(&after_href[title_start..title_start + title_end_rel]);
+            let link = decode_bing_redirect(href);
+            if !link.starts_with("http") {
+                continue;
+            }
+            let snippet = block
+                .find("<p")
+                .and_then(|p_pos| {
+                    let after_p = &block[p_pos..];
+                    let open_end = after_p.find('>')?;
+                    let body = &after_p[open_end + 1..];
+                    let close = body.find("</p>")?;
+                    Some(strip_tags(&body[..close]))
+                })
+                .unwrap_or_default();
+            results.push(SearchResult {
+                title,
+                url: link,
+                snippet: snippet.chars().take(500).collect(),
+                source: "bing".to_string(),
+            });
+            if results.len() >= 25 {
+                break;
+            }
+        }
+        if results.is_empty() {
+            return Err(RungError::Parse("no result rows".to_string()));
+        }
+        Ok(results)
+    })
+}
+
+fn yahoo_run<'a>(
+    client: &'a crate::http::client::Client,
+    query: &'a str,
+    filters: &'a SearchFilters,
+    _key: Option<&'a str>,
+) -> RungFuture<'a> {
+    let url = format!(
+        "{}/search?p={}",
+        base_url_for("yahoo", "https://search.yahoo.com"),
+        urlencoded(&with_site(query, filters))
+    );
+    Box::pin(async move {
+        let response = client
+            .get(&url)
+            .header("User-Agent", "Mozilla/5.0 (compatible; pi-agent)")
+            .send()
+            .await
+            .map_err(|e| rung_http_error(&e))?;
+        if response.status() == 429 {
+            return Err(RungError::RateLimited);
+        }
+        if response.status() != 200 {
+            return Err(RungError::Http(format!("status {}", response.status())));
+        }
+        let html = response
+            .text_limited(2 * 1024 * 1024)
+            .await
+            .map_err(|e| RungError::Http(e.to_string()))?;
+        let mut results = Vec::new();
+        let mut rest = html.as_str();
+        while let Some(pos) = rest.find("ac-algo") {
+            let after_marker = &rest[pos + 7..];
+            let Some(href_pos) = after_marker.find("href=\"") else {
+                break;
+            };
+            let after_href = &after_marker[href_pos + 6..];
+            let Some(href_end) = after_href.find('"') else {
+                break;
+            };
+            let href = &after_href[..href_end];
+            let Some(tag_close) = after_href[href_end..].find('>') else {
+                break;
+            };
+            let title_start = href_end + tag_close + 1;
+            let Some(title_end_rel) = after_href[title_start..].find("</a>") else {
+                break;
+            };
+            let title = strip_tags(&after_href[title_start..title_start + title_end_rel]);
+            let link = decode_yahoo_redirect(href);
+            rest = &after_href[title_start + title_end_rel..];
+            if !link.starts_with("http") {
+                continue;
+            }
+            results.push(SearchResult {
+                title,
+                url: link,
+                snippet: String::new(),
+                source: "yahoo".to_string(),
+            });
+            if results.len() >= 25 {
+                break;
+            }
+        }
+        if results.is_empty() {
+            return Err(RungError::Parse("no result rows".to_string()));
+        }
+        Ok(results)
+    })
+}
 
 fn duckduckgo_run<'a>(
     client: &'a crate::http::client::Client,
@@ -877,6 +1141,24 @@ pub fn all_rungs() -> HashMap<&'static str, ProviderRung> {
         run: youcom_run,
     });
     add(ProviderRung {
+        name: "serper",
+        env_keys: &["SERPER_API_KEY"],
+        keyless: false,
+        run: serper_run,
+    });
+    add(ProviderRung {
+        name: "bing",
+        env_keys: &[],
+        keyless: true,
+        run: bing_run,
+    });
+    add(ProviderRung {
+        name: "yahoo",
+        env_keys: &[],
+        keyless: true,
+        run: yahoo_run,
+    });
+    add(ProviderRung {
         name: "duckduckgo",
         env_keys: &[],
         keyless: true,
@@ -928,13 +1210,63 @@ static CIRCUIT_FAILURES: std::sync::LazyLock<
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 const CIRCUIT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(300);
+const CIRCUIT_OPEN_THRESHOLD: u32 = 2;
+/// Rapid sequential requests within this window round-robin across eligible
+/// healthy providers; after a quiet gap, requests return to the top of the
+/// hierarchy.
+const BURST_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[derive(Debug, Default)]
+struct BurstScheduler {
+    last_search_at: Option<std::time::Instant>,
+    last_provider: Option<String>,
+}
+
+impl BurstScheduler {
+    fn select_order<'a>(
+        &self,
+        eligible: &[&'a str],
+        now: std::time::Instant,
+        window: std::time::Duration,
+    ) -> Vec<&'a str> {
+        if eligible.is_empty() {
+            return Vec::new();
+        }
+        let start = match (self.last_search_at, self.last_provider.as_deref()) {
+            (Some(previous_at), Some(previous_provider))
+                if now.saturating_duration_since(previous_at) < window =>
+            {
+                eligible
+                    .iter()
+                    .position(|name| *name == previous_provider)
+                    .map_or(0, |index| (index + 1) % eligible.len())
+            }
+            _ => 0,
+        };
+        let mut ordered = Vec::with_capacity(eligible.len());
+        for offset in 0..eligible.len() {
+            ordered.push(eligible[(start + offset) % eligible.len()]);
+        }
+        ordered
+    }
+
+    fn record_success(&mut self, provider: &str, now: std::time::Instant) {
+        self.last_search_at = Some(now);
+        self.last_provider = Some(provider.to_string());
+    }
+}
+
+static BURST_SCHEDULER: std::sync::LazyLock<std::sync::Mutex<BurstScheduler>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(BurstScheduler::default()));
 
 fn rung_available(name: &str) -> bool {
     let Ok(map) = CIRCUIT_FAILURES.lock() else {
         return true;
     };
     match map.get(name) {
-        Some((count, since)) if *count >= 2 => since.elapsed() >= CIRCUIT_COOLDOWN,
+        Some((count, since)) if *count >= CIRCUIT_OPEN_THRESHOLD => {
+            since.elapsed() >= CIRCUIT_COOLDOWN
+        }
         _ => true,
     }
 }
@@ -949,9 +1281,28 @@ fn rung_report_failure(name: &str) {
     }
 }
 
+fn rung_sideline(name: &str) {
+    if let Ok(mut map) = CIRCUIT_FAILURES.lock() {
+        map.insert(
+            name.to_string(),
+            (CIRCUIT_OPEN_THRESHOLD, std::time::Instant::now()),
+        );
+    }
+}
+
 fn rung_report_success(name: &str) {
     if let Ok(mut map) = CIRCUIT_FAILURES.lock() {
         map.remove(name);
+    }
+}
+
+/// Clear process-local circuit breakers and burst rotation state (tests).
+pub fn reset_search_state() {
+    if let Ok(mut map) = CIRCUIT_FAILURES.lock() {
+        map.clear();
+    }
+    if let Ok(mut scheduler) = BURST_SCHEDULER.lock() {
+        *scheduler = BurstScheduler::default();
     }
 }
 
@@ -962,7 +1313,7 @@ pub async fn search(
     provider: Option<&str>,
 ) -> Result<(Vec<SearchResult>, String), Error> {
     let rungs = all_rungs();
-    let order: Vec<&str> = match provider {
+    let pinned = match provider {
         Some(name) if name != "auto" => {
             if !rungs.contains_key(name) {
                 return Err(Error::validation(format!(
@@ -970,26 +1321,65 @@ pub async fn search(
                     DEFAULT_CHAIN.join(", ")
                 )));
             }
-            vec![name]
+            Some(name)
         }
-        _ => DEFAULT_CHAIN.to_vec(),
+        _ => None,
     };
 
     let mut notes: Vec<String> = Vec::new();
-    for name in &order {
+    let candidates: Vec<(&str, Option<String>)> = if let Some(name) = pinned {
         let rung = &rungs[name];
         if !rung_available(name) {
-            notes.push(format!("{name}: circuit open (recent failures)"));
-            continue;
+            return Err(Error::tool(
+                "web_search",
+                format!("All web search providers failed:\n{name}: circuit open (recent failures)"),
+            ));
         }
         let key = env_key(rung.env_keys);
         if key.is_none() && !rung.keyless {
-            notes.push(format!(
-                "{name}: no key (set {})",
-                rung.env_keys.join(" or ")
+            return Err(Error::tool(
+                "web_search",
+                format!(
+                    "All web search providers failed:\n{name}: no key (set {})",
+                    rung.env_keys.join(" or ")
+                ),
             ));
-            continue;
         }
+        vec![(name, key)]
+    } else {
+        let mut eligible: Vec<&str> = Vec::new();
+        let mut keys_by_name: HashMap<&str, Option<String>> = HashMap::new();
+        for &name in DEFAULT_CHAIN {
+            let rung = &rungs[name];
+            if !rung_available(name) {
+                notes.push(format!("{name}: circuit open (recent failures)"));
+                continue;
+            }
+            let key = env_key(rung.env_keys);
+            if key.is_none() && !rung.keyless {
+                notes.push(format!(
+                    "{name}: no key (set {})",
+                    rung.env_keys.join(" or ")
+                ));
+                continue;
+            }
+            eligible.push(name);
+            keys_by_name.insert(name, key);
+        }
+        let ordered = BURST_SCHEDULER.lock().map_or_else(
+            |_| eligible.clone(),
+            |scheduler| scheduler.select_order(&eligible, std::time::Instant::now(), BURST_WINDOW),
+        );
+        let mut pairs = Vec::with_capacity(ordered.len());
+        for name in ordered {
+            let key = keys_by_name.remove(name).flatten();
+            pairs.push((name, key));
+        }
+        pairs
+    };
+
+    for (name, key) in candidates {
+        let rung = &rungs[name];
         let outcome = (rung.run)(
             &crate::http::client::Client::new(),
             query,
@@ -1000,12 +1390,19 @@ pub async fn search(
         match outcome {
             Ok(mut results) => {
                 rung_report_success(name);
+                if pinned.is_none()
+                    && let Ok(mut scheduler) = BURST_SCHEDULER.lock()
+                {
+                    scheduler.record_success(name, std::time::Instant::now());
+                }
                 post_process(&mut results, filters);
-                return Ok((results, (*name).to_string()));
+                return Ok((results, name.to_string()));
             }
             Err(err) => {
-                if matches!(err, RungError::RateLimited | RungError::Http(_)) {
-                    rung_report_failure(name);
+                match err {
+                    RungError::QuotaExhausted => rung_sideline(name),
+                    RungError::RateLimited | RungError::Http(_) => rung_report_failure(name),
+                    RungError::NoKey | RungError::Parse(_) => {}
                 }
                 notes.push(format!("{name}: {err}"));
             }
@@ -1076,35 +1473,69 @@ fn urlencoded(input: &str) -> String {
     out
 }
 
+fn percent_decode(encoded: &str) -> String {
+    let mut out = String::with_capacity(encoded.len());
+    let bytes = encoded.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = &encoded[i + 1..i + 3];
+                if let Ok(value) = u8::from_str_radix(hex, 16) {
+                    out.push(value as char);
+                }
+                i += 3;
+            }
+            b'+' => {
+                out.push(' ');
+                i += 1;
+            }
+            other => {
+                out.push(other as char);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 /// DuckDuckGo result links come wrapped as `//duckduckgo.com/l/?uddg=<urlencoded>`.
 fn decode_ddg_redirect(href: &str) -> String {
     if let Some((_, query)) = href.split_once("uddg=") {
         let encoded = query.split('&').next().unwrap_or("");
-        let mut out = String::with_capacity(encoded.len());
-        let bytes = encoded.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'%' if i + 2 < bytes.len() => {
-                    let hex = &encoded[i + 1..i + 3];
-                    if let Ok(value) = u8::from_str_radix(hex, 16) {
-                        out.push(value as char);
-                    }
-                    i += 3;
-                }
-                b'+' => {
-                    out.push(' ');
-                    i += 1;
-                }
-                other => {
-                    out.push(other as char);
-                    i += 1;
-                }
-            }
-        }
-        return out;
+        return percent_decode(encoded);
     }
     href.to_string()
+}
+
+/// Bing result links may come wrapped as `https://www.bing.com/ck/a?...&u=a1<base64url>&...`.
+fn decode_bing_redirect(href: &str) -> String {
+    let Some((_, tail)) = href.split_once("u=a1") else {
+        return href.to_string();
+    };
+    let encoded = tail.split('&').next().unwrap_or("");
+    let encoded = encoded.trim_end_matches('=');
+    let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded) else {
+        return href.to_string();
+    };
+    match String::from_utf8(bytes) {
+        Ok(url) if url.starts_with("http") => url,
+        _ => href.to_string(),
+    }
+}
+
+/// Yahoo result links may come wrapped as `https://r.search.yahoo.com/.../RU=<urlencoded>/RK=...`.
+fn decode_yahoo_redirect(href: &str) -> String {
+    let Some((_, tail)) = href.split_once("/RU=") else {
+        return href.to_string();
+    };
+    let encoded = tail.split('/').next().unwrap_or("");
+    let decoded = percent_decode(encoded);
+    if decoded.starts_with("http") {
+        decoded
+    } else {
+        href.to_string()
+    }
 }
 
 fn rung_http_error(err: &Error) -> RungError {
@@ -1162,12 +1593,13 @@ impl crate::tools::Tool for WebSearchTool {
 
     fn description(&self) -> &str {
         "Search the web. One query walks a ranked provider chain (perplexity, \
-         brave, tavily, exa, jina, kagi, youcom, then keyless duckduckgo/startpage/\
-         mojeek) with automatic fallback — the first rung with credentials and \
-         a healthy circuit answers. Returns ranked results (title, url, \
-         snippet, source provider). Optional: `provider` pins one rung, \
-         `site:` restricts to a host, `limit` caps results (default 10). \
-         Pair with `read` on a result URL for full page content."
+         brave, serper, tavily, exa, jina, kagi, youcom, then keyless bing/\
+         mojeek/yahoo/duckduckgo/startpage) with automatic fallback and burst \
+         round-robin on rapid sequential calls — isolated calls stick to the \
+         top healthy provider and move down on quota/errors. Returns ranked \
+         results (title, url, snippet, source provider). Optional: `provider` \
+         pins one rung, `site:` restricts to a host, `limit` caps results \
+         (default 10). Pair with `read` on a result URL for full page content."
     }
 
     fn parameters(&self) -> Value {
@@ -1177,7 +1609,7 @@ impl crate::tools::Tool for WebSearchTool {
                 "query": {"type": "string", "description": "The search query"},
                 "provider": {
                     "type": "string",
-                    "description": "Pin one provider (perplexity|brave|tavily|exa|jina|kagi|youcom|duckduckgo|startpage|mojeek); default 'auto' walks the chain"
+                    "description": "Pin one provider (perplexity|brave|serper|tavily|exa|jina|kagi|youcom|bing|mojeek|yahoo|duckduckgo|startpage); default 'auto' walks the chain"
                 },
                 "site": {"type": "string", "description": "Restrict results to a host (site: filter)"},
                 "after": {"type": "string", "description": "YYYY-MM-DD recency filter where supported"},
@@ -1331,5 +1763,92 @@ mod tests {
     #[test]
     fn strip_tags_cleans() {
         assert_eq!(strip_tags("<b>bold</b> and <i>calm</i>"), "bold and calm");
+    }
+
+    #[test]
+    fn decode_bing_and_yahoo_redirects() {
+        let bing = "https://www.bing.com/ck/a?!&&u=a1aHR0cHM6Ly90b2tpby5ycy90dXRvcmlhbA&ntb=1";
+        assert_eq!(decode_bing_redirect(bing), "https://tokio.rs/tutorial");
+        assert_eq!(
+            decode_bing_redirect("https://docs.rs/tokio"),
+            "https://docs.rs/tokio"
+        );
+
+        let yahoo = "https://r.search.yahoo.com/_ylt=a/RU=https%3a%2f%2ftokio.rs%2fguide/RK=2/RS=z";
+        assert_eq!(decode_yahoo_redirect(yahoo), "https://tokio.rs/guide");
+        assert_eq!(
+            decode_yahoo_redirect("https://smol.rs/"),
+            "https://smol.rs/"
+        );
+    }
+
+    #[test]
+    fn burst_scheduler_round_robins_in_sequence_and_resets_after_idle() {
+        let eligible = ["brave", "serper", "bing", "mojeek", "yahoo"];
+        let window = std::time::Duration::from_secs(30);
+        let t0 = std::time::Instant::now();
+        let mut scheduler = BurstScheduler::default();
+
+        // Isolated first call sticks to the top of the hierarchy.
+        assert_eq!(
+            scheduler.select_order(&eligible, t0, window),
+            vec!["brave", "serper", "bing", "mojeek", "yahoo"]
+        );
+        scheduler.record_success("brave", t0);
+
+        // Rapid sequential calls within the burst window rotate in order.
+        let t1 = t0 + std::time::Duration::from_secs(2);
+        assert_eq!(
+            scheduler.select_order(&eligible, t1, window),
+            vec!["serper", "bing", "mojeek", "yahoo", "brave"]
+        );
+        scheduler.record_success("serper", t1);
+
+        let t2 = t1 + std::time::Duration::from_secs(2);
+        assert_eq!(
+            scheduler.select_order(&eligible, t2, window),
+            vec!["bing", "mojeek", "yahoo", "brave", "serper"]
+        );
+        scheduler.record_success("bing", t2);
+
+        let t3 = t2 + std::time::Duration::from_secs(2);
+        assert_eq!(
+            scheduler.select_order(&eligible, t3, window),
+            vec!["mojeek", "yahoo", "brave", "serper", "bing"]
+        );
+        scheduler.record_success("mojeek", t3);
+
+        let t4 = t3 + std::time::Duration::from_secs(2);
+        assert_eq!(
+            scheduler.select_order(&eligible, t4, window),
+            vec!["yahoo", "brave", "serper", "bing", "mojeek"]
+        );
+        scheduler.record_success("yahoo", t4);
+
+        // Wraps back to brave if burst continues.
+        let t5 = t4 + std::time::Duration::from_secs(2);
+        assert_eq!(
+            scheduler.select_order(&eligible, t5, window),
+            vec!["brave", "serper", "bing", "mojeek", "yahoo"]
+        );
+        scheduler.record_success("brave", t5);
+
+        // After the burst window expires, requests stick back to the top.
+        let t_later = t5 + std::time::Duration::from_secs(31);
+        assert_eq!(
+            scheduler.select_order(&eligible, t_later, window),
+            vec!["brave", "serper", "bing", "mojeek", "yahoo"]
+        );
+
+        // When brave is sidelined (absent from eligible), top-down moves to serper.
+        let without_brave = ["serper", "bing", "mojeek", "yahoo"];
+        assert_eq!(
+            scheduler.select_order(
+                &without_brave,
+                t5 + std::time::Duration::from_secs(1),
+                window
+            ),
+            vec!["serper", "bing", "mojeek", "yahoo"]
+        );
     }
 }
