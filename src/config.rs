@@ -61,6 +61,9 @@ pub struct Config {
     /// Env override: `PI_NO_MOUSE_CAPTURE=1` (or `0` to re-enable mouse capture).
     #[serde(alias = "disableMouseCapture", alias = "noMouseCapture")]
     pub disable_mouse_capture: Option<bool>,
+    /// Interactive FrankenTUI screen mode (`inline` scrollback-native by default, or `fullscreen`).
+    #[serde(alias = "screenMode")]
+    pub screen_mode: Option<ScreenModeSetting>,
     /// Maximum tool-call iterations per agent turn (`0` disables the cap and
     /// the 80% handoff prompt).
     #[serde(alias = "maxToolIterations")]
@@ -1132,6 +1135,17 @@ pub enum MarkdownSpacing {
     Compact,
 }
 
+/// Interactive FrankenTUI screen mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenModeSetting {
+    /// Scrollback-native inline mode: finished turns flush into terminal scrollback.
+    #[default]
+    Inline,
+    /// Alternate-screen full-screen viewport.
+    Fullscreen,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TerminalSettings {
@@ -1372,6 +1386,7 @@ impl Config {
             hide_thinking_block: other.hide_thinking_block.or(base.hide_thinking_block),
             show_hardware_cursor: other.show_hardware_cursor.or(base.show_hardware_cursor),
             disable_mouse_capture: other.disable_mouse_capture.or(base.disable_mouse_capture),
+            screen_mode: other.screen_mode.or(base.screen_mode),
             max_tool_iterations: other.max_tool_iterations.or(base.max_tool_iterations),
             max_tool_iterations_by_model: merge_usize_map(
                 base.max_tool_iterations_by_model,
@@ -1970,6 +1985,12 @@ impl Config {
             .unwrap_or_default()
     }
 
+    /// Resolved FrankenTUI screen mode (defaults to scrollback-native inline).
+    #[must_use]
+    pub fn screen_mode(&self) -> ScreenModeSetting {
+        self.screen_mode.unwrap_or_default()
+    }
+
     pub fn enable_skill_commands(&self) -> bool {
         self.enable_skill_commands.unwrap_or(true)
     }
@@ -2557,6 +2578,7 @@ const TYPESCRIPT_PI_SETTING_KEYS: &[&str] = &[
     "retry.provider.maxRetries",
     "retry.provider.maxRetryDelayMs",
     "retry.provider.timeoutMs",
+    "screenMode",
     "selfUpdateCommand",
     "sessionDir",
     "sessionShareDestination",
@@ -6877,6 +6899,23 @@ mod tests {
         let merged = Config::merge(base, other);
         assert_eq!(merged.markdown_spacing(), MarkdownSpacing::Compact);
         assert_eq!(merged.markdown_code_block_indent(), 4);
+    }
+
+    #[test]
+    fn screen_mode_defaults_to_inline_and_deserializes_fullscreen() {
+        use super::ScreenModeSetting;
+        let default_cfg: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(default_cfg.screen_mode(), ScreenModeSetting::Inline);
+
+        let full_cfg: Config = serde_json::from_str(r#"{"screenMode":"fullscreen"}"#).unwrap();
+        assert_eq!(full_cfg.screen_mode(), ScreenModeSetting::Fullscreen);
+
+        let merged = Config::merge(full_cfg, default_cfg);
+        assert_eq!(merged.screen_mode(), ScreenModeSetting::Fullscreen);
+
+        let override_cfg: Config = serde_json::from_str(r#"{"screenMode":"inline"}"#).unwrap();
+        let merged_override = Config::merge(merged, override_cfg);
+        assert_eq!(merged_override.screen_mode(), ScreenModeSetting::Inline);
     }
 
     // ── check_for_updates config ──────────────────────────────────────

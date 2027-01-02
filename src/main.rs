@@ -2985,10 +2985,16 @@ async fn run(
             options.session_dir.as_deref(),
             &Config::global_dir(),
         );
+        let ftui_inline = resolve_ftui_inline(
+            cli.inline,
+            cli.fullscreen,
+            cli.web_remote_mode == pi::web_remote::WebRemoteMode::Terminal,
+            config.screen_mode(),
+        );
         return pi::interactive_ftui::run(
             options,
             &theme,
-            cli.inline,
+            ftui_inline,
             ftui_models,
             ftui_sessions,
             pi::interactive_ftui::FtuiSettings {
@@ -3904,6 +3910,24 @@ fn prepare_web_companion_launch(cli: &mut cli::Cli, has_local_terminal: bool) ->
         cli.ftui = true;
     }
     Ok(())
+}
+
+#[cfg(feature = "ftui")]
+const fn resolve_ftui_inline(
+    cli_inline: bool,
+    cli_fullscreen: bool,
+    web_terminal: bool,
+    configured: pi::config::ScreenModeSetting,
+) -> bool {
+    if cli_fullscreen {
+        false
+    } else if cli_inline {
+        true
+    } else if web_terminal {
+        false
+    } else {
+        matches!(configured, pi::config::ScreenModeSetting::Inline)
+    }
 }
 
 const fn subcommand_uses_package_manager(command: &cli::Commands) -> bool {
@@ -12333,6 +12357,42 @@ mod tests {
         assert_eq!(browser.max_viewers, 2);
         assert!(browser.view_only);
         assert_eq!(browser.bind_mode, pi::web_remote::BindMode::Loopback);
+    }
+
+    #[test]
+    #[cfg(feature = "ftui")]
+    fn resolve_ftui_inline_precedence() {
+        use pi::config::ScreenModeSetting;
+        assert!(resolve_ftui_inline(
+            false,
+            false,
+            false,
+            ScreenModeSetting::Inline
+        ));
+        assert!(!resolve_ftui_inline(
+            false,
+            false,
+            false,
+            ScreenModeSetting::Fullscreen
+        ));
+        assert!(resolve_ftui_inline(
+            true,
+            false,
+            false,
+            ScreenModeSetting::Fullscreen
+        ));
+        assert!(!resolve_ftui_inline(
+            false,
+            true,
+            false,
+            ScreenModeSetting::Inline
+        ));
+        assert!(!resolve_ftui_inline(
+            false,
+            false,
+            true,
+            ScreenModeSetting::Inline
+        ));
     }
 
     #[test]

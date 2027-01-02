@@ -90,6 +90,7 @@ fn cli_preprocess_catalog() -> &'static CliPreprocessCatalog {
             "charmed",
             "bubbletea",
             "inline",
+            "fullscreen",
         ]
         .into_iter()
         .map(|name| (Box::<str>::from(name), always_bool_spec))
@@ -479,11 +480,17 @@ pub struct Cli {
     #[arg(long, aliases = ["classic-tui", "charmed", "bubbletea"])]
     pub classic: bool,
 
-    /// With ftui: run inline (UI at the bottom, shell scrollback
-    /// preserved) instead of the alternate screen.
+    /// With ftui: run scrollback-native inline mode (default; overrides a
+    /// `screenMode: "fullscreen"` config setting).
     #[cfg(feature = "ftui")]
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["fullscreen", "classic"])]
     pub inline: bool,
+
+    /// With ftui: run in the alternate-screen full-screen viewport instead of
+    /// the default scrollback-native inline mode.
+    #[cfg(feature = "ftui")]
+    #[arg(long, conflicts_with_all = ["inline", "classic"])]
+    pub fullscreen: bool,
 
     /// Session durability mode: strict, balanced, or throughput
     #[arg(
@@ -937,6 +944,23 @@ mod tests {
         );
         // The documented aliases for --classic conflict as well.
         assert!(Cli::try_parse_from(["pi", "--ftui", "--classic-tui"]).is_err());
+    }
+
+    #[cfg(feature = "ftui")]
+    #[test]
+    fn fullscreen_and_inline_flags_conflict_with_each_other_and_classic() {
+        let cli = Cli::parse_from(["pi", "--fullscreen"]);
+        assert!(cli.fullscreen);
+        assert!(!cli.inline);
+
+        let cli = Cli::parse_from(["pi", "--inline"]);
+        assert!(cli.inline);
+        assert!(!cli.fullscreen);
+
+        assert!(Cli::try_parse_from(["pi", "--fullscreen", "--inline"]).is_err());
+        assert!(Cli::try_parse_from(["pi", "--inline", "--fullscreen"]).is_err());
+        assert!(Cli::try_parse_from(["pi", "--fullscreen", "--classic"]).is_err());
+        assert!(Cli::try_parse_from(["pi", "--inline", "--classic"]).is_err());
     }
 
     #[test]
