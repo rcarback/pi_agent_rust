@@ -121,3 +121,125 @@ fn render_question_card_wraps_long_descriptions_unbroken_tokens_and_cjk_without_
     );
     assert!(rendered.contains("[x] 1"), "missing checked marker:\n{rendered}");
 }
+
+#[cfg(feature = "ftui")]
+fn buffer_rows(buf: &ftui::Buffer, width: u16, height: u16) -> Vec<String> {
+    (0..height)
+        .map(|y| {
+            (0..width)
+                .map(|x| {
+                    buf.get(x, y)
+                        .and_then(|cell| cell.content.as_char())
+                        .unwrap_or(' ')
+                })
+                .collect::<String>()
+        })
+        .collect()
+}
+
+#[cfg(feature = "ftui")]
+#[test]
+fn ftui_ask_card_renders_styled_bold_table_refits_on_resize_and_freezes_on_answer() {
+    use ftui::{Event, KeyCode, KeyEvent, runtime::ProgramSimulator};
+    use pi::ask::{AskRequest, AskUiRequest};
+    use pi::interactive::PiMsg;
+    use pi::interactive_ftui::{AskUiReply, PiFtuiModel, PiFtuiMsg};
+    use std::sync::mpsc;
+
+    let (_agent_tx, agent_rx) = mpsc::channel();
+    let (reply_tx, reply_rx) = mpsc::channel::<AskUiReply>();
+    let model = PiFtuiModel::new(agent_rx)
+        .with_alt_screen(true)
+        .with_ask_reply_channel(reply_tx);
+    let mut sim = ProgramSimulator::new(model);
+    sim.init();
+    sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(AskUiRequest {
+        id: "ask-table-1".to_string(),
+        request: AskRequest {
+            questions: vec![AskQuestion {
+                id: Some("backend".into()),
+                header: Some("storage".into()),
+                question: "Choose a backend".into(),
+                options: vec![
+                    AskOption {
+                        label: "SQLite".into(),
+                        description: Some("Fast embedded database with transactions".into()),
+                    },
+                    AskOption {
+                        label: "JSONL".into(),
+                        description: Some("Plain append-only log files".into()),
+                    },
+                ],
+                multi: false,
+                recommended: Some(0),
+            }],
+        },
+    })));
+
+    // Narrow frame: table must fit within 44 columns with no ellipsis and BOLD focused row.
+    sim.inject_event(Event::Resize {
+        width: 44,
+        height: 18,
+    });
+    let narrow_buf = sim.capture_frame(44, 18);
+    let narrow_lines = buffer_rows(narrow_buf, 44, 18);
+    let narrow_text = narrow_lines.join("\n");
+    assert!(
+        narrow_text.contains('┌') && narrow_text.contains('┬'),
+        "missing box table border:\n{narrow_text}"
+    );
+    assert!(
+        !narrow_text.contains('…'),
+        "must not truncate ask option cells:\n{narrow_text}"
+    );
+    let focused_y = narrow_lines
+        .iter()
+        .position(|line| line.contains("> 1"))
+        .expect("focused row '> 1' not found");
+    let has_bold = (0..44).any(|x| {
+        narrow_buf
+            .get(x, u16::try_from(focused_y).unwrap())
+            .is_some_and(|cell| cell.attrs.flags().contains(ftui::StyleFlags::BOLD.into()))
+    });
+    assert!(
+        has_bold,
+        "focused ask row must be bold, not dim muted:\n{narrow_text}"
+    );
+    let narrow_border_width = narrow_lines
+        .iter()
+        .find(|l| l.contains('┌'))
+        .map(|l| l.trim().chars().count())
+        .unwrap_or(0);
+    assert!(narrow_border_width <= 44, "narrow border overflow: {narrow_border_width}");
+
+    // Resize wider: table must refit to use the wider width.
+    sim.inject_event(Event::Resize {
+        width: 100,
+        height: 18,
+    });
+    let wide_buf = sim.capture_frame(100, 18);
+    let wide_lines = buffer_rows(wide_buf, 100, 18);
+    let wide_border_width = wide_lines
+        .iter()
+        .find(|l| l.contains('┌'))
+        .map(|l| l.trim().chars().count())
+        .unwrap_or(0);
+    assert!(
+        wide_border_width > narrow_border_width,
+        "wide table ({wide_border_width}) must expand beyond narrow ({narrow_border_width})"
+    );
+
+    // Move Down to option 2 and confirm: reply selects JSONL and card freezes without '>' cursor.
+    sim.inject_event(Event::Key(KeyEvent::new(KeyCode::Down)));
+    sim.inject_event(Event::Key(KeyEvent::new(KeyCode::Enter)));
+    let reply = reply_rx.try_recv().expect("ask reply");
+    assert_eq!(reply.response.answers[0].selected, vec!["JSONL"]);
+
+    let after_buf = sim.capture_frame(100, 18);
+    let after_text = buffer_rows(after_buf, 100, 18).join("\n");
+    assert!(
+        !after_text.contains("> 1") && !after_text.contains("> 2"),
+        "settled ask card must freeze without '>' cursor:\n{after_text}"
+    );
+    assert!(after_text.contains("SQLite (recommended)"));
+}

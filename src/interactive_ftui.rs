@@ -1228,6 +1228,157 @@ fn push_card_block(
     }
 }
 
+/// Render a single `ask` question card as a styled, wrapped box-drawn table
+/// matching `MarkdownTheme::default().table_theme` borders, header, and zebra
+/// stripes, with bold accent contrast on the header line and focused option row.
+/// Returns the 0-based line offset of the focused option's first visual row
+/// within the newly appended lines (if interactive selection is active).
+fn push_ask_table_block(
+    lines: &mut Vec<ftui::text::Line<'static>>,
+    card: &AskCardData,
+    width: u16,
+    palette: &FtuiPalette,
+    theme: &ftui_extras::markdown::MarkdownTheme,
+) -> Option<usize> {
+    let start_len = lines.len();
+    let table_width = usize::from(PiFtuiModel::table_width_for(width));
+    let selection = card
+        .selection
+        .as_ref()
+        .map(|(selected, checked)| (*selected, checked.as_slice()));
+    let layout = crate::ask::build_question_table_layout(
+        &card.question,
+        card.index,
+        card.total,
+        selection,
+        table_width,
+    );
+    let table_theme = &theme.table_theme;
+    let header_style = ftui::Style::new().bold().fg(palette.accent);
+    let focused_style = ftui::Style::new().bold().fg(palette.accent);
+    let hint_style = ftui::Style::new().dim().fg(palette.muted);
+
+    for header_line in layout.header_lines {
+        lines.push(ftui::text::Line::styled(header_line, header_style));
+    }
+
+    let make_border = |left: char, mid: char, right: char, style: ftui::Style| {
+        let mut s = String::new();
+        s.push(left);
+        s.push_str(&"─".repeat(layout.columns.idx_width + 2));
+        s.push(mid);
+        s.push_str(&"─".repeat(layout.columns.option_width + 2));
+        if let Some(desc_width) = layout.columns.desc_width {
+            s.push(mid);
+            s.push_str(&"─".repeat(desc_width + 2));
+        }
+        s.push(right);
+        ftui::text::Line::styled(s, style)
+    };
+
+    let make_row = |idx_text: &str,
+                    opt_text: &str,
+                    desc_text: Option<&str>,
+                    cell_style: ftui::Style| {
+        let border = |s: &'static str| ftui::text::Span::styled(s, table_theme.border);
+        let cell = |text: &str, col_w: usize| {
+            ftui::text::Span::styled(
+                format!(" {} ", crate::ask::pad_cell_right(text, col_w)),
+                cell_style,
+            )
+        };
+        let mut spans = vec![
+            border("│"),
+            cell(idx_text, layout.columns.idx_width),
+            border("│"),
+            cell(opt_text, layout.columns.option_width),
+            border("│"),
+        ];
+        if let Some(desc_width) = layout.columns.desc_width {
+            spans.push(cell(desc_text.unwrap_or(""), desc_width));
+            spans.push(border("│"));
+        }
+        ftui::text::Line::from_spans(spans)
+    };
+
+    lines.push(make_border('┌', '┬', '┐', table_theme.border));
+    lines.push(make_row(
+        "#",
+        "Option",
+        layout.columns.desc_width.map(|_| "Description"),
+        table_theme.header,
+    ));
+    lines.push(make_border('├', '┼', '┤', table_theme.divider));
+
+    let mut focused_offset = None;
+    for row in &layout.rows {
+        let row_style = if row.focused {
+            focused_style
+        } else if row.option_index.is_multiple_of(2) {
+            table_theme.row
+        } else {
+            table_theme.row_alt
+        };
+        let sub_rows = row.option_lines.len().max(row.desc_lines.len()).max(1);
+        for sub in 0..sub_rows {
+            if sub == 0 && row.focused {
+                focused_offset = Some(lines.len().saturating_sub(start_len));
+            }
+            let idx_text = if sub == 0 {
+                row.index_cell.as_str()
+            } else {
+                ""
+            };
+            let opt_text = row.option_lines.get(sub).map_or("", String::as_str);
+            let desc_text = layout
+                .columns
+                .desc_width
+                .map(|_| row.desc_lines.get(sub).map_or("", String::as_str));
+            lines.push(make_row(idx_text, opt_text, desc_text, row_style));
+        }
+    }
+
+    lines.push(make_border('└', '┴', '┘', table_theme.border));
+    for hint_line in layout.hint_lines {
+        lines.push(ftui::text::Line::styled(hint_line, hint_style));
+    }
+    focused_offset
+}
+
+fn sanitize_ask_question(question: &crate::ask::AskQuestion) -> crate::ask::AskQuestion {
+    crate::ask::AskQuestion {
+        id: question.id.clone(),
+        header: question
+            .header
+            .as_deref()
+            .map(|h| h.lines().map(sanitize).collect::<Vec<_>>().join("\n")),
+        question: question
+            .question
+            .lines()
+            .map(sanitize)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        options: question
+            .options
+            .iter()
+            .map(|opt| crate::ask::AskOption {
+                label: opt
+                    .label
+                    .lines()
+                    .map(sanitize)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                description: opt
+                    .description
+                    .as_deref()
+                    .map(|d| d.lines().map(sanitize).collect::<Vec<_>>().join("\n")),
+            })
+            .collect(),
+        multi: question.multi,
+        recommended: question.recommended,
+    }
+}
+
 /// Render one role block: assistant content as markdown, everything else
 /// with the role prefix on the first line and role style throughout.
 fn push_role_block(
@@ -1523,6 +1674,21 @@ struct TranscriptEntry {
     /// Grouped consecutive successful runs (read-tool-group parity):
     /// 1 = standalone.
     group_count: u32,
+    /// Structured ask-tool question card rendered as a styled width-fitted
+    /// table matching built-in markdown tables.
+    ask_card: Option<AskCardData>,
+}
+
+/// Structured state for one `ask` question card inside a transcript entry so
+/// the table refits on resize and highlights the focused option row.
+#[derive(Debug, Clone)]
+struct AskCardData {
+    question: crate::ask::AskQuestion,
+    index: usize,
+    total: usize,
+    /// Active `(selected, checked)` navigation state; `None` once answered,
+    /// dismissed, or superseded so no stale `>` cursor remains.
+    selection: Option<(usize, Vec<usize>)>,
 }
 /// An ask-tool card being answered (bd-cv653.3.8), mirroring the inline flow
 /// of the bubbletea stack: the card renders into the transcript and the
@@ -2632,6 +2798,9 @@ pub struct PiFtuiModel {
 struct CachedBlock {
     revision: u64,
     lines: Vec<ftui::text::Line<'static>>,
+    /// 0-based visual row offset of the focused option inside `lines` for
+    /// styled `ask` table cards.
+    focused_offset: Option<usize>,
 }
 
 /// A long out-of-turn driver operation the status region is animating
@@ -3707,6 +3876,7 @@ impl PiFtuiModel {
             diff_styled: false,
             tool_name: None,
             group_count: 1,
+            ask_card: None,
         });
     }
 
@@ -3929,6 +4099,7 @@ impl PiFtuiModel {
             diff_styled: false,
             tool_name: Some(sanitized_name.to_string()),
             group_count: 1,
+            ask_card: None,
         });
     }
 
@@ -4951,10 +5122,18 @@ impl PiFtuiModel {
     /// question text originates from the model/tool side).
     fn push_ask_card(&mut self, request: &AskUiRequest, index: usize) {
         let total = request.request.questions.len();
-        let card =
-            crate::ask::format_question_card(&request.request.questions[index], index, total);
+        let sanitized_question = sanitize_ask_question(&request.request.questions[index]);
+        let card = crate::ask::format_question_card(&sanitized_question, index, total);
         let text = sanitize(card.trim_end()).into_owned();
         self.push_entry(EntryRole::Ask, text);
+        if let Some(entry) = self.transcript.last_mut() {
+            entry.ask_card = Some(AskCardData {
+                question: sanitized_question,
+                index,
+                total,
+                selection: None,
+            });
+        }
         self.scroll_from_tail = 0;
     }
 
@@ -4966,10 +5145,12 @@ impl PiFtuiModel {
         let Some(question) = ask.request.request.questions.get(ask.question_index) else {
             return;
         };
+        let sanitized_question = sanitize_ask_question(question);
+        let total = ask.request.request.questions.len();
         let (text, focused_line) = crate::ask::render_question_card(
-            question,
+            &sanitized_question,
             ask.question_index,
-            ask.request.request.questions.len(),
+            total,
             Some((ask.selected, &ask.checked)),
         );
         let text = text.lines().map(sanitize).collect::<Vec<_>>().join("\n");
@@ -4978,15 +5159,37 @@ impl PiFtuiModel {
             .prompt_viewport_focus
             .as_ref()
             .map_or(self.scroll_from_tail, |focus| focus.from_tail.get());
+        let selection = Some((ask.selected, ask.checked.clone()));
+        let question_index = ask.question_index;
         let revision = self.next_revision();
         if let Some(entry) = self.transcript.get_mut(index) {
             entry.text = text;
             entry.revision = revision;
+            entry.ask_card = Some(AskCardData {
+                question: sanitized_question,
+                index: question_index,
+                total,
+                selection,
+            });
             self.prompt_viewport_focus = focused_line.map(|line| PromptViewportFocus {
                 entry_revision: revision,
                 line,
                 from_tail: Cell::new(from_tail),
             });
+        }
+    }
+
+    /// Freeze a finished or dismissed ask card so it no longer renders an
+    /// active `>` focus cursor when kept in the transcript or flushed.
+    fn freeze_ask_card(&mut self, card_entry: usize) {
+        let revision = self.next_revision();
+        if let Some(entry) = self.transcript.get_mut(card_entry)
+            && let Some(card) = entry.ask_card.as_mut()
+        {
+            card.selection = None;
+            let plain = crate::ask::format_question_card(&card.question, card.index, card.total);
+            entry.text = plain.lines().map(sanitize).collect::<Vec<_>>().join("\n");
+            entry.revision = revision;
         }
     }
 
@@ -5181,6 +5384,7 @@ impl PiFtuiModel {
 
     fn cancel_active_ask(&mut self) {
         if let Some(ask) = self.active_ask.take() {
+            self.freeze_ask_card(ask.card_entry);
             self.prompt_viewport_focus = None;
             self.push_entry(EntryRole::Ask, String::from("  (dismissed)"));
             self.scroll_from_tail = 0;
@@ -5222,7 +5426,9 @@ impl PiFtuiModel {
             .as_ref()
             .is_some_and(|active| !is_pending(&active.request.id));
         if released {
-            self.active_ask = None;
+            if let Some(ask) = self.active_ask.take() {
+                self.freeze_ask_card(ask.card_entry);
+            }
             self.prompt_viewport_focus = None;
             self.input.set_text("");
             self.activate_next_input_card();
@@ -5251,6 +5457,7 @@ impl PiFtuiModel {
                 self.active_ask = Some(ask); // same question again
             }
             Ok(QuestionReply::Cancel) => {
+                self.freeze_ask_card(ask.card_entry);
                 self.push_entry(EntryRole::Ask, String::from("  (dismissed)"));
                 self.scroll_from_tail = 0;
                 self.send_ask_reply(ask.request.id, Vec::new(), true);
@@ -5292,6 +5499,7 @@ impl PiFtuiModel {
                     self.scroll_from_tail = 0;
                     return;
                 }
+                self.freeze_ask_card(ask.card_entry);
                 let echo = sanitize(&echo).into_owned();
                 self.push_entry(EntryRole::Ask, echo);
                 if next < ask.request.request.questions.len() {
@@ -8569,6 +8777,7 @@ impl PiFtuiModel {
     #[allow(clippy::useless_let_if_seq)]
     fn dismiss_pending_interactions(&mut self) -> bool {
         let mut dismissed = if let Some(ask) = self.active_ask.take() {
+            self.freeze_ask_card(ask.card_entry);
             self.send_ask_reply(ask.request.id, Vec::new(), true);
             true
         } else {
@@ -8986,17 +9195,22 @@ impl PiFtuiModel {
         let mut focused_row = None;
         for (idx, entry) in self.transcript.iter().enumerate() {
             let first_line = lines.len();
-            if let Some(focus) = &self.prompt_viewport_focus
-                && entry.revision == focus.entry_revision
-                && entry.role == EntryRole::Ask
-            {
-                // Ask cards are plain role blocks with no prefix. Measure
-                // their preceding rows using the same Unicode-aware wrap
-                // path as the displayed block, including cached frames.
+            let wants_focus = self
+                .prompt_viewport_focus
+                .as_ref()
+                .is_some_and(|focus| entry.revision == focus.entry_revision);
+            if wants_focus && entry.ask_card.is_none() && entry.role == EntryRole::Ask {
+                let focus_line = self
+                    .prompt_viewport_focus
+                    .as_ref()
+                    .map_or(0, |focus| focus.line);
+                // Plain ask/extension cards with no prefix. Measure preceding
+                // rows using the same Unicode-aware wrap path as the displayed
+                // block, including cached frames.
                 let preceding_rows: usize = entry
                     .text
                     .lines()
-                    .take(focus.line)
+                    .take(focus_line)
                     .map(|line| {
                         let line =
                             ftui::text::Line::styled(line.to_string(), entry.role.style(&palette));
@@ -9038,12 +9252,18 @@ impl PiFtuiModel {
                 && block.revision == entry.revision
             {
                 reused_blocks += 1;
+                if wants_focus
+                    && let Some(offset) = block.focused_offset
+                {
+                    focused_row = Some(first_line + offset);
+                }
                 lines.extend(block.lines.iter().cloned());
                 self.record_web_private_lines(local_only, first_line..lines.len());
                 continue;
             }
             rendered_blocks += 1;
             let mut block_lines: Vec<ftui::text::Line<'static>> = Vec::new();
+            let mut block_focused_offset = None;
             if let Some(state) = entry.card {
                 push_card_block(
                     &mut block_lines,
@@ -9056,6 +9276,14 @@ impl PiFtuiModel {
                     self.spinner.current_frame,
                     self.tools_expanded,
                 );
+            } else if let Some(ask_card) = &entry.ask_card {
+                block_focused_offset =
+                    push_ask_table_block(&mut block_lines, ask_card, width, &palette, &theme);
+                if wants_focus
+                    && let Some(offset) = block_focused_offset
+                {
+                    focused_row = Some(first_line + offset);
+                }
             } else if entry.role == EntryRole::Thinking && !self.show_thinking {
                 let summary = collapsed_thinking(&entry.text);
                 push_role_block(&mut block_lines, entry.role, &summary, &palette, &md);
@@ -9068,12 +9296,16 @@ impl PiFtuiModel {
             // Wrap last, and cache the wrapped result: compact spacing reads
             // blank-line runs, which wrapping must not manufacture, and the
             // cached line count has to be the visual one the scroll math uses.
-            wrap_body_block(&mut block_lines, wrap_width, &theme);
+            // Styled ask tables are already width-fitted to `table_width_for`.
+            if entry.ask_card.is_none() {
+                wrap_body_block(&mut block_lines, wrap_width, &theme);
+            }
             lines.extend(block_lines.iter().cloned());
             self.record_web_private_lines(local_only, first_line..lines.len());
             cache[idx] = Some(CachedBlock {
                 revision: entry.revision,
                 lines: block_lines,
+                focused_offset: block_focused_offset,
             });
         }
         self.render_stats.set((rendered_blocks, reused_blocks));
@@ -24012,21 +24244,24 @@ mod tests {
         for (width, height) in [(32, 12), (20, 8)] {
             sim.inject_event(Event::Resize { width, height });
             let rendered = buffer_text(sim.capture_frame(width, height), width, height);
-            assert!(rendered.contains("> 1) first"), "{rendered:?}");
+            assert!(
+                rendered.contains("> 1") && rendered.contains("first"),
+                "{rendered:?}"
+            );
         }
         for (index, label) in ["second", "third", "fourth", "fifth"].iter().enumerate() {
             sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
             let rendered = buffer_text(sim.capture_frame(20, 8), 20, 8);
             assert!(
-                rendered.contains(&format!("> {}) {label}", index + 2)),
+                rendered.contains(&format!("> {}", index + 2)) && rendered.contains(label),
                 "{rendered:?}"
             );
             assert!(reply_rx.try_recv().is_err(), "navigation must not answer");
         }
         let card =
             &sim.model().transcript[sim.model().active_ask.as_ref().unwrap().card_entry].text;
-        assert!(card.contains("  1) header text, not an option"));
-        assert!(card.contains("  2) description text, not an option"));
+        assert!(card.contains("1) header text, not an option"));
+        assert!(card.contains("2) description text, not an option"));
         sim.inject_event(key(KeyCode::Enter, Modifiers::empty()));
         let reply = reply_rx.try_recv().expect("selected answer");
         assert_eq!(reply.response.answers[0].selected, vec!["fifth"]);
@@ -24056,7 +24291,10 @@ mod tests {
             vec![prompt],
         ))));
         let rendered = buffer_text(sim.capture_frame(32, 10), 32, 10);
-        assert!(rendered.contains("> 1) first"), "{rendered:?}");
+        assert!(
+            rendered.contains("> 1") && rendered.contains("first"),
+            "{rendered:?}"
+        );
         let focused_offset = sim
             .model()
             .prompt_viewport_focus
@@ -24076,7 +24314,7 @@ mod tests {
         sim.inject_event(key(KeyCode::PageUp, Modifiers::empty()));
         let pinned = sim.model().scroll_from_tail;
         let rendered = buffer_text(sim.capture_frame(32, 10), 32, 10);
-        assert!(!rendered.contains("> 1) first"), "{rendered:?}");
+        assert!(!rendered.contains("> 1"), "{rendered:?}");
         sim.inject_event(Event::Tick);
         let _ = sim.capture_frame(32, 10);
         assert_eq!(sim.model().scroll_from_tail, pinned);
@@ -24086,7 +24324,10 @@ mod tests {
         assert_eq!(sim.model().scroll_from_tail, 0);
         sim.inject_event(key(KeyCode::Down, Modifiers::empty()));
         let rendered = buffer_text(sim.capture_frame(32, 10), 32, 10);
-        assert!(rendered.contains("> 2) second"), "{rendered:?}");
+        assert!(
+            rendered.contains("> 2") && rendered.contains("second"),
+            "{rendered:?}"
+        );
         sim.inject_event(key(KeyCode::Escape, Modifiers::empty()));
         assert!(reply_rx.try_recv().unwrap().response.dismissed);
         assert!(sim.model().prompt_viewport_focus.is_none());
