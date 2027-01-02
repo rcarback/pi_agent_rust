@@ -423,8 +423,59 @@ pub(crate) struct AskTableRow {
 pub(crate) struct AskTableLayout {
     pub header_lines: Vec<String>,
     pub columns: AskTableColumns,
+    pub header_row_option_lines: Vec<String>,
+    pub header_row_desc_lines: Vec<String>,
     pub rows: Vec<AskTableRow>,
     pub hint_lines: Vec<String>,
+}
+
+/// Strip raw ANSI CSI/OSC escape sequences and non-printable control
+/// characters (keeping `\n`) so untrusted option text cannot mismeasure cell
+/// widths or corrupt terminal borders in plain/`--classic` rendering.
+fn sanitize_ask_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    let _ = chars.next();
+                    // CSI: parameter/intermediate bytes 0x20..=0x3F until final byte 0x40..=0x7E.
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    let _ = chars.next();
+                    // OSC: terminated by BEL (\x07) or ST (\x1b\\).
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    let _ = chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if ch == '\n' {
+            out.push('\n');
+        } else if ch == '\t' {
+            out.push(' ');
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 pub(crate) fn ask_display_width(text: &str) -> usize {
@@ -539,22 +590,33 @@ pub(crate) fn build_question_table_layout(
     max_width: usize,
 ) -> AskTableLayout {
     let max_width = max_width.max(20);
-    let header = question.header.as_deref().unwrap_or("ask");
+    let header = sanitize_ask_text(question.header.as_deref().unwrap_or("ask"));
+    let sanitized_question = sanitize_ask_text(&question.question);
     let title = format!(
         "[{header}] Question {} of {total} — {}",
         index + 1,
-        question.question.trim()
+        sanitized_question.trim()
     );
     let header_lines = wrap_multiline_preserving_breaks(&title, max_width);
 
-    let has_description = question.options.iter().any(|opt| {
-        opt.description
-            .as_deref()
-            .is_some_and(|desc| !desc.trim().is_empty())
-    });
-
-    let index_cells: Vec<String> = question
+    let sanitized_options: Vec<(String, String)> = question
         .options
+        .iter()
+        .map(|opt| {
+            let label = sanitize_ask_text(&opt.label);
+            let desc = opt
+                .description
+                .as_deref()
+                .map_or_else(String::new, sanitize_ask_text);
+            (label, desc)
+        })
+        .collect();
+
+    let has_description = sanitized_options
+        .iter()
+        .any(|(_, desc)| !desc.trim().is_empty());
+
+    let index_cells: Vec<String> = sanitized_options
         .iter()
         .enumerate()
         .map(|(option_index, _)| {
@@ -577,28 +639,21 @@ pub(crate) fn build_question_table_layout(
         })
         .collect();
 
-    let option_texts: Vec<String> = question
-        .options
+    let option_texts: Vec<String> = sanitized_options
         .iter()
         .enumerate()
-        .map(|(option_index, option)| {
+        .map(|(option_index, (label, _))| {
             if question.recommended == Some(option_index) {
-                format!("{} (recommended)", option.label.trim())
+                format!("{} (recommended)", label.trim())
             } else {
-                option.label.trim().to_string()
+                label.trim().to_string()
             }
         })
         .collect();
 
-    let desc_texts: Vec<String> = question
-        .options
+    let desc_texts: Vec<String> = sanitized_options
         .iter()
-        .map(|option| {
-            option
-                .description
-                .as_deref()
-                .map_or_else(String::new, |d| d.trim().to_string())
-        })
+        .map(|(_, desc)| desc.trim().to_string())
         .collect();
 
     let idx_width = index_cells
@@ -677,6 +732,9 @@ pub(crate) fn build_question_table_layout(
         hint_lines.extend(wrap_cell_text(nav_hint, max_width));
     }
 
+    let header_row_option_lines = wrap_cell_text("Option", option_width);
+    let header_row_desc_lines = desc_width.map_or_else(Vec::new, |w| wrap_cell_text("Description", w));
+
     AskTableLayout {
         header_lines,
         columns: AskTableColumns {
@@ -684,6 +742,8 @@ pub(crate) fn build_question_table_layout(
             option_width,
             desc_width,
         },
+        header_row_option_lines,
+        header_row_desc_lines,
         rows,
         hint_lines,
     }
@@ -726,17 +786,33 @@ pub fn render_question_card_at_width(
     lines.extend(layout.header_lines);
     lines.push(plain_table_border(layout.columns, '┌', '┬', '┐'));
 
-    let mut header_row = format!(
-        "│ {} │ {} │",
-        pad_cell_right("#", layout.columns.idx_width),
-        pad_cell_right("Option", layout.columns.option_width),
-    );
-    if let Some(desc_width) = layout.columns.desc_width {
-        header_row.push(' ');
-        header_row.push_str(&pad_cell_right("Description", desc_width));
-        header_row.push_str(" │");
+    let header_sub_rows = layout
+        .header_row_option_lines
+        .len()
+        .max(layout.header_row_desc_lines.len())
+        .max(1);
+    for sub in 0..header_sub_rows {
+        let idx_h = if sub == 0 { "#" } else { "" };
+        let opt_h = layout
+            .header_row_option_lines
+            .get(sub)
+            .map_or("", String::as_str);
+        let mut header_row = format!(
+            "│ {} │ {} │",
+            pad_cell_right(idx_h, layout.columns.idx_width),
+            pad_cell_right(opt_h, layout.columns.option_width),
+        );
+        if let Some(desc_width) = layout.columns.desc_width {
+            let desc_h = layout
+                .header_row_desc_lines
+                .get(sub)
+                .map_or("", String::as_str);
+            header_row.push(' ');
+            header_row.push_str(&pad_cell_right(desc_h, desc_width));
+            header_row.push_str(" │");
+        }
+        lines.push(header_row);
     }
-    lines.push(header_row);
     lines.push(plain_table_border(layout.columns, '├', '┼', '┤'));
 
     for row in &layout.rows {

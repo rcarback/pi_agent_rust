@@ -1244,17 +1244,23 @@ pub fn should_use_plain_scrollback(no_color: Option<&str>, term: Option<&str>) -
 }
 
 /// Compute the upper bound on `InlineAuto` height for a terminal of
-/// `term_height` rows so the bottom region fits active `ask` tables and
-/// pickers while always keeping a scrollback region overhead.
+/// `term_height` rows so the bottom region keeps at least one live body row on
+/// short split windows (`>= 6` rows) while always reserving scrollback space
+/// above the UI (`< term_height` whenever `term_height >= 5`).
 #[must_use]
 pub const fn compute_inline_max_height(term_height: u16) -> u16 {
-    let available = term_height.saturating_sub(4);
-    if available < INLINE_MIN_HEIGHT {
+    if term_height <= INLINE_MIN_HEIGHT + 1 {
         INLINE_MIN_HEIGHT
-    } else if available > INLINE_MAX_HEIGHT {
-        INLINE_MAX_HEIGHT
     } else {
-        available
+        let reserve = if term_height >= 12 { 4 } else { 1 };
+        let available = term_height.saturating_sub(reserve);
+        if available < INLINE_MIN_HEIGHT + 1 {
+            INLINE_MIN_HEIGHT + 1
+        } else if available > INLINE_MAX_HEIGHT {
+            INLINE_MAX_HEIGHT
+        } else {
+            available
+        }
     }
 }
 
@@ -1375,12 +1381,25 @@ fn push_ask_table_block(
     };
 
     lines.push(make_border('┌', '┬', '┐', table_theme.border));
-    lines.push(make_row(
-        "#",
-        "Option",
-        layout.columns.desc_width.map(|_| "Description"),
-        table_theme.header,
-    ));
+    let header_sub_rows = layout
+        .header_row_option_lines
+        .len()
+        .max(layout.header_row_desc_lines.len())
+        .max(1);
+    for sub in 0..header_sub_rows {
+        let idx_h = if sub == 0 { "#" } else { "" };
+        let opt_h = layout
+            .header_row_option_lines
+            .get(sub)
+            .map_or("", String::as_str);
+        let desc_h = layout.columns.desc_width.map(|_| {
+            layout
+                .header_row_desc_lines
+                .get(sub)
+                .map_or("", String::as_str)
+        });
+        lines.push(make_row(idx_h, opt_h, desc_h, table_theme.header));
+    }
     lines.push(make_border('├', '┼', '┤', table_theme.divider));
 
     let mut focused_offset = None;
@@ -3459,7 +3478,8 @@ impl PiFtuiModel {
         self
     }
 
-    fn with_web_remote(
+    #[must_use]
+    pub fn with_web_remote(
         mut self,
         bridge: WebRemoteBridge,
         pairing_url: String,
@@ -8828,6 +8848,13 @@ impl PiFtuiModel {
                 }
                 self.term = (*width, *height);
                 self.term_size_known = true;
+                if self.scrollback_streaming {
+                    let capped = self
+                        .rendered_frame_height
+                        .get()
+                        .min(compute_inline_max_height(*height));
+                    self.rendered_frame_height.set(capped);
+                }
                 // A resize may arrive while the suspend worker still owns
                 // the terminal. Only its completion message can unfreeze
                 // input; geometry may be updated in the meantime.
@@ -9332,10 +9359,29 @@ impl PiFtuiModel {
         }
     }
 
+    fn can_flush_to_scrollback(&self) -> bool {
+        if !self.scrollback_streaming {
+            return false;
+        }
+        if self.term_size_known {
+            // `ftui` `write_log_inline` silently drops writes when the inline UI
+            // fills the entire terminal (`visible_height >= term_height`). Hold
+            // entries in the live view instead of advancing the watermark.
+            if self.term.1 <= INLINE_MIN_HEIGHT {
+                return false;
+            }
+            let rendered = self.rendered_frame_height.get();
+            if rendered > 0 && rendered >= self.term.1 {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Flush finalized transcript entries in chronological order into terminal
     /// scrollback when scrollback-native inline streaming is active.
     fn drain_scrollback_cmds(&mut self) -> Cmd<PiFtuiMsg> {
-        if !self.scrollback_streaming {
+        if !self.can_flush_to_scrollback() {
             return Cmd::none();
         }
         let mut cmds: Vec<Cmd<PiFtuiMsg>> = Vec::new();
@@ -9965,18 +10011,42 @@ impl PiFtuiModel {
         let Some((web, scope)) = self.web_remote.as_ref().zip(scope) else {
             return;
         };
-        let data = if self.web_sensitive_surface()
+        let (pub_width, pub_height, data) = if self.web_sensitive_surface()
             || !web.privacy_ready.load(std::sync::atomic::Ordering::Acquire)
         {
-            String::from(
-                "The local terminal is handling a private dialog or session change.\nBrowser input is paused.",
+            (
+                frame.width(),
+                frame.height(),
+                String::from(
+                    "The local terminal is handling a private dialog or session change.\nBrowser input is paused.",
+                ),
+            )
+        } else if self.scrollback_streaming {
+            // Companion web viewers have no local terminal scrollback; render
+            // the full transcript into a scratch frame with the same redaction
+            // scope while leaving local `rendered_total_lines` untouched.
+            let saved_total = self.rendered_total_lines.get();
+            let web_width = frame.width().max(1);
+            let web_height = self.term.1.max(frame.height()).max(24);
+            let mut pool = ftui::render::grapheme_pool::GraphemePool::new();
+            let mut scratch = Frame::new(web_width, web_height, &mut pool);
+            self.render_frame_inner(&mut scratch, Some(scope), true);
+            self.rendered_total_lines.set(saved_total);
+            (
+                scratch.width(),
+                scratch.height(),
+                web_frame_text(&scratch, &web.hidden_rows.borrow()),
             )
         } else {
-            web_frame_text(frame, &web.hidden_rows.borrow())
+            (
+                frame.width(),
+                frame.height(),
+                web_frame_text(frame, &web.hidden_rows.borrow()),
+            )
         };
         if !web
             .bridge
-            .publish_text_with_scope(scope, frame.width(), frame.height(), data)
+            .publish_text_with_scope(scope, pub_width, pub_height, data)
             && !web.bridge.is_closed()
             && web.bridge.redaction_scope().revision() != scope.revision()
         {
@@ -10417,17 +10487,27 @@ impl PiFtuiModel {
 
     /// The real render pass. Split out of [`Model::view`] so the watchdog can
     /// time it without an extra guard type.
-    #[allow(clippy::too_many_lines)]
     fn render_frame(&self, frame: &mut Frame, scope: Option<&WebRemoteRedactionScope>) {
+        self.render_frame_inner(frame, scope, false);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_frame_inner(
+        &self,
+        frame: &mut Frame,
+        scope: Option<&WebRemoteRedactionScope>,
+        force_full_transcript: bool,
+    ) {
         if let Some(web) = &self.web_remote {
             web.hidden_rows.borrow_mut().clear();
         }
         let area = Rect::new(0, 0, frame.width(), frame.height());
+        let compact_inline = self.scrollback_streaming && !force_full_transcript;
         let input_rows = self.input_rows_at_width(area.width);
         let banner_rows = u16::from(self.error_banner.is_some());
         let widget_rows = self.widget_rows();
         let completion_rows = self.completion_rows();
-        let precomputed_live = if self.scrollback_streaming
+        let precomputed_live = if compact_inline
             && self.picker.is_none()
             && !self.custom_overlay_open()
         {
@@ -10435,13 +10515,21 @@ impl PiFtuiModel {
         } else {
             None
         };
-        let regions = if self.scrollback_streaming {
+        let regions = if compact_inline {
             let chrome_rows = 3_u16
                 .saturating_add(banner_rows)
                 .saturating_add(widget_rows)
                 .saturating_add(completion_rows)
                 .saturating_add(input_rows);
-            let available_body = area.height.saturating_sub(chrome_rows);
+            // Re-cap against the current physical terminal height on every
+            // frame so a post-launch shrink never lets InlineAuto claim all
+            // terminal rows and starve `write_log_inline`.
+            let max_height = if self.term_size_known {
+                area.height.min(compute_inline_max_height(self.term.1))
+            } else {
+                area.height
+            };
+            let available_body = max_height.saturating_sub(chrome_rows);
             let live_body_rows = if let Some(picker) = &self.picker {
                 u16::try_from(picker.shown.len().max(1).saturating_add(1))
                     .unwrap_or(u16::MAX)

@@ -559,9 +559,11 @@ fn inline_short_terminal_clamps_height_fullscreen_emits_no_logs_and_env_helpers(
     };
     use std::sync::mpsc;
 
-    assert_eq!(compute_inline_max_height(6), 4);
-    assert_eq!(compute_inline_max_height(24), 18);
+    assert_eq!(compute_inline_max_height(6), 5);
+    assert_eq!(compute_inline_max_height(8), 7);
+    assert_eq!(compute_inline_max_height(10), 9);
     assert_eq!(compute_inline_max_height(12), 8);
+    assert_eq!(compute_inline_max_height(24), 18);
 
     assert!(should_disable_kitty_keyboard(true, Some("xterm-256color")));
     assert!(should_disable_kitty_keyboard(false, Some("dumb")));
@@ -594,4 +596,259 @@ fn inline_short_terminal_clamps_height_fullscreen_emits_no_logs_and_env_helpers(
     full_sim.init();
     full_sim.send(PiFtuiMsg::Agent(PiMsg::System("Stay in alt screen".into())));
     assert!(full_sim.logs().is_empty());
+}
+
+// ── Final-review fix-pass regression tests (Critical #1, #2; Important #1, #2, #3) ──
+
+#[test]
+fn ask_table_wraps_column_headers_on_narrow_width_without_border_misalignment() {
+    let q = AskQuestion {
+        id: None,
+        header: Some("cfg".into()),
+        question: "Pick".into(),
+        options: vec![
+            AskOption {
+                label: "Alpha".into(),
+                description: Some("Long description here".into()),
+            },
+            AskOption {
+                label: "Beta".into(),
+                description: Some("Another detail".into()),
+            },
+        ],
+        multi: true,
+        recommended: None,
+    };
+    // Width 26 forces Description column narrower than the 11-char word "Description".
+    let (rendered, focused) = render_question_card_at_width(&q, 0, 1, Some((1, &[0])), 26);
+    let table_lines: Vec<&str> = rendered
+        .lines()
+        .filter(|l| l.starts_with(['┌', '├', '└', '│']))
+        .collect();
+    assert!(!table_lines.is_empty());
+    let expected_width = {
+        #[cfg(feature = "tui")]
+        {
+            unicode_width::UnicodeWidthStr::width(table_lines[0])
+        }
+        #[cfg(not(feature = "tui"))]
+        {
+            table_lines[0].chars().count()
+        }
+    };
+    assert!(expected_width <= 26, "table exceeded 26 cols ({expected_width}):\n{rendered}");
+    for line in &table_lines {
+        #[cfg(feature = "tui")]
+        let w = unicode_width::UnicodeWidthStr::width(*line);
+        #[cfg(not(feature = "tui"))]
+        let w = line.chars().count();
+        assert_eq!(
+            w, expected_width,
+            "misaligned table line (got {w}, expected {expected_width}):\n{rendered}"
+        );
+    }
+    let focused_line = rendered.lines().nth(focused.expect("focused line")).expect("line");
+    assert!(focused_line.contains("Beta"), "focused line drifted: {focused_line}");
+}
+
+#[test]
+fn render_question_card_strips_ansi_csi_and_osc_escapes_for_classic() {
+    let q = AskQuestion {
+        id: None,
+        header: Some("\x1b[31mhdr\x1b[0m".into()),
+        question: "Pick \x1b[2Jsafe".into(),
+        options: vec![
+            AskOption {
+                label: "\x1b[32mGreen\x1b[0m".into(),
+                description: Some("\x1b]8;;https://evil.example\x07Click\x1b]8;;\x07 ok".into()),
+            },
+            AskOption {
+                label: "Plain".into(),
+                description: Some("Clean".into()),
+            },
+        ],
+        multi: false,
+        recommended: None,
+    };
+    let (rendered, _) = render_question_card_at_width(&q, 0, 1, Some((0, &[])), 60);
+    assert!(
+        !rendered.contains('\x1b'),
+        "classic ask card must strip CSI/OSC escapes:\n{rendered:?}"
+    );
+    assert!(rendered.contains("Green") && rendered.contains("Click ok"));
+    let table_lines: Vec<&str> = rendered
+        .lines()
+        .filter(|l| l.starts_with(['┌', '├', '└', '│']))
+        .collect();
+    let expected = table_lines[0].chars().count();
+    for line in &table_lines {
+        assert_eq!(
+            line.chars().count(),
+            expected,
+            "sanitized borders must align:\n{rendered}"
+        );
+    }
+}
+
+#[cfg(feature = "ftui")]
+#[test]
+fn inline_holds_flush_when_ui_fills_shrunk_terminal_and_flushes_after_regrowth() {
+    use ftui::{Event, runtime::ProgramSimulator};
+    use pi::interactive::PiMsg;
+    use pi::interactive_ftui::{PiFtuiModel, PiFtuiMsg, compute_inline_max_height};
+    use std::sync::mpsc;
+
+    let (_tx, rx) = mpsc::channel();
+    let model = PiFtuiModel::new(rx)
+        .with_alt_screen(false)
+        .with_scrollback_streaming(true)
+        .with_plain_scrollback(true);
+    let mut sim = ProgramSimulator::new(model);
+    sim.init();
+    // Simulate terminal shrinking to 4 rows where inline UI occupies every row
+    // (`write_log_inline` would discard log writes).
+    sim.inject_event(Event::Resize {
+        width: 80,
+        height: 4,
+    });
+    let _ = sim.capture_frame(80, 4);
+
+    sim.send(PiFtuiMsg::Agent(PiMsg::System(
+        "must survive tiny split".to_string(),
+    )));
+    assert!(
+        sim.logs().is_empty(),
+        "must NOT flush while UI fills entire terminal height; got: {:?}",
+        sim.logs()
+    );
+
+    // Regrow to 10 rows: held entry must flush once into scrollback.
+    sim.inject_event(Event::Resize {
+        width: 80,
+        height: 10,
+    });
+    assert!(
+        sim.logs().join("\n").contains("must survive tiny split"),
+        "held entry must flush after terminal regrows; logs: {:?}",
+        sim.logs()
+    );
+
+    // Even when passed a taller launch-time measure buffer (18 rows) after
+    // shrinking to 10 rows, live content height must cap at compute_inline_max_height(10) = 9
+    // so InlineAuto always leaves >= 1 scrollback row above the UI.
+    sim.send(PiFtuiMsg::Agent(PiMsg::TextDelta(
+        (1..=30).map(|i| format!("stream line {i}")).collect::<Vec<_>>().join("\n"),
+    )));
+    let buf = sim.capture_frame(80, 18);
+    let occupied = buffer_rows(buf, 80, 18)
+        .iter()
+        .rposition(|row| !row.trim().is_empty())
+        .map_or(0, |idx| idx + 1);
+    assert!(
+        occupied <= usize::from(compute_inline_max_height(10)),
+        "inline measure height ({occupied}) must stay <= compute_inline_max_height(10) = {}",
+        compute_inline_max_height(10)
+    );
+}
+
+#[cfg(feature = "ftui")]
+#[test]
+fn inline_short_6_row_terminal_keeps_active_ask_card_visible() {
+    use ftui::{Event, runtime::ProgramSimulator};
+    use pi::ask::{AskRequest, AskUiRequest};
+    use pi::interactive::PiMsg;
+    use pi::interactive_ftui::{PiFtuiModel, PiFtuiMsg, compute_inline_max_height};
+    use std::sync::mpsc;
+
+    let (_tx, rx) = mpsc::channel();
+    let model = PiFtuiModel::new(rx)
+        .with_alt_screen(false)
+        .with_scrollback_streaming(true)
+        .with_plain_scrollback(true);
+    let mut sim = ProgramSimulator::new(model);
+    sim.init();
+    sim.inject_event(Event::Resize {
+        width: 80,
+        height: 6,
+    });
+    sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(AskUiRequest {
+        id: "ask-short".into(),
+        request: AskRequest {
+            questions: vec![AskQuestion {
+                id: Some("q".into()),
+                header: Some("short".into()),
+                question: "Pick option".into(),
+                options: vec![
+                    AskOption {
+                        label: "FirstChoice".into(),
+                        description: None,
+                    },
+                    AskOption {
+                        label: "SecondChoice".into(),
+                        description: None,
+                    },
+                ],
+                multi: false,
+                recommended: Some(0),
+            }],
+        },
+    })));
+    let max_h = compute_inline_max_height(6);
+    let buf = sim.capture_frame(80, max_h);
+    let text = buffer_rows(buf, 80, max_h).join("\n");
+    assert!(
+        text.contains("FirstChoice") && text.contains("> 1"),
+        "active ask option must stay visible in a 6-row terminal (max_h={max_h}):\n{text}"
+    );
+}
+
+#[cfg(feature = "ftui")]
+#[test]
+fn inline_web_companion_still_publishes_flushed_history() {
+    use ftui::{Event, runtime::ProgramSimulator};
+    use pi::interactive::PiMsg;
+    use pi::interactive_ftui::{PiFtuiModel, PiFtuiMsg};
+    use pi::web_remote::{WebRemoteBridge, WebRemoteSettings};
+    use std::sync::{
+        Arc,
+        atomic::AtomicBool,
+        mpsc,
+    };
+
+    let bridge = WebRemoteBridge::new(WebRemoteSettings::default());
+    let privacy_ready = Arc::new(AtomicBool::new(true));
+    let (_tx, rx) = mpsc::channel();
+    let model = PiFtuiModel::new(rx)
+        .with_alt_screen(false)
+        .with_scrollback_streaming(true)
+        .with_plain_scrollback(true)
+        .with_web_remote(bridge.clone(), "http://127.0.0.1:0/pair".into(), privacy_ready);
+    let mut sim = ProgramSimulator::new(model);
+    sim.init();
+    sim.inject_event(Event::Resize {
+        width: 80,
+        height: 24,
+    });
+    sim.send(PiFtuiMsg::Agent(PiMsg::TextDelta(
+        "Older flushed answer for browser".into(),
+    )));
+    sim.send(PiFtuiMsg::Agent(PiMsg::AgentDone {
+        usage: None,
+        stop_reason: pi::model::StopReason::Stop,
+        error_message: None,
+    }));
+    assert!(
+        sim.logs()
+            .join("\n")
+            .contains("Older flushed answer for browser"),
+        "answer must flush to local scrollback"
+    );
+
+    let _ = sim.capture_frame(80, 4);
+    let web_frame = bridge.frame_after(0).expect("published web frame");
+    assert!(
+        web_frame.data.contains("Older flushed answer for browser"),
+        "web companion must still publish full transcript including flushed history; got:\n{}",
+        web_frame.data
+    );
 }
