@@ -243,3 +243,357 @@ fn ftui_ask_card_renders_styled_bold_table_refits_on_resize_and_freezes_on_answe
     );
     assert!(after_text.contains("SQLite (recommended)"));
 }
+
+#[cfg(feature = "ftui")]
+#[test]
+fn inline_flushes_finalized_entries_once_and_keeps_idle_viewport_compact() {
+    use ftui::{Event, runtime::ProgramSimulator};
+    use pi::interactive::PiMsg;
+    use pi::interactive_ftui::{PiFtuiModel, PiFtuiMsg};
+    use std::sync::mpsc;
+
+    let (_agent_tx, agent_rx) = mpsc::channel();
+    let model = PiFtuiModel::new(agent_rx)
+        .with_alt_screen(false)
+        .with_scrollback_streaming(true)
+        .with_plain_scrollback(true);
+    let mut sim = ProgramSimulator::new(model);
+    sim.init();
+    sim.inject_event(Event::Resize {
+        width: 80,
+        height: 24,
+    });
+    sim.send(PiFtuiMsg::Agent(PiMsg::System(
+        "Hello from scrollback".to_string(),
+    )));
+    sim.send(PiFtuiMsg::Agent(PiMsg::TextDelta(
+        "Assistant reply line".to_string(),
+    )));
+    sim.send(PiFtuiMsg::Agent(PiMsg::AgentDone {
+        usage: None,
+        stop_reason: pi::model::StopReason::Stop,
+        error_message: None,
+    }));
+
+    let logs_joined = sim.logs().join("\n");
+    assert!(
+        logs_joined.contains("Hello from scrollback"),
+        "system note must flush to scrollback; logs:\n{logs_joined}"
+    );
+    assert!(
+        logs_joined.contains("Assistant reply line"),
+        "finalized assistant reply must flush to scrollback; logs:\n{logs_joined}"
+    );
+    let count_after_first = sim.logs().len();
+
+    // Capturing frames while idle must not duplicate committed history and must
+    // keep the live inline region compact (<= 4 occupied rows).
+    let buf = sim.capture_frame(80, 18);
+    let rows = buffer_rows(buf, 80, 18);
+    let live_text = rows.join("\n");
+    assert!(
+        !live_text.contains("Assistant reply line"),
+        "flushed reply must not duplicate inside live bottom region:\n{live_text}"
+    );
+    let used_rows = rows.iter().filter(|r| !r.trim().is_empty()).count();
+    assert!(
+        used_rows <= 4,
+        "idle inline frame must stay compact (<= 4 rows, got {used_rows}):\n{live_text}"
+    );
+    sim.inject_event(Event::Tick);
+    assert_eq!(
+        sim.logs().len(),
+        count_after_first,
+        "already-flushed entries must never re-emit"
+    );
+}
+
+#[cfg(feature = "ftui")]
+#[test]
+fn inline_preserves_chronological_order_across_pending_tool_and_active_ask() {
+    use ftui::{Event, KeyCode, KeyEvent, runtime::ProgramSimulator};
+    use pi::ask::{AskRequest, AskUiRequest};
+    use pi::interactive::PiMsg;
+    use pi::interactive_ftui::{AskUiReply, PiFtuiModel, PiFtuiMsg};
+    use std::sync::mpsc;
+
+    let (_agent_tx, agent_rx) = mpsc::channel();
+    let (reply_tx, _reply_rx) = mpsc::channel::<AskUiReply>();
+    let model = PiFtuiModel::new(agent_rx)
+        .with_alt_screen(false)
+        .with_scrollback_streaming(true)
+        .with_plain_scrollback(true)
+        .with_ask_reply_channel(reply_tx);
+    let mut sim = ProgramSimulator::new(model);
+    sim.init();
+    sim.inject_event(Event::Resize {
+        width: 80,
+        height: 24,
+    });
+
+    // Pending tool card blocks later finalized entries from flushing out of order.
+    sim.send(PiFtuiMsg::Agent(PiMsg::ToolStart {
+        name: "bash".to_string(),
+        tool_id: "t1".to_string(),
+    }));
+    sim.send(PiFtuiMsg::Agent(PiMsg::System(
+        "After pending tool".to_string(),
+    )));
+    assert!(
+        sim.logs().is_empty(),
+        "pending tool must hold back later entries; got: {:?}",
+        sim.logs()
+    );
+
+    sim.send(PiFtuiMsg::Agent(PiMsg::ToolEnd {
+        name: "bash".to_string(),
+        tool_id: "t1".to_string(),
+        is_error: false,
+        output: Some("ok output".to_string()),
+    }));
+    let joined = sim.logs().join("\n");
+    let tool_pos = joined.find("bash").expect("bash card flushed");
+    let note_pos = joined
+        .find("After pending tool")
+        .expect("later note flushed");
+    assert!(
+        tool_pos < note_pos,
+        "chronological order broken:\n{joined}"
+    );
+
+    // Active ask card stays in live region during navigation, then flushes frozen on Enter.
+    let logs_before_ask = sim.logs().len();
+    sim.send(PiFtuiMsg::Agent(PiMsg::AskUiRequest(AskUiRequest {
+        id: "ask-inline".to_string(),
+        request: AskRequest {
+            questions: vec![AskQuestion {
+                id: Some("q1".into()),
+                header: Some("confirm".into()),
+                question: "Proceed?".into(),
+                options: vec![
+                    AskOption {
+                        label: "Yes".into(),
+                        description: Some("Continue now".into()),
+                    },
+                    AskOption {
+                        label: "No".into(),
+                        description: Some("Abort".into()),
+                    },
+                ],
+                multi: false,
+                recommended: Some(0),
+            }],
+        },
+    })));
+    sim.inject_event(Event::Key(KeyEvent::new(KeyCode::Down)));
+    assert_eq!(
+        sim.logs().len(),
+        logs_before_ask,
+        "active ask card must not flush while interactive"
+    );
+    let live = buffer_rows(sim.capture_frame(80, 18), 80, 18).join("\n");
+    assert!(
+        live.contains("> 2") && live.contains("No"),
+        "active ask card must stay interactive in live area:\n{live}"
+    );
+
+    sim.inject_event(Event::Key(KeyEvent::new(KeyCode::Enter)));
+    let ask_logs = sim.logs()[logs_before_ask..].join("\n");
+    assert!(
+        ask_logs.contains("Proceed?") && ask_logs.contains("→ No"),
+        "settled ask card and answer echo must flush to scrollback:\n{ask_logs}"
+    );
+    assert!(
+        !ask_logs.contains("> 2"),
+        "flushed ask card must be frozen without '>' cursor:\n{ask_logs}"
+    );
+}
+
+#[cfg(feature = "ftui")]
+#[test]
+fn inline_groups_consecutive_read_cards_during_turn_and_flushes_on_turn_end() {
+    use ftui::{Event, runtime::ProgramSimulator};
+    use pi::interactive::PiMsg;
+    use pi::interactive_ftui::{PiFtuiModel, PiFtuiMsg};
+    use std::sync::mpsc;
+
+    let (_agent_tx, agent_rx) = mpsc::channel();
+    let model = PiFtuiModel::new(agent_rx)
+        .with_alt_screen(false)
+        .with_scrollback_streaming(true)
+        .with_plain_scrollback(true);
+    let mut sim = ProgramSimulator::new(model);
+    sim.init();
+    sim.inject_event(Event::Resize {
+        width: 80,
+        height: 24,
+    });
+    sim.send(PiFtuiMsg::Agent(PiMsg::AgentStart));
+    for i in 1..=3 {
+        let id = format!("r{i}");
+        sim.send(PiFtuiMsg::Agent(PiMsg::ToolStart {
+            name: "read".to_string(),
+            tool_id: id.clone(),
+        }));
+        sim.send(PiFtuiMsg::Agent(PiMsg::ToolEnd {
+            name: "read".to_string(),
+            tool_id: id,
+            is_error: false,
+            output: Some(String::new()),
+        }));
+    }
+    assert!(
+        sim.logs().is_empty(),
+        "trailing read group should stay held during active turn; got: {:?}",
+        sim.logs()
+    );
+    sim.send(PiFtuiMsg::Agent(PiMsg::AgentDone {
+        usage: None,
+        stop_reason: pi::model::StopReason::Stop,
+        error_message: None,
+    }));
+    let joined = sim.logs().join("\n");
+    assert!(
+        joined.contains("read ×3"),
+        "grouped read card must flush as read ×3 on turn end:\n{joined}"
+    );
+}
+
+#[cfg(feature = "ftui")]
+#[test]
+fn inline_plain_scrollback_emits_no_ansi_and_sgr_resets_per_line() {
+    use ftui::{Event, runtime::ProgramSimulator};
+    use pi::interactive::PiMsg;
+    use pi::interactive_ftui::{PiFtuiModel, PiFtuiMsg};
+    use std::sync::mpsc;
+
+    let run = |plain: bool| {
+        let (_tx, rx) = mpsc::channel();
+        let model = PiFtuiModel::new(rx)
+            .with_alt_screen(false)
+            .with_scrollback_streaming(true)
+            .with_plain_scrollback(plain);
+        let mut sim = ProgramSimulator::new(model);
+        sim.init();
+        sim.inject_event(Event::Resize {
+            width: 80,
+            height: 24,
+        });
+        sim.send(PiFtuiMsg::Agent(PiMsg::System(
+            "styled \x1b[31mattack\x1b[0m line".to_string(),
+        )));
+        sim.logs().to_vec()
+    };
+
+    let plain_logs = run(true);
+    assert!(!plain_logs.is_empty());
+    assert!(
+        plain_logs.iter().all(|l| !l.contains('\x1b')),
+        "plain scrollback must emit zero ESC bytes: {plain_logs:?}"
+    );
+
+    let sgr_logs = run(false);
+    assert!(!sgr_logs.is_empty());
+    assert!(
+        sgr_logs
+            .iter()
+            .any(|l| l.contains("\x1b[") && l.contains("\x1b[0m")),
+        "SGR scrollback must emit minimal SGR with reset: {sgr_logs:?}"
+    );
+}
+
+#[cfg(feature = "ftui")]
+#[test]
+fn inline_resumed_history_flushes_once_and_clear_resets_watermark_safely() {
+    use ftui::{Event, KeyCode, KeyEvent, runtime::ProgramSimulator};
+    use pi::interactive::{ConversationMessage, MessageRole, PiMsg};
+    use pi::interactive_ftui::{PiFtuiModel, PiFtuiMsg};
+    use std::sync::mpsc;
+
+    let (_tx, rx) = mpsc::channel();
+    let model = PiFtuiModel::new(rx)
+        .with_alt_screen(false)
+        .with_scrollback_streaming(true)
+        .with_plain_scrollback(true);
+    let mut sim = ProgramSimulator::new(model);
+    sim.init();
+    sim.inject_event(Event::Resize {
+        width: 80,
+        height: 24,
+    });
+    sim.send(PiFtuiMsg::Agent(PiMsg::ConversationReset {
+        session_id: "resumed-1".to_string(),
+        messages: vec![ConversationMessage {
+            role: MessageRole::User,
+            content: "Resumed user prompt".to_string(),
+            thinking: None,
+            collapsed: false,
+        }],
+        usage: pi::model::Usage::default(),
+        status: None,
+    }));
+    assert!(
+        sim.logs().join("\n").contains("Resumed user prompt"),
+        "resumed history must flush to scrollback"
+    );
+
+    // Run `/clear` via editor input: must reset watermark without panic and emit divider.
+    for ch in "/clear".chars() {
+        sim.inject_event(Event::Key(KeyEvent::new(KeyCode::Char(ch))));
+    }
+    sim.inject_event(Event::Key(KeyEvent::new(KeyCode::Enter)));
+    let _ = sim.capture_frame(80, 18);
+    let logs = sim.logs().join("\n");
+    assert!(
+        logs.contains("new session") && logs.contains("Conversation cleared"),
+        "clear must emit divider and cleared note:\n{logs}"
+    );
+}
+
+#[cfg(feature = "ftui")]
+#[test]
+fn inline_short_terminal_clamps_height_fullscreen_emits_no_logs_and_env_helpers() {
+    use ftui::{Event, runtime::ProgramSimulator};
+    use pi::interactive::PiMsg;
+    use pi::interactive_ftui::{
+        PiFtuiModel, PiFtuiMsg, compute_inline_max_height, should_disable_kitty_keyboard,
+        should_use_plain_scrollback,
+    };
+    use std::sync::mpsc;
+
+    assert_eq!(compute_inline_max_height(6), 4);
+    assert_eq!(compute_inline_max_height(24), 18);
+    assert_eq!(compute_inline_max_height(12), 8);
+
+    assert!(should_disable_kitty_keyboard(true, Some("xterm-256color")));
+    assert!(should_disable_kitty_keyboard(false, Some("dumb")));
+    assert!(!should_disable_kitty_keyboard(false, Some("xterm-256color")));
+
+    assert!(should_use_plain_scrollback(Some("1"), Some("xterm-256color")));
+    assert!(!should_use_plain_scrollback(Some(""), Some("xterm-256color")));
+    assert!(should_use_plain_scrollback(None, Some("dumb")));
+    assert!(!should_use_plain_scrollback(None, Some("xterm-256color")));
+
+    // Short 80x6 inline render must not panic.
+    let (_tx, rx) = mpsc::channel();
+    let inline_model = PiFtuiModel::new(rx)
+        .with_alt_screen(false)
+        .with_scrollback_streaming(true);
+    let mut inline_sim = ProgramSimulator::new(inline_model);
+    inline_sim.init();
+    inline_sim.inject_event(Event::Resize {
+        width: 80,
+        height: 6,
+    });
+    let _ = inline_sim.capture_frame(80, 6);
+
+    // Fullscreen mode must emit zero scrollback logs.
+    let (_tx2, rx2) = mpsc::channel();
+    let full_model = PiFtuiModel::new(rx2)
+        .with_alt_screen(true)
+        .with_scrollback_streaming(false);
+    let mut full_sim = ProgramSimulator::new(full_model);
+    full_sim.init();
+    full_sim.send(PiFtuiMsg::Agent(PiMsg::System("Stay in alt screen".into())));
+    assert!(full_sim.logs().is_empty());
+}

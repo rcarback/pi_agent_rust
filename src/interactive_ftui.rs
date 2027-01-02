@@ -1228,6 +1228,79 @@ fn push_card_block(
     }
 }
 
+/// Disable Kitty keyboard protocol negotiation inside Emacs terminal buffers
+/// or dumb terminals where unsupported CSI u negotiation sequences leak or
+/// misbehave.
+#[must_use]
+pub fn should_disable_kitty_keyboard(inside_emacs: bool, term: Option<&str>) -> bool {
+    inside_emacs || term.is_some_and(|t| t.eq_ignore_ascii_case("dumb"))
+}
+
+/// Use pure plain text (zero ANSI SGR escapes) for scrollback emission when
+/// `NO_COLOR` is set and non-empty or `TERM=dumb`.
+#[must_use]
+pub fn should_use_plain_scrollback(no_color: Option<&str>, term: Option<&str>) -> bool {
+    no_color.is_some_and(|v| !v.is_empty()) || term.is_some_and(|t| t.eq_ignore_ascii_case("dumb"))
+}
+
+/// Compute the upper bound on `InlineAuto` height for a terminal of
+/// `term_height` rows so the bottom region fits active `ask` tables and
+/// pickers while always keeping a scrollback region overhead.
+#[must_use]
+pub const fn compute_inline_max_height(term_height: u16) -> u16 {
+    let available = term_height.saturating_sub(4);
+    if available < INLINE_MIN_HEIGHT {
+        INLINE_MIN_HEIGHT
+    } else if available > INLINE_MAX_HEIGHT {
+        INLINE_MAX_HEIGHT
+    } else {
+        available
+    }
+}
+
+/// Serialize one styled [`ftui::text::Line`] into a minimal ANSI SGR line for
+/// `Cmd::log_sgr_only` (basic text attributes and foreground color only, no
+/// heavy background fills, reset after each styled span).
+fn line_to_minimal_sgr(line: &ftui::text::Line<'_>) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    for span in line.spans() {
+        let content = span.as_str();
+        if content.is_empty() {
+            continue;
+        }
+        let mut codes: Vec<String> = Vec::new();
+        if let Some(style) = span.style {
+            if let Some(attrs) = style.attrs {
+                if attrs.contains(ftui::StyleFlags::BOLD) {
+                    codes.push(String::from("1"));
+                }
+                if attrs.contains(ftui::StyleFlags::DIM) {
+                    codes.push(String::from("2"));
+                }
+                if attrs.contains(ftui::StyleFlags::ITALIC) {
+                    codes.push(String::from("3"));
+                }
+                if attrs.contains(ftui::StyleFlags::UNDERLINE) {
+                    codes.push(String::from("4"));
+                }
+            }
+            if let Some(fg) = style.fg
+                && fg.a() > 0
+            {
+                codes.push(format!("38;2;{};{};{}", fg.r(), fg.g(), fg.b()));
+            }
+        }
+        if codes.is_empty() {
+            out.push_str(content);
+        } else {
+            let _ = write!(out, "\x1b[{}m{content}\x1b[0m", codes.join(";"));
+        }
+    }
+    out
+}
+
 /// Render a single `ask` question card as a styled, wrapped box-drawn table
 /// matching `MarkdownTheme::default().table_theme` borders, header, and zebra
 /// stripes, with bold accent contrast on the header line and focused option row.
@@ -2705,6 +2778,19 @@ pub struct PiFtuiModel {
     /// Whether the program owns the alternate screen (fullscreen launch).
     /// The suspend path mirrors only the features actually enabled.
     alt_screen: bool,
+    /// Scrollback-native inline streaming: flush finalized transcript entries
+    /// once into terminal scrollback via `Cmd::log*` and keep only live/active
+    /// entries in the compact bottom `InlineAuto` region.
+    scrollback_streaming: bool,
+    /// Index of the next un-flushed transcript entry when
+    /// `scrollback_streaming` is enabled.
+    scrollback_flushed: usize,
+    /// Emit plain text (zero ANSI SGR escapes) to scrollback (`NO_COLOR` /
+    /// `TERM=dumb`).
+    plain_scrollback: bool,
+    /// Emit a muted `─── new session ───` divider before the next scrollback
+    /// flush after `/clear`, `/new`, or session replacement.
+    pending_scrollback_divider: bool,
     /// Whether mouse capture is on. Off when the user asked for native
     /// terminal selection, and then the suspend/resume mirror must not turn
     /// tracking back on behind their back (pi_agent_rust#78).
@@ -3098,11 +3184,29 @@ fn layout_regions(
     widget_rows: u16,
     completion_rows: u16,
 ) -> Regions {
+    layout_regions_with_body(
+        area,
+        ftui::layout::Constraint::Fill,
+        input_rows,
+        banner_rows,
+        widget_rows,
+        completion_rows,
+    )
+}
+
+fn layout_regions_with_body(
+    area: Rect,
+    body_constraint: ftui::layout::Constraint,
+    input_rows: u16,
+    banner_rows: u16,
+    widget_rows: u16,
+    completion_rows: u16,
+) -> Regions {
     use ftui::layout::{Constraint, Flex};
     let rects = Flex::vertical()
         .constraints([
             Constraint::Fixed(1),               // header
-            Constraint::Fill,                   // conversation body
+            body_constraint,                    // conversation body (Fill or compact live Fixed)
             Constraint::Fixed(banner_rows),     // pinned error banner (0 = none)
             Constraint::Fixed(1),               // status line (tool/todo/messages)
             Constraint::Fixed(widget_rows),     // extension widgets (0 = none)
@@ -3194,6 +3298,10 @@ impl PiFtuiModel {
             web_remote: None,
 
             alt_screen: false,
+            scrollback_streaming: false,
+            scrollback_flushed: 0,
+            plain_scrollback: false,
+            pending_scrollback_divider: false,
             mouse: true,
             suspending: false,
             terminal_failure: Arc::new(Mutex::new(None)),
@@ -3605,6 +3713,21 @@ impl PiFtuiModel {
     #[must_use]
     pub const fn with_alt_screen(mut self, alt_screen: bool) -> Self {
         self.alt_screen = alt_screen;
+        self
+    }
+
+    /// Enable scrollback-native inline streaming so finalized transcript
+    /// entries flush once to terminal scrollback via `Cmd::log*`.
+    #[must_use]
+    pub const fn with_scrollback_streaming(mut self, enabled: bool) -> Self {
+        self.scrollback_streaming = enabled;
+        self
+    }
+
+    /// Emit plain text (zero ANSI SGR escapes) for scrollback entries.
+    #[must_use]
+    pub const fn with_plain_scrollback(mut self, plain: bool) -> Self {
+        self.plain_scrollback = plain;
         self
     }
 
@@ -4319,7 +4442,7 @@ impl PiFtuiModel {
         // Group on tool_name, not the displayed head: ToolInvocation
         // replaces the head with the per-file summary (every read has a
         // path), so text-based matching never fired in production.
-        if ok && display_name == "read" && idx > 0 {
+        if ok && display_name == "read" && idx > 0 && (!self.scrollback_streaming || idx > self.scrollback_flushed) {
             let prev = &self.transcript[idx - 1];
             if prev.card == Some(CardState::Ok) && prev.tool_name.as_deref() == Some("read") {
                 let revision = self.next_revision();
@@ -6615,7 +6738,12 @@ impl PiFtuiModel {
                 // session file and its history stay untouched. Unreachable
                 // mid-turn — the editor gate (`input_active`) already blocks
                 // input while the agent works.
+                let had_entries = !self.transcript.is_empty();
                 self.transcript.clear();
+                self.scrollback_flushed = 0;
+                if self.scrollback_streaming && had_entries {
+                    self.pending_scrollback_divider = true;
+                }
                 self.render_cache.borrow_mut().clear();
                 self.streaming.clear();
                 self.thinking.clear();
@@ -8911,7 +9039,12 @@ impl PiFtuiModel {
     ) {
         self.retire_tool_progress();
         self.current_tool = None;
+        let had_entries = !self.transcript.is_empty();
         self.transcript.clear();
+        self.scrollback_flushed = 0;
+        if self.scrollback_streaming && had_entries {
+            self.pending_scrollback_divider = true;
+        }
         self.prompt_viewport_focus = None;
         self.render_cache.borrow_mut().clear();
         self.streaming.clear();
@@ -9152,10 +9285,128 @@ impl PiFtuiModel {
         self.conversation_text_scoped(width, scope.as_ref()).0
     }
 
+    fn is_entry_finalized(&self, idx: usize) -> bool {
+        let Some(entry) = self.transcript.get(idx) else {
+            return false;
+        };
+        if entry.card == Some(CardState::Pending) {
+            return false;
+        }
+        if self
+            .active_ask
+            .as_ref()
+            .is_some_and(|ask| ask.card_entry == idx)
+        {
+            return false;
+        }
+        if self
+            .active_ext_navigation
+            .as_ref()
+            .is_some_and(|nav| nav.card_entry == idx)
+        {
+            return false;
+        }
+        // Hold a completed `read` card while the turn is active if no non-read
+        // (or already-finished) entry follows it yet, so consecutive reads
+        // still collapse into `read ×N` before flushing.
+        if self.state != AgentUiState::Ready
+            && entry.card == Some(CardState::Ok)
+            && entry.tool_name.as_deref() == Some("read")
+            && self.transcript[idx + 1..]
+                .iter()
+                .all(|later| {
+                    later.card == Some(CardState::Pending)
+                        && later.tool_name.as_deref() == Some("read")
+                })
+        {
+            return false;
+        }
+        true
+    }
+
+    fn emit_scrollback_line(&self, line: &ftui::text::Line<'_>) -> Cmd<PiFtuiMsg> {
+        if self.plain_scrollback {
+            Cmd::log(line.to_plain_text())
+        } else {
+            Cmd::log_sgr_only(line_to_minimal_sgr(line))
+        }
+    }
+
+    /// Flush finalized transcript entries in chronological order into terminal
+    /// scrollback when scrollback-native inline streaming is active.
+    fn drain_scrollback_cmds(&mut self) -> Cmd<PiFtuiMsg> {
+        if !self.scrollback_streaming {
+            return Cmd::none();
+        }
+        let mut cmds: Vec<Cmd<PiFtuiMsg>> = Vec::new();
+        if std::mem::take(&mut self.pending_scrollback_divider) {
+            let divider = ftui::text::Line::styled(
+                "─── new session ───",
+                ftui::Style::new().dim().fg(self.palette.muted),
+            );
+            cmds.push(self.emit_scrollback_line(&divider));
+        }
+
+        let width = self.term.0.max(20);
+        let wrap_width = usize::from(width);
+        let theme = ftui_extras::markdown::MarkdownTheme::default();
+        let md = ftui_extras::markdown::MarkdownRenderer::new(theme.clone())
+            .table_max_width(Self::table_width_for(width));
+        let palette = self.palette;
+        let compact = self.markdown_spacing == crate::config::MarkdownSpacing::Compact;
+
+        while self.scrollback_flushed < self.transcript.len()
+            && self.is_entry_finalized(self.scrollback_flushed)
+        {
+            let entry = &self.transcript[self.scrollback_flushed];
+            let mut block_lines: Vec<ftui::text::Line<'static>> = Vec::new();
+            if let Some(state) = entry.card {
+                push_card_block(
+                    &mut block_lines,
+                    state,
+                    &entry.text,
+                    entry.detail.as_ref(),
+                    entry.diff_styled,
+                    entry.group_count,
+                    &palette,
+                    self.spinner.current_frame,
+                    self.tools_expanded,
+                );
+            } else if let Some(ask_card) = &entry.ask_card {
+                let _ = push_ask_table_block(&mut block_lines, ask_card, width, &palette, &theme);
+            } else if entry.role == EntryRole::Thinking && !self.show_thinking {
+                let summary = collapsed_thinking(&entry.text);
+                push_role_block(&mut block_lines, entry.role, &summary, &palette, &md);
+            } else {
+                push_role_block(&mut block_lines, entry.role, &entry.text, &palette, &md);
+                if compact && entry.role == EntryRole::Assistant {
+                    block_lines = apply_compact_spacing(&block_lines, &theme);
+                }
+            }
+            if entry.ask_card.is_none() {
+                wrap_body_block(&mut block_lines, wrap_width, &theme);
+            }
+            for line in &block_lines {
+                cmds.push(self.emit_scrollback_line(line));
+            }
+            self.scrollback_flushed += 1;
+        }
+        Cmd::batch(cmds)
+    }
+
     fn conversation_text_scoped(
         &self,
         width: u16,
         scope: Option<&WebRemoteRedactionScope>,
+    ) -> (Text<'static>, Option<usize>) {
+        self.conversation_text_scoped_from(width, scope, 0)
+    }
+
+    fn conversation_text_scoped_from(
+        &self,
+        width: u16,
+        scope: Option<&WebRemoteRedactionScope>,
+        start_index: usize,
     ) -> (Text<'static>, Option<usize>) {
         // Assistant output always renders as markdown, matching the glamour
         // treatment in the bubbletea stack (auto-detection would leave short
@@ -9194,6 +9445,9 @@ impl PiFtuiModel {
         }
         let mut focused_row = None;
         for (idx, entry) in self.transcript.iter().enumerate() {
+            if idx < start_index {
+                continue;
+            }
             let first_line = lines.len();
             let wants_focus = self
                 .prompt_viewport_focus
@@ -9784,6 +10038,10 @@ impl PiFtuiModel {
 impl Model for PiFtuiModel {
     type Message = PiFtuiMsg;
 
+    fn init(&mut self) -> Cmd<PiFtuiMsg> {
+        self.drain_scrollback_cmds()
+    }
+
     fn update(&mut self, msg: PiFtuiMsg) -> Cmd<PiFtuiMsg> {
         let probe = self.watchdog.start();
         if matches!(&msg, PiFtuiMsg::Term(Event::Key(key)) if key.kind == ftui::KeyEventKind::Press)
@@ -9808,8 +10066,9 @@ impl Model for PiFtuiModel {
             self.discard_stale_image_pastes();
             self.close_stale_autocomplete();
             self.refresh_program_status();
+            let scrollback_cmd = self.drain_scrollback_cmds();
             self.watchdog.finish(LoopPhase::Input, probe);
-            return Cmd::none();
+            return scrollback_cmd;
         }
         let phase = match &msg {
             PiFtuiMsg::Term(_)
@@ -9949,6 +10208,10 @@ impl Model for PiFtuiModel {
         }
         if !self.suspending {
             self.refresh_program_status();
+        }
+        let scrollback_cmd = self.drain_scrollback_cmds();
+        if !matches!(scrollback_cmd, Cmd::None) {
+            cmd = Cmd::batch(vec![cmd, scrollback_cmd]);
         }
         self.watchdog.finish(phase, probe);
         cmd
@@ -10160,13 +10423,48 @@ impl PiFtuiModel {
             web.hidden_rows.borrow_mut().clear();
         }
         let area = Rect::new(0, 0, frame.width(), frame.height());
-        let regions = layout_regions(
-            area,
-            self.input_rows_at_width(area.width),
-            u16::from(self.error_banner.is_some()),
-            self.widget_rows(),
-            self.completion_rows(),
-        );
+        let input_rows = self.input_rows_at_width(area.width);
+        let banner_rows = u16::from(self.error_banner.is_some());
+        let widget_rows = self.widget_rows();
+        let completion_rows = self.completion_rows();
+        let precomputed_live = if self.scrollback_streaming
+            && self.picker.is_none()
+            && !self.custom_overlay_open()
+        {
+            Some(self.conversation_text_scoped_from(area.width, scope, self.scrollback_flushed))
+        } else {
+            None
+        };
+        let regions = if self.scrollback_streaming {
+            let chrome_rows = 3_u16
+                .saturating_add(banner_rows)
+                .saturating_add(widget_rows)
+                .saturating_add(completion_rows)
+                .saturating_add(input_rows);
+            let available_body = area.height.saturating_sub(chrome_rows);
+            let live_body_rows = if let Some(picker) = &self.picker {
+                u16::try_from(picker.shown.len().max(1).saturating_add(1))
+                    .unwrap_or(u16::MAX)
+                    .min(available_body)
+            } else if self.custom_overlay_open() {
+                available_body
+            } else {
+                let count = precomputed_live
+                    .as_ref()
+                    .map_or(0, |(text, _)| text.lines().len());
+                u16::try_from(count).unwrap_or(u16::MAX).min(available_body)
+            };
+            layout_regions_with_body(
+                area,
+                ftui::layout::Constraint::Fixed(live_body_rows),
+                input_rows,
+                banner_rows,
+                widget_rows,
+                completion_rows,
+            )
+        } else {
+            layout_regions(area, input_rows, banner_rows, widget_rows, completion_rows)
+        };
 
         // Header: identity + agent state.
         let pending_browser = self.browser_inbox_len();
@@ -10204,56 +10502,61 @@ impl PiFtuiModel {
             // Conversation body with tail-follow scroll. `scroll_from_tail
             // == 0` sticks to the bottom; scrolling up pins an offset
             // measured from the tail so streaming appends don't yank the view.
-            let (body_text, focused_row) = self.conversation_text_scoped(regions.body.width, scope);
+            let (body_text, focused_row) = precomputed_live
+                .unwrap_or_else(|| self.conversation_text_scoped(regions.body.width, scope));
             let total_lines = body_text.lines().len();
-            let visible = usize::from(regions.body.height).max(1);
+            let visible = usize::from(regions.body.height);
             // Record the authoritative total for update()'s scroll clamping
             // (issue #206); see `rendered_total_lines`.
             self.rendered_total_lines.set(total_lines);
-            let max_from_tail = total_lines.saturating_sub(visible);
-            let mut from_tail = self.scroll_from_tail.min(max_from_tail);
-            if let Some(focus) = &self.prompt_viewport_focus
-                && let Some(row) = focused_row.filter(|row| *row < total_lines)
-            {
-                let current = focus.from_tail.get().min(max_from_tail);
-                let offset = total_lines.saturating_sub(visible + current);
-                let offset = if row < offset {
-                    row
-                } else if row >= offset.saturating_add(visible) {
-                    row.saturating_add(1).saturating_sub(visible)
-                } else {
-                    offset
-                };
-                from_tail = max_from_tail.saturating_sub(offset);
-                focus.from_tail.set(from_tail);
-            }
-            let offset = total_lines.saturating_sub(visible + from_tail);
-            if let Some(web) = &self.web_remote {
-                let mut hidden = web.hidden_rows.borrow_mut();
-                for private in web.private_lines.borrow().iter() {
-                    let start = private.start.max(offset);
-                    let end = private.end.min(offset.saturating_add(visible));
-                    if start < end {
-                        let start = u16::try_from(start - offset).unwrap_or(u16::MAX);
-                        let end = u16::try_from(end - offset).unwrap_or(u16::MAX);
-                        hidden.push(
-                            regions.body.y.saturating_add(start)
-                                ..regions.body.y.saturating_add(end),
-                        );
+            if visible == 0 {
+                0
+            } else {
+                let max_from_tail = total_lines.saturating_sub(visible);
+                let mut from_tail = self.scroll_from_tail.min(max_from_tail);
+                if let Some(focus) = &self.prompt_viewport_focus
+                    && let Some(row) = focused_row.filter(|row| *row < total_lines)
+                {
+                    let current = focus.from_tail.get().min(max_from_tail);
+                    let offset = total_lines.saturating_sub(visible + current);
+                    let offset = if row < offset {
+                        row
+                    } else if row >= offset.saturating_add(visible) {
+                        row.saturating_add(1).saturating_sub(visible)
+                    } else {
+                        offset
+                    };
+                    from_tail = max_from_tail.saturating_sub(offset);
+                    focus.from_tail.set(from_tail);
+                }
+                let offset = total_lines.saturating_sub(visible + from_tail);
+                if let Some(web) = &self.web_remote {
+                    let mut hidden = web.hidden_rows.borrow_mut();
+                    for private in web.private_lines.borrow().iter() {
+                        let start = private.start.max(offset);
+                        let end = private.end.min(offset.saturating_add(visible));
+                        if start < end {
+                            let start = u16::try_from(start - offset).unwrap_or(u16::MAX);
+                            let end = u16::try_from(end - offset).unwrap_or(u16::MAX);
+                            hidden.push(
+                                regions.body.y.saturating_add(start)
+                                    ..regions.body.y.saturating_add(end),
+                            );
+                        }
                     }
                 }
+                // Hand the widget just the rows that fit rather than the whole
+                // transcript plus a scroll offset: `Paragraph::scroll` takes a
+                // u16, and past 65535 rows it saturates and draws from the wrong
+                // place instead of the tail — which wrapping (issue #227) makes a
+                // long session reach several times sooner. Slicing also means the
+                // widget measures a screenful instead of the entire history each
+                // frame.
+                let window =
+                    Text::from_lines(body_text.lines().iter().skip(offset).take(visible).cloned());
+                Paragraph::new(window).render(regions.body, frame);
+                from_tail
             }
-            // Hand the widget just the rows that fit rather than the whole
-            // transcript plus a scroll offset: `Paragraph::scroll` takes a
-            // u16, and past 65535 rows it saturates and draws from the wrong
-            // place instead of the tail — which wrapping (issue #227) makes a
-            // long session reach several times sooner. Slicing also means the
-            // widget measures a screenful instead of the entire history each
-            // frame.
-            let window =
-                Text::from_lines(body_text.lines().iter().skip(offset).take(visible).cloned());
-            Paragraph::new(window).render(regions.body, frame);
-            from_tail
         };
 
         // Pinned error banner (bd-cv653.9.2): sits between the conversation
@@ -10816,8 +11119,8 @@ const SUBMIT_POLL: Duration = Duration::from_millis(50);
 /// stay well under common terminal heights (24 rows): an inline UI as tall
 /// as the screen erases the very scrollback the mode exists to preserve
 /// (proven by the e2e_ftui scrollback capture lane).
-const INLINE_MIN_HEIGHT: u16 = 10;
-const INLINE_MAX_HEIGHT: u16 = 15;
+const INLINE_MIN_HEIGHT: u16 = 4;
+const INLINE_MAX_HEIGHT: u16 = 18;
 
 /// Default budget for an extension UI prompt when the request carries none.
 const EXT_UI_TIMEOUT_MS: u64 = 300_000;
@@ -16813,6 +17116,11 @@ pub fn run(
         .with_available_sessions(available_sessions)
         .with_resume_scope(resume_cwd, resume_session_dir)
         .with_alt_screen(!inline)
+        .with_scrollback_streaming(inline)
+        .with_plain_scrollback(should_use_plain_scrollback(
+            std::env::var("NO_COLOR").ok().as_deref(),
+            std::env::var("TERM").ok().as_deref(),
+        ))
         .with_mouse_enabled(!disable_mouse_capture)
         .with_markdown_spacing(markdown_spacing)
         .with_thinking_visible(!hide_thinking_block)
@@ -16847,15 +17155,23 @@ pub fn run(
     // Ctrl+Enter arrive as distinct key events on supporting terminals
     // (Ghostty, Kitty, WezTerm, Alacritty, iTerm2); ftui automatically keeps
     // it off in unsupported or muxed terminals.
+    let inline_max_height = if model.term_size_known {
+        compute_inline_max_height(model.term.1)
+    } else {
+        INLINE_MAX_HEIGHT
+    };
     let mut program_config = if inline {
-        ftui::ProgramConfig::inline_auto(INLINE_MIN_HEIGHT, INLINE_MAX_HEIGHT)
+        ftui::ProgramConfig::inline_auto(INLINE_MIN_HEIGHT, inline_max_height)
     } else {
         ftui::ProgramConfig::fullscreen()
     }
     // Present every frame, however late (see `FRAME_BUDGET`).
     .with_budget(frame_budget())
     .with_mouse_enabled(!disable_mouse_capture);
-    program_config.kitty_keyboard = true;
+    program_config.kitty_keyboard = !should_disable_kitty_keyboard(
+        std::env::var_os("INSIDE_EMACS").is_some(),
+        std::env::var("TERM").ok().as_deref(),
+    );
     // Divert tracing output away from the terminal while the TUI owns it
     // (bd-trkef); restored on drop.
     let log_guard = crate::tui::TuiLogRedirectGuard::begin();
