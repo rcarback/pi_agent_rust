@@ -1,5 +1,5 @@
 //! Integration tests for scrollback-native TUI mode selection, `ask` table
-//! formatting, and FrankenTUI scrollback streaming.
+//! formatting, and `FrankenTUI` scrollback streaming.
 
 use clap::Parser;
 use pi::ask::{AskOption, AskQuestion, format_question_card, render_question_card_at_width};
@@ -208,8 +208,7 @@ fn ftui_ask_card_renders_styled_bold_table_refits_on_resize_and_freezes_on_answe
     let narrow_border_width = narrow_lines
         .iter()
         .find(|l| l.contains('┌'))
-        .map(|l| l.trim().chars().count())
-        .unwrap_or(0);
+        .map_or(0, |l| l.trim().chars().count());
     assert!(narrow_border_width <= 44, "narrow border overflow: {narrow_border_width}");
 
     // Resize wider: table must refit to use the wider width.
@@ -222,8 +221,7 @@ fn ftui_ask_card_renders_styled_bold_table_refits_on_resize_and_freezes_on_answe
     let wide_border_width = wide_lines
         .iter()
         .find(|l| l.contains('┌'))
-        .map(|l| l.trim().chars().count())
-        .unwrap_or(0);
+        .map_or(0, |l| l.trim().chars().count());
     assert!(
         wide_border_width > narrow_border_width,
         "wide table ({wide_border_width}) must expand beyond narrow ({narrow_border_width})"

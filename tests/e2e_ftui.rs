@@ -953,7 +953,7 @@ fn launch_with_sentinel(session: &TuiSession, sentinel: &str, inline: bool) {
         "exec {} --ftui{} --no-session --provider openai --model gpt-4o-mini \
          --no-skills --no-prompt-templates --no-extensions --no-themes",
         binary.display(),
-        if inline { " --inline" } else { "" }
+        if inline { "" } else { " --fullscreen" }
     );
 
     let script_path = session.harness.temp_path("scrollback-run.sh");
@@ -1025,13 +1025,48 @@ fn scrollback_case(name: &str, sentinel: &str, inline: bool, expect_visible: boo
 #[test]
 fn e2e_ftui_inline_preserves_scrollback_fullscreen_hides_it() {
     const SENTINEL: &str = "SCROLLBACK-SENTINEL-4271";
-    // Inline: sentinel and live UI must coexist in the visible pane.
+    // Default (scrollback-native inline): sentinel and live UI must coexist.
     if !scrollback_case("e2e_ftui_scrollback_inline", SENTINEL, true, true) {
         return;
     }
-    // Control group — fullscreen: the alt screen must HIDE the sentinel
-    // while the UI runs, proving the inline assertion has teeth.
+    // Control group — `--fullscreen`: the alt screen must HIDE the sentinel
+    // while the UI runs, proving the scrollback-native default assertion has teeth.
     scrollback_case("e2e_ftui_scrollback_fullscreen", SENTINEL, false, false);
+}
+
+#[test]
+fn e2e_ftui_default_streams_history_into_scrollback() {
+    let Some((_lock, mut session)) =
+        new_locked_session("e2e_ftui_default_streams_history_into_scrollback")
+    else {
+        eprintln!("Skipping: tmux not available");
+        return;
+    };
+
+    // Launch with default args (no --inline flag required).
+    session.launch(&ftui_args());
+    let _ = session.wait_and_capture("startup", "pi ·", STARTUP_TIMEOUT);
+
+    let _ = session.send_text_and_wait("help", "/help", "pi commands", COMMAND_TIMEOUT);
+    let _ = session.send_text_and_wait(
+        "bash",
+        "!printf 'scrollback-history-%s\\n' marker-99",
+        "scrollback-history-marker-99",
+        COMMAND_TIMEOUT,
+    );
+
+    let history = capture_with_history(&session);
+    assert!(
+        history.contains("pi commands"),
+        "/help output missing from terminal scrollback:\n{history}"
+    );
+    assert!(
+        history.contains("scrollback-history-marker-99"),
+        "bash output missing from terminal scrollback:\n{history}"
+    );
+
+    quit_and_assert_clean(&session);
+    session.write_artifacts();
 }
 
 /// Acceptance #3 lane (tmux-achievable part): a resize storm while the UI is
@@ -2096,7 +2131,9 @@ fn e2e_ftui_wheel_scroll_inside_tmux() {
         return;
     };
 
-    session.launch(&ftui_args());
+    let mut args = ftui_args();
+    args.push("--fullscreen");
+    session.launch(&args);
     session
         .tmux
         .wait_for_pane_contains("pi interactive stack", STARTUP_TIMEOUT);
