@@ -398,10 +398,378 @@ pub fn parse_question_reply(
     )
 }
 
-/// Plain-text card rendering for one question (host styles it).
+/// Column widths computed for a box-drawn `ask` question table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AskTableColumns {
+    pub idx_width: usize,
+    pub option_width: usize,
+    pub desc_width: Option<usize>,
+}
+
+/// One pre-wrapped option row inside an [`AskTableLayout`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AskTableRow {
+    pub option_index: usize,
+    pub focused: bool,
+    pub index_cell: String,
+    pub option_lines: Vec<String>,
+    pub desc_lines: Vec<String>,
+}
+
+/// Width-fitted layout for a single `ask` question card, shared between the
+/// plain box-table renderer ([`render_question_card_at_width`]) and styled
+/// FrankenTUI rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AskTableLayout {
+    pub header_lines: Vec<String>,
+    pub columns: AskTableColumns,
+    pub rows: Vec<AskTableRow>,
+    pub hint_lines: Vec<String>,
+}
+
+pub(crate) fn ask_display_width(text: &str) -> usize {
+    #[cfg(feature = "tui")]
+    {
+        unicode_width::UnicodeWidthStr::width(text)
+    }
+    #[cfg(not(feature = "tui"))]
+    {
+        text.chars().count()
+    }
+}
+
+fn ask_char_width(ch: char) -> usize {
+    #[cfg(feature = "tui")]
+    {
+        unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0)
+    }
+    #[cfg(not(feature = "tui"))]
+    {
+        usize::from(!ch.is_control())
+    }
+}
+
+/// Wrap text to at most `max_width` display cells at word boundaries, falling
+/// back to character boundaries for unbroken tokens (URLs, hashes) so text is
+/// never truncated.
+fn wrap_cell_text(text: &str, max_width: usize) -> Vec<String> {
+    let limit = max_width.max(1);
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_width = 0usize;
+
+    for word in text.split_whitespace() {
+        let word_width = ask_display_width(word);
+        if current.is_empty() && word_width <= limit {
+            current.push_str(word);
+            current_width = word_width;
+        } else if !current.is_empty() && current_width + 1 + word_width <= limit {
+            current.push(' ');
+            current.push_str(word);
+            current_width += 1 + word_width;
+        } else if word_width <= limit {
+            lines.push(std::mem::take(&mut current));
+            current.push_str(word);
+            current_width = word_width;
+        } else {
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+                current_width = 0;
+            }
+            for ch in word.chars() {
+                let cw = ask_char_width(ch);
+                if !current.is_empty() && current_width + cw > limit {
+                    lines.push(std::mem::take(&mut current));
+                    current_width = 0;
+                }
+                current.push(ch);
+                current_width += cw;
+            }
+        }
+    }
+
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// Wrap multi-line prose while preserving explicit newlines.
+fn wrap_multiline_preserving_breaks(text: &str, max_width: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        let trimmed_end = raw_line.trim_end();
+        if trimmed_end.is_empty() {
+            continue;
+        }
+        let leading_spaces = trimmed_end.len() - trimmed_end.trim_start_matches(' ').len();
+        if leading_spaces > 0 && ask_display_width(trimmed_end) <= max_width.max(1) {
+            out.push(trimmed_end.to_string());
+        } else {
+            out.extend(wrap_cell_text(trimmed_end, max_width));
+        }
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+pub(crate) fn pad_cell_right(text: &str, width: usize) -> String {
+    let pad = width.saturating_sub(ask_display_width(text));
+    if pad == 0 {
+        text.to_string()
+    } else {
+        let mut out = String::with_capacity(text.len() + pad);
+        out.push_str(text);
+        for _ in 0..pad {
+            out.push(' ');
+        }
+        out
+    }
+}
+
+/// Build the width-fitted table layout for one question card.
+#[must_use]
+pub(crate) fn build_question_table_layout(
+    question: &AskQuestion,
+    index: usize,
+    total: usize,
+    selection: Option<(usize, &[usize])>,
+    max_width: usize,
+) -> AskTableLayout {
+    let max_width = max_width.max(20);
+    let header = question.header.as_deref().unwrap_or("ask");
+    let title = format!(
+        "[{header}] Question {} of {total} — {}",
+        index + 1,
+        question.question.trim()
+    );
+    let header_lines = wrap_multiline_preserving_breaks(&title, max_width);
+
+    let has_description = question.options.iter().any(|opt| {
+        opt.description
+            .as_deref()
+            .is_some_and(|desc| !desc.trim().is_empty())
+    });
+
+    let index_cells: Vec<String> = question
+        .options
+        .iter()
+        .enumerate()
+        .map(|(option_index, _)| {
+            let focused = selection.is_some_and(|(selected, _)| selected == option_index);
+            let marker = if focused { ">" } else { " " };
+            if question.multi
+                && let Some((_, checked)) = selection
+            {
+                let box_mark = if checked.contains(&option_index) {
+                    "[x]"
+                } else {
+                    "[ ]"
+                };
+                format!("{marker} {box_mark} {}", option_index + 1)
+            } else if selection.is_some() {
+                format!("{marker} {}", option_index + 1)
+            } else {
+                format!("{}", option_index + 1)
+            }
+        })
+        .collect();
+
+    let option_texts: Vec<String> = question
+        .options
+        .iter()
+        .enumerate()
+        .map(|(option_index, option)| {
+            if question.recommended == Some(option_index) {
+                format!("{} (recommended)", option.label.trim())
+            } else {
+                option.label.trim().to_string()
+            }
+        })
+        .collect();
+
+    let desc_texts: Vec<String> = question
+        .options
+        .iter()
+        .map(|option| {
+            option
+                .description
+                .as_deref()
+                .map_or_else(String::new, |d| d.trim().to_string())
+        })
+        .collect();
+
+    let idx_width = index_cells
+        .iter()
+        .map(|cell| ask_display_width(cell))
+        .max()
+        .unwrap_or(1)
+        .max(ask_display_width("#"));
+
+    let natural_opt = option_texts
+        .iter()
+        .map(|text| ask_display_width(text))
+        .max()
+        .unwrap_or(1)
+        .max(ask_display_width("Option"));
+
+    let (option_width, desc_width) = if has_description {
+        let natural_desc = desc_texts
+            .iter()
+            .map(|text| ask_display_width(text))
+            .max()
+            .unwrap_or(1)
+            .max(ask_display_width("Description"));
+        // 3 columns: 4 vertical borders + 6 padding spaces = 10 cells.
+        let avail = max_width.saturating_sub(10 + idx_width).max(2);
+        if natural_opt + natural_desc <= avail {
+            (natural_opt, Some(natural_desc))
+        } else {
+            let min_opt = 8.min(avail / 2).max(1);
+            let opt_cap = (avail * 35 / 100).max(min_opt);
+            let opt_w = natural_opt
+                .min(opt_cap)
+                .min(avail.saturating_sub(1).max(1))
+                .max(1);
+            let desc_w = avail.saturating_sub(opt_w).max(1);
+            (opt_w, Some(desc_w))
+        }
+    } else {
+        // 2 columns: 3 vertical borders + 4 padding spaces = 7 cells.
+        let avail = max_width.saturating_sub(7 + idx_width).max(1);
+        (natural_opt.min(avail).max(1), None)
+    };
+
+    let rows = question
+        .options
+        .iter()
+        .enumerate()
+        .map(|(option_index, _)| {
+            let focused = selection.is_some_and(|(selected, _)| selected == option_index);
+            let option_lines = wrap_cell_text(&option_texts[option_index], option_width);
+            let desc_lines = desc_width.map_or_else(Vec::new, |width| {
+                wrap_cell_text(&desc_texts[option_index], width)
+            });
+            AskTableRow {
+                option_index,
+                focused,
+                index_cell: index_cells[option_index].clone(),
+                option_lines,
+                desc_lines,
+            }
+        })
+        .collect();
+
+    let hint = if question.multi {
+        "Enter numbers/labels (comma-separated for several), free text for Other, or 'cancel'."
+    } else {
+        "Enter a number, label, free text for Other, or 'cancel'."
+    };
+    let mut hint_lines = wrap_cell_text(hint, max_width);
+    if selection.is_some() {
+        let nav_hint = if question.multi {
+            "Up/Down: move  Space: toggle  Enter: confirm  Esc: cancel (or type an answer)"
+        } else {
+            "Up/Down: move  Enter: confirm  Esc: cancel (or type an answer)"
+        };
+        hint_lines.extend(wrap_cell_text(nav_hint, max_width));
+    }
+
+    AskTableLayout {
+        header_lines,
+        columns: AskTableColumns {
+            idx_width,
+            option_width,
+            desc_width,
+        },
+        rows,
+        hint_lines,
+    }
+}
+
+fn plain_table_border(columns: AskTableColumns, left: char, mid: char, right: char) -> String {
+    let mut out = String::new();
+    out.push(left);
+    out.push_str(&"─".repeat(columns.idx_width + 2));
+    out.push(mid);
+    out.push_str(&"─".repeat(columns.option_width + 2));
+    if let Some(desc_width) = columns.desc_width {
+        out.push(mid);
+        out.push_str(&"─".repeat(desc_width + 2));
+    }
+    out.push(right);
+    out
+}
+
+/// Plain-text box-table card rendering for one question (default width 80).
 #[must_use]
 pub fn format_question_card(question: &AskQuestion, index: usize, total: usize) -> String {
     render_question_card(question, index, total, None).0
+}
+
+/// Render one question card as a wrapped box-drawn table at `max_width` columns
+/// and return the 0-based logical line index of the focused option row.
+#[must_use]
+pub fn render_question_card_at_width(
+    question: &AskQuestion,
+    index: usize,
+    total: usize,
+    selection: Option<(usize, &[usize])>,
+    max_width: usize,
+) -> (String, Option<usize>) {
+    let layout = build_question_table_layout(question, index, total, selection, max_width);
+    let mut lines: Vec<String> = Vec::new();
+    let mut focused_line = None;
+
+    lines.extend(layout.header_lines);
+    lines.push(plain_table_border(layout.columns, '┌', '┬', '┐'));
+
+    let mut header_row = format!(
+        "│ {} │ {} │",
+        pad_cell_right("#", layout.columns.idx_width),
+        pad_cell_right("Option", layout.columns.option_width),
+    );
+    if let Some(desc_width) = layout.columns.desc_width {
+        header_row.push(' ');
+        header_row.push_str(&pad_cell_right("Description", desc_width));
+        header_row.push_str(" │");
+    }
+    lines.push(header_row);
+    lines.push(plain_table_border(layout.columns, '├', '┼', '┤'));
+
+    for row in &layout.rows {
+        let sub_rows = row.option_lines.len().max(row.desc_lines.len()).max(1);
+        for sub in 0..sub_rows {
+            if sub == 0 && row.focused {
+                focused_line = Some(lines.len());
+            }
+            let idx_text = if sub == 0 {
+                row.index_cell.as_str()
+            } else {
+                ""
+            };
+            let opt_text = row.option_lines.get(sub).map_or("", String::as_str);
+            let mut line = format!(
+                "│ {} │ {} │",
+                pad_cell_right(idx_text, layout.columns.idx_width),
+                pad_cell_right(opt_text, layout.columns.option_width),
+            );
+            if let Some(desc_width) = layout.columns.desc_width {
+                let desc_text = row.desc_lines.get(sub).map_or("", String::as_str);
+                line.push(' ');
+                line.push_str(&pad_cell_right(desc_text, desc_width));
+                line.push_str(" │");
+            }
+            lines.push(line);
+        }
+    }
+
+    lines.push(plain_table_border(layout.columns, '└', '┴', '┘'));
+    lines.extend(layout.hint_lines);
+
+    (lines.join("\n"), focused_line)
 }
 
 /// Write the cursor alongside the actual option and return its logical line
@@ -413,53 +781,7 @@ pub(crate) fn render_question_card(
     total: usize,
     selection: Option<(usize, &[usize])>,
 ) -> (String, Option<usize>) {
-    use std::fmt::Write as _;
-
-    let mut out = String::new();
-    let mut focused_line = None;
-    let header = question.header.as_deref().unwrap_or("ask");
-    let _ = writeln!(out, "[{header}] question {} of {total}", index + 1);
-    let _ = writeln!(out, "{}", question.question.trim());
-    for (option_index, option) in question.options.iter().enumerate() {
-        let badge = if question.recommended == Some(option_index) {
-            " (recommended)"
-        } else {
-            ""
-        };
-        let focused = selection.is_some_and(|(selected, _)| selected == option_index);
-        if focused {
-            focused_line = Some(out.lines().count());
-        }
-        out.push(if focused { '>' } else { ' ' });
-        if question.multi
-            && let Some((_, checked)) = selection
-        {
-            out.push_str(if checked.contains(&option_index) {
-                " [x]"
-            } else {
-                " [ ]"
-            });
-        }
-        let _ = write!(out, " {}) {}{badge}", option_index + 1, option.label);
-        if let Some(description) = &option.description {
-            let _ = write!(out, " — {description}");
-        }
-        out.push('\n');
-    }
-    let hint = if question.multi {
-        "Enter numbers/labels (comma-separated for several), free text for Other, or 'cancel'."
-    } else {
-        "Enter a number, label, free text for Other, or 'cancel'."
-    };
-    out.push_str(hint);
-    if selection.is_some() {
-        out.push_str(if question.multi {
-            "\nUp/Down: move  Space: toggle  Enter: confirm  Esc: cancel (or type an answer)"
-        } else {
-            "\nUp/Down: move  Enter: confirm  Esc: cancel (or type an answer)"
-        });
-    }
-    (out, focused_line)
+    render_question_card_at_width(question, index, total, selection, 80)
 }
 
 struct PendingAskReply {

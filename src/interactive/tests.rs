@@ -856,10 +856,10 @@ fn classic_ask_keyboard_navigation_multiselect_and_typed_other() {
     let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Up)));
     let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Space)));
     let card = app.active_ask_ui.as_ref().unwrap();
+    let content = &app.messages[card.message_index].content;
     assert!(
-        app.messages[card.message_index]
-            .content
-            .contains("> [x] 1) Alpha")
+        content.contains("> [x] 1") && content.contains("Alpha"),
+        "expected focused checked option 1 in table card, got:\n{content}"
     );
     assert_eq!(card.checked, vec![1, 0]);
 
